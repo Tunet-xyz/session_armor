@@ -12,7 +12,7 @@
   "server": {
     "name": "session-armor-public-contract-mcp",
     "title": "SessionArmor Public Agent Contract",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "transport": "stdio",
     "required": true,
     "documentationUrl": "https://github.com/Tunet-xyz/session_armor/tree/main/mcp",

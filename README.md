@@ -23,14 +23,14 @@ session layer.
 
 All three are **hookable** — override methods to customize behavior without touching internals.
 
-## Version 1.0
+## Version 1.1
 
 The documented assurance contracts, typed gate decisions, explicit Django adapter,
 extension hooks, and `sessionarmor-mcp` entry point form the stable 1.x API.
 The dependency-free core supports Python 3.10–3.13; the Django extra supports
 Django 4.2–6.x (`<7`). Use a Django version still receiving upstream security
-updates. The `session-armor.assurance/v1` schema remains unchanged. SessionArmor 1.0.0
-is published on [PyPI](https://pypi.org/project/SessionArmor/).
+updates. The `session-armor.assurance/v1` schema remains unchanged. Version 1.1
+adds Django 6 support and the `python -m session_armor.mcp` entry point.
 
 Upgrading from 0.5 keeps the explicit imports below (0.6.0 was never published
 to PyPI; its changes ship in 1.0.0). Older integrations
