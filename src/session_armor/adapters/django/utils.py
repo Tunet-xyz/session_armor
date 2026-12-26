@@ -148,6 +148,15 @@ def _is_port(value: str) -> bool:
     return value.isascii() and value.isdigit()
 
 
+def _proxy_depth() -> int:
+    depth = getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", 0)
+    if isinstance(depth, bool) or not isinstance(depth, int) or not 0 <= depth <= 16:
+        raise SessionConfigurationError(
+            "SESSION_ARMOR_TRUSTED_PROXY_DEPTH must be an integer between 0 and 16."
+        )
+    return depth
+
+
 def get_client_ip(request) -> str:
     """
     Return the originating client IP, or ``""`` when it cannot be trusted.
@@ -187,11 +196,7 @@ def get_client_ip(request) -> str:
         X-Forwarded-For: 198.51.100.66, 203.0.113.7, 10.0.0.7  -> "203.0.113.7"
         X-Forwarded-For: 203.0.113.7, 198.51.100.66             -> ""
     """
-    depth = getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", 0)
-    if isinstance(depth, bool) or not isinstance(depth, int) or not 0 <= depth <= 16:
-        raise SessionConfigurationError(
-            "SESSION_ARMOR_TRUSTED_PROXY_DEPTH must be an integer between 0 and 16."
-        )
+    depth = _proxy_depth()
     forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
     remote = _ip(request.META.get("REMOTE_ADDR", ""))
 

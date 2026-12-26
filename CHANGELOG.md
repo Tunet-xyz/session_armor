@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Django system checks. Add `"session_armor.adapters.django"` to
+  `INSTALLED_APPS` and `manage.py check` reports, before any request, every
+  invalid SessionArmor setting (`session_armor.E001`, with the message the
+  middleware would raise on the first signed-in request) and the middleware
+  orders that silently disable protection: no `SessionMiddleware` first
+  (`E002`), `SessionSecurityMiddleware` before `AuthenticationMiddleware`
+  (`E003`), a gate before `AuthenticationMiddleware` (`E004`), a
+  trusted-session gate before `SessionSecurityMiddleware` (`E005`), and no
+  `SessionSecurityMiddleware` at all (`W001`). `manage.py check --deploy` adds
+  warnings `W010` to `W017` for session cookie flags, keys shorter than 32
+  bytes, signed-cookie sessions that cannot be revoked, unbound first use,
+  IP binding behind an undeclared proxy, and binding switched off. The app is
+  optional and adds no models, migrations, URLs or templates.
 - `SESSION_ARMOR_REQUIRE_ESTABLISH` (default `False`). When `True`, an
   authenticated session that `establish()` never bound is terminated with the
   new reason `session_not_established` instead of being bound to the first

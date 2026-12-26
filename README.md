@@ -105,6 +105,54 @@ SESSION_ARMOR_TRUSTED_PROXY_CIDRS = ()
 > networks are rejected. Entries left of the client are never read, and
 > forwarded entries may carry a port.
 
+## Checking your setup
+
+Add the adapter to `INSTALLED_APPS` to have Django review the setup. The app has
+no models, migrations, URLs or templates; it only registers system checks.
+
+```python
+INSTALLED_APPS = [
+    # ...
+    "session_armor.adapters.django",
+]
+```
+
+```bash
+python manage.py check            # broken settings and middleware order
+python manage.py check --deploy   # plus production advice
+```
+
+`check` fails on anything that would break or silently bypass SessionArmor.
+Without it, an invalid setting is only raised when the first signed-in request
+arrives.
+
+| ID | Meaning |
+| --- | --- |
+| `session_armor.E001` | A SessionArmor setting has an invalid value |
+| `session_armor.E002` | `SessionSecurityMiddleware` is not after Django's `SessionMiddleware` |
+| `session_armor.E003` | `SessionSecurityMiddleware` runs before `AuthenticationMiddleware` and protects nothing |
+| `session_armor.E004` | A gate runs before `AuthenticationMiddleware` and lets every request through |
+| `session_armor.E005` | A trusted-session gate runs before `SessionSecurityMiddleware` and rejects everything |
+| `session_armor.W001` | `SessionSecurityMiddleware` is not in `MIDDLEWARE` |
+
+`check --deploy` adds advice, each with a hint that names the fix:
+
+| ID | Meaning |
+| --- | --- |
+| `session_armor.W010` | `SESSION_COOKIE_SECURE` is not `True` |
+| `session_armor.W011` | `SESSION_COOKIE_HTTPONLY` is not `True` |
+| `session_armor.W012` | `SESSION_COOKIE_SAMESITE` is not `'Lax'` or `'Strict'` |
+| `session_armor.W013` | The state key or audit pepper is shorter than 32 bytes |
+| `session_armor.W014` | Signed-cookie sessions with no `get_sessions_valid_after()` cannot be revoked |
+| `session_armor.W015` | `SESSION_ARMOR_REQUIRE_ESTABLISH` is `False` (first use binds the session) |
+| `session_armor.W016` | Django is behind a proxy but `SESSION_ARMOR_TRUSTED_PROXY_DEPTH` is `0` |
+| `session_armor.W017` | `SESSION_ARMOR_REQUIRE_BINDING` is `False` |
+
+Silence one you have decided to accept with Django's `SILENCED_SYSTEM_CHECKS`.
+Order checks need the middleware to be importable and compare against Django's
+own `SessionMiddleware` and `AuthenticationMiddleware`; a custom authentication
+middleware is not recognised, so check its position yourself.
+
 ## Building a gate
 
 ```python

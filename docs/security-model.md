@@ -72,12 +72,13 @@ guide.
 
 ## Release and rollout checklist
 
-1. Verify middleware ordering after Django session and authentication middleware.
-2. Bind sessions at login (`establish()` or the `establish_on_login` receiver), then set `SESSION_ARMOR_REQUIRE_ESTABLISH = True`.
-3. Confirm proxy depth using requests observed through the production ingress path.
-4. Exercise fingerprint changes, idle/absolute expiry, claim drift, exempt paths, and custom rejection responses.
-5. Verify that audit output contains no secrets or unnecessary personal data from custom hooks.
-6. Test gate invalidation and revocation behavior, including long-lived sessions.
-7. Roll out with observable rejection reasons (each `session.terminated` audit event names one) and a documented recovery path for false positives.
+1. Add `"session_armor.adapters.django"` to `INSTALLED_APPS` and run `python manage.py check --deploy` in the release pipeline; resolve or deliberately silence each `session_armor.*` message.
+2. Verify middleware ordering after Django session and authentication middleware (the checks cover Django's own middleware, not a custom authentication middleware).
+3. Bind sessions at login (`establish()` or the `establish_on_login` receiver), then set `SESSION_ARMOR_REQUIRE_ESTABLISH = True`.
+4. Confirm proxy depth using requests observed through the production ingress path.
+5. Exercise fingerprint changes, idle/absolute expiry, claim drift, exempt paths, and custom rejection responses.
+6. Verify that audit output contains no secrets or unnecessary personal data from custom hooks.
+7. Test gate invalidation and revocation behavior, including long-lived sessions.
+8. Roll out with observable rejection reasons (each `session.terminated` audit event names one) and a documented recovery path for false positives.
 
 For vulnerability reporting and supported versions, see [`SECURITY.md`](../SECURITY.md).

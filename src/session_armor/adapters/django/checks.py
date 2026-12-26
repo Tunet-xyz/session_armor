@@ -1,0 +1,336 @@
+"""Django system checks for a SessionArmor deployment.
+
+The middleware validates its settings when the first signed-in request arrives.
+These checks report the same problems, and the ordering mistakes that would
+silently switch the middleware off, when ``manage.py check`` runs instead.
+``manage.py check --deploy`` adds advice about cookie flags, key length, proxy
+topology and revocation.
+
+Importing this module registers the checks. The optional app
+``session_armor.adapters.django`` does that at start-up.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from django.conf import settings
+from django.core.checks import CheckMessage, Error, Tags, Warning, register
+from django.utils.module_loading import import_string
+
+from ...exceptions import SessionConfigurationError
+from .gate import GateMiddleware
+from .session import SessionSecurityMiddleware, _boolean, _fallback_keys, _key, _seconds
+from .utils import _audit_pepper, _proxy_depth, _proxy_networks
+
+_SESSION_MIDDLEWARE = "django.contrib.sessions.middleware.SessionMiddleware"
+_AUTH_MIDDLEWARE = "django.contrib.auth.middleware.AuthenticationMiddleware"
+_SIGNED_COOKIES = "django.contrib.sessions.backends.signed_cookies"
+_BOOLEAN_SETTINGS = (
+    ("SESSION_ARMOR_BIND_IP", True),
+    ("SESSION_ARMOR_BIND_USER_AGENT", True),
+    ("SESSION_ARMOR_DETECT_CLAIM_DRIFT", True),
+    ("SESSION_ARMOR_REQUIRE_BINDING", True),
+    ("SESSION_ARMOR_REQUIRE_ESTABLISH", False),
+    ("SESSION_ARMOR_NO_STORE", True),
+)
+# HMAC-SHA256 keeps its full strength, including against a quantum search,
+# only with a key at least as long as its output.
+RECOMMENDED_KEY_BYTES = 32
+
+
+def _middleware() -> list[tuple[int, str, object]]:
+    """Return ``(position, dotted path, object)`` for each importable entry."""
+
+    entries: list[tuple[int, str, object]] = []
+    configured = getattr(settings, "MIDDLEWARE", None) or ()
+    for position, path in enumerate(configured):
+        if not isinstance(path, str):
+            continue
+        try:
+            entries.append((position, path, import_string(path)))
+        except ImportError:
+            # Django reports an entry it cannot import; nothing to add here.
+            continue
+    return entries
+
+
+def _is_subclass(value: object, parent: type) -> bool:
+    return isinstance(value, type) and issubclass(value, parent)
+
+
+def _position(entries: list[tuple[int, str, object]], parent: type) -> int | None:
+    for position, _path, value in entries:
+        if _is_subclass(value, parent):
+            return position
+    return None
+
+
+def _installed_middleware(
+    entries: list[tuple[int, str, object]],
+) -> tuple[int, type[SessionSecurityMiddleware]] | None:
+    for position, _path, value in entries:
+        if isinstance(value, type) and issubclass(value, SessionSecurityMiddleware):
+            return position, value
+    return None
+
+
+def _django_position(entries: list[tuple[int, str, object]], dotted_path: str) -> int | None:
+    try:
+        parent = import_string(dotted_path)
+    except ImportError:
+        return None
+    return _position(entries, parent)
+
+
+def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMessage]:
+    readers: list[Callable[[], object]] = [
+        lambda: _seconds("SESSION_ARMOR_ABSOLUTE_TIMEOUT", 28_800),
+        lambda: _seconds("SESSION_ARMOR_IDLE_TIMEOUT", 1_800),
+        lambda: _seconds("SESSION_ARMOR_CLOCK_SKEW", 60, allow_zero=True),
+        lambda: _seconds("SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", 0, allow_zero=True),
+        _key,
+        _fallback_keys,
+        _audit_pepper,
+        _proxy_depth,
+        lambda: _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ())),
+    ]
+    readers.extend(
+        (lambda name=name, default=default: _boolean(name, default))
+        for name, default in _BOOLEAN_SETTINGS
+    )
+    errors: list[CheckMessage] = []
+    for reader in readers:
+        try:
+            reader()
+        except SessionConfigurationError as error:
+            errors.append(
+                Error(
+                    str(error),
+                    hint="The middleware raises this on the first signed-in request.",
+                    id="session_armor.E001",
+                )
+            )
+    if errors:
+        return errors
+
+    resolution = middleware.last_active_resolution
+    if resolution is None:
+        resolution = _seconds("SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", 0, allow_zero=True)
+    idle_timeout = _seconds("SESSION_ARMOR_IDLE_TIMEOUT", 1_800)
+    if isinstance(resolution, bool) or not isinstance(resolution, int) or resolution < 0:
+        errors.append(
+            Error(
+                "last_active_resolution must be a non-negative integer.",
+                id="session_armor.E001",
+            )
+        )
+    elif resolution >= idle_timeout:
+        errors.append(
+            Error(
+                "The last-active resolution must be smaller than SESSION_ARMOR_IDLE_TIMEOUT.",
+                hint="A session's activity would be recorded less often than it times out.",
+                id="session_armor.E001",
+            )
+        )
+    if _proxy_depth() and not getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ()):
+        errors.append(
+            Error(
+                "SESSION_ARMOR_TRUSTED_PROXY_CIDRS is required when "
+                "SESSION_ARMOR_TRUSTED_PROXY_DEPTH is non-zero.",
+                hint="List the networks your reverse proxies connect from.",
+                id="session_armor.E001",
+            )
+        )
+    return errors
+
+
+def _order_errors(entries: list[tuple[int, str, object]], armor: int | None) -> list[CheckMessage]:
+    errors: list[CheckMessage] = []
+    sessions = _django_position(entries, _SESSION_MIDDLEWARE)
+    authentication = _django_position(entries, _AUTH_MIDDLEWARE)
+    if armor is not None:
+        if sessions is None or sessions > armor:
+            errors.append(
+                Error(
+                    "SessionSecurityMiddleware must come after Django's SessionMiddleware.",
+                    hint=f"List {_SESSION_MIDDLEWARE} before it in MIDDLEWARE.",
+                    id="session_armor.E002",
+                )
+            )
+        if authentication is not None and authentication > armor:
+            errors.append(
+                Error(
+                    "SessionSecurityMiddleware runs before AuthenticationMiddleware, so it "
+                    "never sees a signed-in user and protects no session.",
+                    hint=f"List {_AUTH_MIDDLEWARE} before it in MIDDLEWARE.",
+                    id="session_armor.E003",
+                )
+            )
+    for position, path, value in entries:
+        if not _is_subclass(value, GateMiddleware):
+            continue
+        gate = value
+        if (
+            getattr(gate, "requires_auth", True) is True
+            and authentication is not None
+            and authentication > position
+        ):
+            errors.append(
+                Error(
+                    f"{path} runs before AuthenticationMiddleware, so it never sees a "
+                    "signed-in user and lets every request through.",
+                    hint=f"List {_AUTH_MIDDLEWARE} before it in MIDDLEWARE.",
+                    id="session_armor.E004",
+                )
+            )
+        if getattr(gate, "requires_trusted_session", False) is True and (
+            armor is None or armor > position
+        ):
+            errors.append(
+                Error(
+                    f"{path} requires a trusted session but runs before "
+                    "SessionSecurityMiddleware, so it rejects every request.",
+                    hint="List SessionSecurityMiddleware before it in MIDDLEWARE.",
+                    id="session_armor.E005",
+                )
+            )
+    return errors
+
+
+@register(Tags.security)
+def check_configuration(app_configs: object = None, **kwargs: object) -> list[CheckMessage]:
+    """Report settings and middleware order that break or bypass SessionArmor."""
+
+    del app_configs, kwargs
+    entries = _middleware()
+    installed = _installed_middleware(entries)
+    messages: list[CheckMessage] = []
+    if installed is None:
+        messages.append(
+            Warning(
+                "SessionSecurityMiddleware is not in MIDDLEWARE, so no session is protected.",
+                hint="Add session_armor.adapters.django.SessionSecurityMiddleware after "
+                "the session and authentication middleware.",
+                id="session_armor.W001",
+            )
+        )
+    armor, middleware = installed or (None, SessionSecurityMiddleware)
+    messages.extend(_setting_errors(middleware))
+    messages.extend(_order_errors(entries, armor))
+    return messages
+
+
+@register(Tags.security, deploy=True)
+def check_deployment(app_configs: object = None, **kwargs: object) -> list[CheckMessage]:
+    """Advise on a production deployment. Runs with ``manage.py check --deploy``."""
+
+    del app_configs, kwargs
+    installed = _installed_middleware(_middleware())
+    if installed is None:
+        # check_configuration() already says nothing is protected.
+        return []
+    middleware = installed[1]
+    messages: list[CheckMessage] = []
+
+    if getattr(settings, "SESSION_COOKIE_SECURE", False) is not True:
+        messages.append(
+            Warning(
+                "SESSION_COOKIE_SECURE is not True, so the session cookie can travel over "
+                "plain HTTP, where the bindings SessionArmor checks can be copied with it.",
+                hint="Set SESSION_COOKIE_SECURE = True.",
+                id="session_armor.W010",
+            )
+        )
+    if getattr(settings, "SESSION_COOKIE_HTTPONLY", True) is not True:
+        messages.append(
+            Warning(
+                "SESSION_COOKIE_HTTPONLY is not True, so page scripts can read the "
+                "session cookie.",
+                hint="Set SESSION_COOKIE_HTTPONLY = True.",
+                id="session_armor.W011",
+            )
+        )
+    if getattr(settings, "SESSION_COOKIE_SAMESITE", "Lax") not in ("Lax", "Strict"):
+        messages.append(
+            Warning(
+                "SESSION_COOKIE_SAMESITE is not 'Lax' or 'Strict', so other sites can "
+                "send the session cookie with their requests.",
+                hint="Set SESSION_COOKIE_SAMESITE = 'Lax' or 'Strict'.",
+                id="session_armor.W012",
+            )
+        )
+
+    try:
+        keys = {"SESSION_ARMOR_STATE_KEY (or SECRET_KEY)": _key()}
+        keys["SESSION_ARMOR_AUDIT_PEPPER (or SECRET_KEY)"] = _audit_pepper()
+        establish_required = _boolean("SESSION_ARMOR_REQUIRE_ESTABLISH", False)
+        binding_required = _boolean("SESSION_ARMOR_REQUIRE_BINDING", True)
+        bind_ip = _boolean("SESSION_ARMOR_BIND_IP", True)
+        proxy_depth = _proxy_depth()
+    except SessionConfigurationError:
+        # check_configuration() reports the invalid setting itself.
+        return messages
+    for name, key in keys.items():
+        if len(key) < RECOMMENDED_KEY_BYTES:
+            messages.append(
+                Warning(
+                    f"{name} is shorter than {RECOMMENDED_KEY_BYTES} bytes.",
+                    hint="Use at least 32 random bytes, for example "
+                    "secrets.token_urlsafe(48). HMAC-SHA256 with a full-length key stays "
+                    "strong against quantum search; a short key does not.",
+                    id="session_armor.W013",
+                )
+            )
+
+    overrides_revocation = (
+        middleware.get_sessions_valid_after
+        is not SessionSecurityMiddleware.get_sessions_valid_after
+    )
+    if getattr(settings, "SESSION_ENGINE", "") == _SIGNED_COOKIES and not overrides_revocation:
+        messages.append(
+            Warning(
+                "Sessions are stored in signed cookies, which no server can delete: a "
+                "copied cookie keeps working after sign-out until it times out.",
+                hint="Use a server-side session backend, or override "
+                "get_sessions_valid_after() so sessions can be revoked.",
+                id="session_armor.W014",
+            )
+        )
+    if not establish_required:
+        messages.append(
+            Warning(
+                "SESSION_ARMOR_REQUIRE_ESTABLISH is False: a session that was not bound "
+                "at sign-in is bound to whichever client presents its cookie first.",
+                hint="Connect SessionSecurityMiddleware.establish_on_login to "
+                "user_logged_in (or call establish() at sign-in), then set "
+                "SESSION_ARMOR_REQUIRE_ESTABLISH = True.",
+                id="session_armor.W015",
+            )
+        )
+    behind_proxy = bool(getattr(settings, "SECURE_PROXY_SSL_HEADER", None)) or bool(
+        getattr(settings, "USE_X_FORWARDED_HOST", False)
+    )
+    if behind_proxy and bind_ip and proxy_depth == 0:
+        messages.append(
+            Warning(
+                "Django is configured to run behind a proxy, but "
+                "SESSION_ARMOR_TRUSTED_PROXY_DEPTH is 0: every client is seen at the "
+                "proxy's address, so IP binding tells no two clients apart.",
+                hint="Set SESSION_ARMOR_TRUSTED_PROXY_DEPTH and "
+                "SESSION_ARMOR_TRUSTED_PROXY_CIDRS to match the proxies in front of "
+                "the application.",
+                id="session_armor.W016",
+            )
+        )
+    if not binding_required:
+        messages.append(
+            Warning(
+                "SESSION_ARMOR_REQUIRE_BINDING is False, so a session with no continuity "
+                "factor is accepted and a copied cookie is not noticed.",
+                hint="Set SESSION_ARMOR_REQUIRE_BINDING = True and keep at least one "
+                "binding factor.",
+                id="session_armor.W017",
+            )
+        )
+    return messages
