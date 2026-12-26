@@ -15,6 +15,7 @@ from .audit_integrity import (
 )
 from .decisions import GateDecision, GateOutcome
 from .exceptions import AuditEmissionError, SessionArmorError, SessionConfigurationError
+from .step_up import StepUpRequirement
 
 __all__ = [
     "ASSURANCE_CONTEXT_KEY",
@@ -28,6 +29,7 @@ __all__ = [
     "SessionArmorError",
     "SessionAssurance",
     "SessionConfigurationError",
+    "StepUpRequirement",
     "parse_audit_line",
     "verify_audit_entry",
     "verify_audit_log",

@@ -430,3 +430,18 @@ def test_review_reports_an_unusable_audit_signing_key_without_echoing_it() -> No
     assert "SESSION_ARMOR_AUDIT_SIGNING_KEY" in weak["structuredContent"]["findings"][0]["message"]
     assert short not in json.dumps(weak)
     assert finding_ids(strong) == []
+
+
+def test_step_up_reference_matches_the_package() -> None:
+    from session_armor import step_up
+    from session_armor.adapters import django as adapter
+
+    public = mcp_server._resource_data(CONTRACT, "public-apis")
+
+    assert set(public["stepUpReasons"]) == step_up.STEP_UP_REASONS
+    for path in public["viewDecorators"]:
+        module, _, name = path.rpartition(".")
+        assert module == "session_armor.adapters.django" and name in adapter.__all__
+    for reason in step_up.STEP_UP_REASONS:
+        assert reason in REFERENCE["recipes"]["sudo_mode_view"]["code"]
+    assert "session_armor.verify_audit" in public["commands"][0]

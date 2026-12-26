@@ -22,7 +22,7 @@
   "publicAccess": {
     "mcpEndpoint": "sessionarmor-mcp stdio server installed with the package; python mcp/server.py from a source checkout",
     "pythonPackage": "pip install SessionArmor",
-    "pythonApi": ["SessionAssurance", "AssuranceStatus", "GateDecision", "GateOutcome", "AuditSealer", "AuditLogReport", "verify_audit_log", "verify_audit_entry", "parse_audit_line"],
+    "pythonApi": ["SessionAssurance", "AssuranceStatus", "GateDecision", "GateOutcome", "AuditSealer", "AuditLogReport", "verify_audit_log", "verify_audit_entry", "parse_audit_line", "StepUpRequirement"],
     "djangoAdapter": "pip install \"SessionArmor[django]\"; from session_armor.adapters.django import AuditMiddleware, GateMiddleware, SessionSecurityMiddleware",
     "cli": ["sessionarmor-mcp"],
     "docsUrl": "https://github.com/Tunet-xyz/session_armor/blob/main/docs/README.md",
@@ -53,7 +53,7 @@
       "mimeType": "application/json",
       "data": {
         "middleware": ["session_armor.adapters.django.SessionSecurityMiddleware", "session_armor.adapters.django.AuditMiddleware", "session_armor.adapters.django.GateMiddleware"],
-        "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode", "AuditSealer", "AuditLogReport"],
+        "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode", "AuditSealer", "AuditLogReport", "StepUpRequirement"],
         "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY"],
         "extensionPoints": ["exempt_paths", "get_fingerprint_factors(request)", "binding_digests(request)", "get_critical_claims(user)", "rebaseline_claims(request, user=None, *, refresh_assurance=False)", "refresh_assurance(request, user=None)", "establish(request, user=None)", "SessionSecurityMiddleware.establish_on_login (user_logged_in receiver)", "get_sessions_valid_after(user)", "get_login_url(request)", "SessionSecurityMiddleware.has_state(session)", "SessionSecurityMiddleware.discard_state(session)", "get_user_identity(request)", "AuditMiddleware.get_audit_path(request)", "GateMiddleware.check(request) -> GateDecision", "GateMiddleware.on_reject(request, decision)", "GateMiddleware.get_state_version(request)", "GateMiddleware.get_cached_decision(request)", "GateMiddleware.error_cache_ttl", "GateMiddleware.follow_session_exemptions"],
         "agentAccess": {
@@ -63,7 +63,10 @@
         "djangoApp": "session_armor.adapters.django (optional; registers the system checks)",
         "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017"],
         "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"],
-        "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"]
+        "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"],
+        "viewDecorators": ["session_armor.adapters.django.require_trusted_session"],
+        "stepUpReasons": ["binding_factor_required", "claims_binding_required", "recent_login_required", "trusted_session_required"],
+        "commands": ["python -m session_armor.verify_audit FILE... (exit 0 verified, 1 findings, 2 not checked)"]
       }
     },
     {
@@ -138,6 +141,12 @@
           "goal": "Turn on sealed audit events and verify logs for tampering (recipe sealed_audit_log).",
           "modes": ["mcp-tools", "python-api"],
           "approval": "user reviews where the signing key is stored and who can read it"
+        },
+        {
+          "id": "protect_sensitive_view",
+          "goal": "Require a verified session and a recent login for a sensitive view with require_trusted_session (recipe sudo_mode_view).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "user chooses which views are sensitive and the max_age for each"
         }
       ]
     },
@@ -207,6 +216,11 @@
             "summary": "Seal audit events with an HMAC and a per-process sequence number, then verify a log for altered, forged, replayed and missing events.",
             "requires": "SessionArmor (verification needs no Django)",
             "code": "# settings.py of the application: at least 32 random bytes, from a secret manager.\n#   SESSION_ARMOR_AUDIT_SIGNING_KEY = os.environ[\"AUDIT_SIGNING_KEY\"]\n# Every AUDIT / AUDIT_DENIED line then ends with \"chain\", \"seq\" and \"mac\".\n\n# verify_audit.py, run where the logs are collected:\nimport json\n\nfrom session_armor import AuditSealer, verify_audit_log\n\nkey = b\"k\" * 32  # the same key, read from the secret manager\n\n# Stand-in for the application's log: three sealed events from one process.\nsealer = AuditSealer(key)\nlines = [\n    \"2026-01-01 12:00:00 AUDIT \" + json.dumps(sealer.seal({\"event\": \"request.completed\", \"uid\": \"42\"})),\n    \"2026-01-01 12:00:01 AUDIT_DENIED \" + json.dumps(sealer.seal({\"event\": \"session.terminated\", \"uid\": \"42\"})),\n    \"2026-01-01 12:00:02 AUDIT \" + json.dumps(sealer.seal({\"event\": \"request.completed\", \"uid\": \"7\"})),\n]\n\nreport = verify_audit_log(lines, key)\nassert report.ok and report.verified == 3\n\n# Someone who can edit the log removes the termination event.\nreport = verify_audit_log([lines[0], lines[2]], key)\nassert not report.ok\nassert [(line, expected, found) for line, _chain, expected, found in report.gaps] == [(2, 2, 3)]\n\n# Or rewrites a user id: the seal no longer verifies.\nreport = verify_audit_log([lines[0].replace('\"42\"', '\"1\"'), lines[1], lines[2]], key)\nassert not report.ok\nassert report.invalid == (1,)\n"
+          },
+          "sudo_mode_view": {
+            "summary": "Require a SessionArmor-verified session and a login within the last N seconds before a sensitive view runs (sudo mode).",
+            "requires": "SessionArmor with Django, SessionSecurityMiddleware installed, and establish_on_login connected (recipe bind_sessions_at_login)",
+            "code": "# billing/views.py\nfrom django.http import HttpResponse, JsonResponse\nfrom django.utils.decorators import method_decorator\nfrom django.views import View\n\nfrom session_armor.adapters.django import require_trusted_session\n\n\n# A login within the last 10 minutes. A GET that does not qualify is redirected\n# to LOGIN_URL and returns here afterwards; any other method gets 403.\n@require_trusted_session(max_age=600)\ndef export_billing(request):\n    return HttpResponse(\"export\")\n\n\n# Also require the bindings a sensitive action depends on.\n@require_trusted_session(max_age=300, binding_factors={\"ip\"}, claims_bound=True)\ndef create_api_key(request):\n    return HttpResponse(\"created\")\n\n\n# For an API, answer with JSON instead of a redirect. decision.reason is\n# trusted_session_required, recent_login_required, binding_factor_required\n# or claims_binding_required.\ndef reauthenticate(request, decision):\n    return JsonResponse({\"error\": \"reauthentication_required\", \"reason\": decision.reason}, status=401)\n\n\n@method_decorator(require_trusted_session(max_age=600, on_fail=reauthenticate), name=\"dispatch\")\nclass RotateKeys(View):\n    def post(self, request):\n        return JsonResponse({\"rotated\": True})\n\n\n# The same check without Django:\nfrom session_armor import StepUpRequirement\n\nassert not StepUpRequirement(max_age=600).check(None).passed\n"
           },
           "access_gate_step_up": {
             "summary": "Authorize with AccessGate using SessionArmor's evidence: any action needs a trusted session, a sensitive one a recent sign-in.",

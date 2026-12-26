@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `require_trusted_session`, a Django view decorator for sensitive actions. It
+  runs the view only for a session SessionArmor verified on this request, and
+  `max_age` requires a login within that many seconds ("sudo mode");
+  `binding_factors` and `claims_bound` require those bindings. A GET or HEAD
+  that does not qualify is redirected to log in and returns to its own path;
+  other methods get `403`; `on_fail` replaces both. Sync, async and
+  class-based views are supported. The framework-neutral
+  `session_armor.StepUpRequirement.check()` returns the `GateDecision` behind
+  it.
+- `python -m session_armor.verify_audit FILE...` verifies sealed audit logs from
+  the command line: exit status `0` verified, `1` altered, forged, unsigned,
+  replayed or missing events (listed with file and line), `2` the logs could
+  not be checked. The key comes from an environment variable or a file, never
+  from the command line.
 - Tamper-evident audit events. With `SESSION_ARMOR_AUDIT_SIGNING_KEY` set (at
   least 32 bytes), every line `AuditMiddleware` and
   `SessionSecurityMiddleware` write on the audit logger carries `chain` (the

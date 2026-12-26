@@ -324,6 +324,45 @@ digests of each binding factor (`hash_ip(value, length=12)` with the audit
 pepper), so logs can show which factor changed without holding a raw IP or
 User-Agent.
 
+## Requiring a recent login for sensitive views
+
+Being signed in is not enough for some actions: changing an email address,
+exporting data, creating an API key. `require_trusted_session` runs a view only
+for a session SessionArmor verified on this request, and `max_age` adds "sudo
+mode", a login within the last N seconds:
+
+```python
+from session_armor.adapters.django import require_trusted_session
+
+
+@require_trusted_session(max_age=600)  # logged in within the last 10 minutes
+def export_billing(request):
+    ...
+```
+
+A request that does not qualify never reaches the view. A GET or HEAD is
+redirected to `LOGIN_URL` with `next` set to the request's own path, so the
+user logs in and returns; any other method gets `403`, because its body cannot
+be replayed after a login. The session itself is not terminated.
+
+| Option | Requires |
+| --- | --- |
+| none | Trusted SessionArmor evidence on this request |
+| `max_age=600` | The session was established (the user logged in) at most 600 seconds ago |
+| `binding_factors={"ip"}` | The session is bound to each named factor |
+| `claims_bound=True` | The session is bound to the user's critical claims |
+| `on_fail=handler` | `handler(request, decision)` builds the response; `decision.reason` is `trusted_session_required`, `recent_login_required`, `binding_factor_required`, or `claims_binding_required` |
+| `login_url`, `redirect_field_name` | Where a GET is sent, and the name of the return parameter (`None` omits it) |
+
+`max_age` counts from when the session was established, so connect
+`SessionSecurityMiddleware.establish_on_login` to `user_logged_in` (see
+[the quick start](#quick-start)); without it, logging in again as the same user
+does not restart the clock and the view stays closed. Use
+`method_decorator(require_trusted_session(...), name="dispatch")` on class-based
+views; async views are supported. The check itself is framework-neutral:
+`session_armor.StepUpRequirement(max_age=600).check(assurance)` returns a
+`GateDecision`.
+
 ## AccessGate integration
 
 SessionArmor and AccessGate are complementary boundaries. SessionArmor decides
@@ -440,6 +479,23 @@ showing it. Three limits to plan for:
 - A line the logger drops for its level uses no number, so a level filter does
   not read as a gap. A handler that fails after the logger accepted the line
   does: a gap means "missing", whatever the cause.
+
+The same check runs from the command line, for a cron job or a log pipeline.
+The key is read from the `SESSION_ARMOR_AUDIT_SIGNING_KEY` environment variable
+(or `--key-env NAME`, or `--key-file PATH`), never from the command line:
+
+```console
+$ python -m session_armor.verify_audit /var/log/app/audit.log.1 /var/log/app/audit.log
+1284 sealed event(s) verified, 37 other line(s) ignored, 2 finding(s).
+/var/log/app/audit.log:212: altered or forged (the seal does not verify)
+/var/log/app/audit.log:340: 3 event(s) missing before this line (chain 983af676, expected 118, found 121)
+```
+
+It exits `0` when every audit line verifies, `1` when it finds an altered,
+forged, unsigned, replayed, or missing event, and `2` when the logs could not
+be checked (no key, an unreadable file, or no sealed event at all). Give rotated
+files oldest first; `--from-start` requires every chain to begin at event 1, and
+`--json` prints the findings for a pipeline.
 
 Hooks cannot supply `chain`, `seq`, or `mac`; a custom `format_entry()` receives
 the sealed event and must write those fields unchanged for the line to verify.
