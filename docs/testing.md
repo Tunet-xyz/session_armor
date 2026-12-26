@@ -111,3 +111,21 @@ session_data["user_id"] = "user-42"
 
 `make_test_guard()` signs with `TEST_STATE_KEY`, a fixed key published in this
 package. Never configure a deployment with it.
+
+## Moving time in a test with AccessGate
+
+`SessionAssurancePolicy` keeps the clock it was created with (`time.time` by
+default). A test that patches `time.time` to make a session older therefore
+moves SessionArmor's clock but not the policy's, and the policy denies with
+`future_verification`. Give the policy a clock that is looked up on each call:
+
+```python
+import time
+
+from access_gate import SessionAssurancePolicy
+
+policy = SessionAssurancePolicy(max_session_age=300, clock=lambda: time.time())
+```
+
+`tests/test_access_gate_frameworks.py` in this repository does this to test a
+step-up under FastAPI and Flask.
