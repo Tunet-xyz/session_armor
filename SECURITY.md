@@ -4,10 +4,10 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.1.x   | :white_check_mark: |
-| < 1.1   | :x:                |
+| 1.2.x   | :white_check_mark: |
+| < 1.2   | :x:                |
 
-Security fixes target the 1.1.x line. Check the
+Security fixes target the 1.2.x line. Check the
 [PyPI release history](https://pypi.org/project/SessionArmor/#history) for available
 versions and the [changelog](CHANGELOG.md) for upgrade instructions.
 

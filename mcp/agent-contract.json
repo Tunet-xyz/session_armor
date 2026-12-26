@@ -12,7 +12,7 @@
   "server": {
     "name": "session-armor-public-contract-mcp",
     "title": "SessionArmor Public Agent Contract",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "transport": "stdio",
     "required": true,
     "documentationUrl": "https://github.com/Tunet-xyz/session_armor/tree/main/mcp",
@@ -224,7 +224,7 @@
           },
           "access_gate_step_up": {
             "summary": "Authorize with AccessGate using SessionArmor's evidence: any action needs a trusted session, a sensitive one a recent sign-in.",
-            "requires": "SessionArmor[django] and AccessGate[django] 1.1 or later",
+            "requires": "SessionArmor[django] and AccessGate[django] 1.2 or later",
             "code": "# payouts/views.py\nfrom django.http import JsonResponse\n\nfrom access_gate import AuthorizationEngine, RolePolicy, SessionAssurancePolicy\nfrom access_gate.adapters.django import DjangoAuthorizer\nfrom session_armor.adapters.django import SessionSecurityMiddleware\n\nauthorizer = DjangoAuthorizer(\n    AuthorizationEngine(\n        [\n            # Deny-only: a trusted session never grants anything by itself.\n            SessionAssurancePolicy(),\n            SessionAssurancePolicy(\n                actions={\"payout.approve\"},\n                max_session_age=900,  # signed in during the last 15 minutes\n                required_binding_factors={\"ip\"},\n                name=\"payout_step_up\",\n            ),\n            RolePolicy({\"treasurer\"}, actions={\"payout.read\", \"payout.approve\"}),\n        ]\n    )\n)\n\n\n@authorizer.require(\"payout.read\")\ndef payout_list(request):\n    return JsonResponse({\"payouts\": []})\n\n\ndef payout_approve(request, payout_id: str):\n    # Slow work happened since the middleware ran: re-verify the session first.\n    # This can withdraw trust, never grant it.\n    SessionSecurityMiddleware(lambda request: request).refresh_assurance(request)\n    decision = authorizer.check(request, \"payout.approve\")\n    if not decision.allowed:\n        return JsonResponse({\"error\": \"sign in again to approve\"}, status=403)\n    return JsonResponse({\"approved\": payout_id})\n"
           }
         },

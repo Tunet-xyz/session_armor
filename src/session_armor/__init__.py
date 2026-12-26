@@ -35,4 +35,4 @@ __all__ = [
     "verify_audit_log",
 ]
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

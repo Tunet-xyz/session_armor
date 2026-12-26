@@ -71,7 +71,8 @@ request. Relax those arguments only as a reviewed, deliberate choice.
 ## Sensitive actions
 
 Two optional `SessionAssurancePolicy` arguments use evidence the middleware
-already publishes, for actions that need more than a live session:
+already publishes, for actions that need more than a live session. They need
+AccessGate 1.2 or later:
 
 ```python
 engine = AuthorizationEngine([

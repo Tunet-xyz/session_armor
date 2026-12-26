@@ -23,14 +23,37 @@ session layer.
 
 All three are **hookable** — override methods to customize behavior without touching internals.
 
-## Version 1.1
+## Version 1.2
 
 The documented assurance contracts, typed gate decisions, explicit Django adapter,
 extension hooks, and `sessionarmor-mcp` entry point form the stable 1.x API.
 The dependency-free core supports Python 3.10–3.13; the Django extra supports
 Django 4.2–6.x (`<7`). Use a Django version still receiving upstream security
 updates. The `session-armor.assurance/v1` schema remains unchanged. Version 1.1
-adds Django 6 support and the `python -m session_armor.mcp` entry point.
+added Django 6 support and the `python -m session_armor.mcp` entry point.
+
+Version 1.2 adds server-side session revocation, required establishment at
+login, Django system checks, tamper-evident audit events with a log verifier,
+step-up views that require a recent login, and MCP tools that review settings.
+It also closes four ways a request could skip a check, so read these before
+upgrading from 1.1:
+
+- A user object that is falsy while authenticated (a claims mapping with
+  `__len__`, for example) is now checked like any other; before, its requests
+  passed every middleware unchecked.
+- A path with a `.` or `..` segment is never exempt. If you relied on such a
+  path matching `exempt_paths`, exempt the normalized path instead.
+- A gate with `requires_trusted_session = True` accepts only SessionArmor's own
+  `SessionAssurance`. A test double with a truthy `trusted` attribute no longer
+  satisfies it; build real evidence instead.
+- Altered session state with old timestamps is reported as
+  `state_integrity_failure` at `WARNING`, not as a routine timeout, so alerts
+  keyed on termination reasons may fire where they were silent.
+
+The default audit `uid` is now the subject identifier as a string, and a user
+with an empty `sub` is named by its primary key. New settings default to the
+1.1 behaviour: nothing is sealed, revoked, or required at login until you turn
+it on.
 
 Upgrading from 0.5 keeps the explicit imports below (0.6.0 was never published
 to PyPI; its changes ship in 1.0.0). Older integrations

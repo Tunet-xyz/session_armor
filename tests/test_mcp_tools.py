@@ -367,7 +367,7 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
     if "access_gate" in recipe["code"]:
         access_gate = pytest.importorskip("access_gate")
         if not hasattr(access_gate, "SESSION_ASSURANCE_SCHEMA"):
-            pytest.skip("this recipe needs AccessGate 1.1 with step-up session requirements")
+            pytest.skip("this recipe needs AccessGate 1.2 with step-up session requirements")
 
     # Definitions and settings only: running a recipe handles no request.
     exec(compile(recipe["code"], f"recipe:{name}", "exec"), {"__name__": "__main__"})  # noqa: S102

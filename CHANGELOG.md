@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-26
+
 ### Added
 
 - `require_trusted_session`, a Django view decorator for sensitive actions. It
@@ -404,7 +406,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fail_open=False` as defense-grade default on GateMiddleware.
 - CI/CD with GitHub Actions (tests on Python 3.10–3.13, PyPI publishing via trusted publishing).
 
-[Unreleased]: https://github.com/Tunet-xyz/session_armor/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/Tunet-xyz/session_armor/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/Tunet-xyz/session_armor/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/Tunet-xyz/session_armor/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Tunet-xyz/session_armor/releases/tag/v1.0.0
 [0.5.0]: https://github.com/Tunet-xyz/session_armor/releases/tag/v0.5.0
