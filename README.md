@@ -71,6 +71,7 @@ SESSION_ARMOR_BIND_IP = True
 SESSION_ARMOR_BIND_USER_AGENT = True
 SESSION_ARMOR_DETECT_CLAIM_DRIFT = True
 SESSION_ARMOR_REQUIRE_BINDING = True
+SESSION_ARMOR_REQUIRE_ESTABLISH = False  # True: only establish() binds a session
 SESSION_ARMOR_CLOCK_SKEW = 60
 SESSION_ARMOR_LAST_ACTIVE_RESOLUTION = 0
 SESSION_ARMOR_NO_STORE = True
@@ -132,8 +133,9 @@ back to it in a loop. The view that records acceptance should call
 `ComplianceGate.invalidate(request)`; otherwise the cached rejection holds for
 the full TTL.
 
-A gate with `requires_trusted_session = True` rejects every path that
-`SessionSecurityMiddleware` exempts, unless its own `exempt_paths` repeat them.
+A gate with `requires_trusted_session = True` passes only requests carrying
+SessionArmor's own trusted `request.session_assurance`, so it rejects every path
+that `SessionSecurityMiddleware` exempts, unless its own `exempt_paths` repeat them.
 Set `follow_session_exemptions = True` to let those requests through instead.
 
 If `check()` raises, `on_error()` turns the failure into a rejection, and that
@@ -225,10 +227,33 @@ MySessionSecurity.discard_state(request.session)
 MySessionSecurity(lambda request: request).establish(request, user)
 ```
 
+To bind every `django.contrib.auth.login()` without touching the login views,
+connect the receiver once, for example in `AppConfig.ready()`:
+
+```python
+from django.contrib.auth.signals import user_logged_in
+
+user_logged_in.connect(MySessionSecurity.establish_on_login)
+```
+
+With every login bound, set `SESSION_ARMOR_REQUIRE_ESTABLISH = True`. An
+authenticated session that was never established is then terminated
+(`session_not_established`) instead of being bound to whichever client presents
+its cookie first. Roll it out after the receiver or the `establish()` call is
+live, since sessions without SessionArmor state are signed out once. A login
+the receiver cannot bind (no client address, as with the test client's
+`force_login()`) is logged and left unestablished, so tests that use it keep
+the setting off or call `establish()` themselves.
+
+The subject is named by `get_subject_identifier(user)`: the first of `sub`,
+`pk`, and `id` that is neither `None` nor empty. Gates and audit events use the
+same identifier.
+
 `exempt_paths` are matched against `request.path_info`, the path Django routes
 on, so leave any deployment mount prefix out of them. Matching respects path
 segments: `/health` exempts `/health` and `/health/live` but not
-`/health-internal`, and `/` exempts only the root URL.
+`/health-internal`, and `/` exempts only the root URL. A path with a `.` or
+`..` segment, such as `/static/../admin/`, is never exempt.
 
 To diagnose a `fingerprint_mismatch`, `binding_digests(request)` returns keyed
 digests of each binding factor (`hash_ip(value, length=12)` with the audit
@@ -295,10 +320,12 @@ logger, whatever the middleware order: one `session.terminated` event with the
 Timeouts (`idle_timeout`, `absolute_timeout`) are logged at `INFO`. Every other
 reason is logged at `WARNING` with the `AUDIT_DENIED` prefix:
 `fingerprint_mismatch`, `claim_drift`, `state_integrity_failure`,
-`session_evaluation_error`, and the four reasons for incomplete, unsupported,
-malformed, or future-dated session state (`partial_security_state`,
+`session_evaluation_error`, `session_not_established` (only with
+`SESSION_ARMOR_REQUIRE_ESTABLISH`), and the four reasons for incomplete,
+unsupported, malformed, or future-dated session state (`partial_security_state`,
 `unsupported_security_state`, `invalid_security_state`, and
-`future_security_state`).
+`future_security_state`). State is verified before its timestamps are read, so
+altered state is a `state_integrity_failure`, never a timeout.
 
 `AuditMiddleware`'s hooks do not apply to this event. If your `AuditMiddleware`
 subclass changes `logger_name`, set the same name as `audit_logger_name` on

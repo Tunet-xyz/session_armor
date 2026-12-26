@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SESSION_ARMOR_REQUIRE_ESTABLISH` (default `False`). When `True`, an
+  authenticated session that `establish()` never bound is terminated with the
+  new reason `session_not_established` instead of being bound to the first
+  client that presents its cookie. This closes the trust-on-first-use window
+  the threat model lists as a residual risk, including an unbound login cookie
+  replayed against a signed-cookie session backend.
+- `SessionSecurityMiddleware.establish_on_login`, a receiver for Django's
+  `user_logged_in` signal that calls `establish()` for every login:
+  `user_logged_in.connect(MySessionSecurity.establish_on_login)`. A login it
+  cannot bind is logged and left unestablished; configuration errors propagate.
+- `session_armor.adapters.django.utils.subject_identifier(user)`: the first of
+  `sub`, `pk`, and `id` that is neither `None` nor empty, as a string.
+
+### Changed
+
+- Session state, assurance evidence, the gate cache scope, and audit events name
+  the subject through `subject_identifier()`. An empty `sub` now counts as
+  absent, so such a user is named by its primary key; before, every request of
+  that user was terminated with `session_evaluation_error` and every gate
+  rejected it. `AuditMiddleware`'s default `uid` is that identifier as a
+  string: a non-string `sub` such as a UUID no longer fails the event with
+  `AuditEmissionError`, and a user with only `id` is no longer recorded with an
+  empty `uid`.
+- `SessionAssurance` refuses to issue trusted evidence whose times are out of
+  order (`established_at <= last_activity_at <= verified_at`) and evidence
+  naming more than 32 binding factors, the limits AccessGate's
+  `SessionAssurancePolicy` applies when it reads the evidence. The middleware
+  never produced either.
+
+### Security
+
+- `is_authenticated()` no longer consults the user object's own truth value. A
+  user class that defines `__len__` or `__bool__` (a claims mapping, for
+  example) could be falsy while authenticated, and such a request passed
+  `SessionSecurityMiddleware`, `AuditMiddleware`, and every gate unchecked.
+- Session state is verified before its timestamps are acted on. Altered state
+  with old timestamps used to be reported as `absolute_timeout` or
+  `idle_timeout`, run `on_timeout()`, and be audited at `INFO` as routine; it is
+  now `state_integrity_failure` at `WARNING` (`AUDIT_DENIED`). A session that
+  has really expired is still a timeout, from any client.
+- A path with a `.` or `..` segment is never exempt, in all three middlewares:
+  `/static/../admin/` no longer inherits the exemption of `/static`.
+- A gate with `requires_trusted_session = True` accepts only SessionArmor's own
+  trusted `SessionAssurance`. Another object on `request.session_assurance` with
+  a truthy `trusted` attribute used to satisfy it.
+
 ## [1.1.0] - 2026-12-22
 
 ### Added

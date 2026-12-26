@@ -49,3 +49,34 @@ def test_invalid_assurance_evidence_is_rejected(kwargs) -> None:
 def test_trusted_evidence_requires_all_security_fields() -> None:
     with pytest.raises(ValueError, match="complete"):
         SessionAssurance(status=AssuranceStatus.TRUSTED, reason="validated")
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        {"established_at": 3.0, "last_activity_at": 2.0, "verified_at": 2.0},
+        {"established_at": 1.0, "last_activity_at": 3.0, "verified_at": 2.0},
+        {"established_at": 3.0, "last_activity_at": 3.0, "verified_at": 2.0},
+    ],
+)
+def test_trusted_evidence_requires_an_ordered_timeline(times) -> None:
+    values = {
+        "status": AssuranceStatus.TRUSTED,
+        "reason": "validated",
+        "subject_identifier": "user-1",
+        "session_identifier": "session-1",
+        **times,
+    }
+    with pytest.raises(ValueError, match="established_at <= last_activity_at <= verified_at"):
+        SessionAssurance(**values)
+
+
+def test_evidence_names_at_most_the_factors_access_gate_accepts() -> None:
+    factors = tuple(f"factor-{index}" for index in range(33))
+    with pytest.raises(ValueError, match="at most 32"):
+        SessionAssurance(
+            status=AssuranceStatus.UNVERIFIED, reason="unverified", binding_factors=factors
+        )
+    SessionAssurance(
+        status=AssuranceStatus.UNVERIFIED, reason="unverified", binding_factors=factors[:32]
+    )

@@ -42,6 +42,7 @@ SessionArmor assumes the application already uses:
 | Idle timeout | 30 minutes | Balance exposure against expected user workflows. |
 | IP binding | Enabled | Tune for mobile, VPN, and proxy behavior. |
 | User-Agent binding | Enabled | Treat as a weak continuity signal, not identity proof. |
+| Establishment required | Off | Turn `SESSION_ARMOR_REQUIRE_ESTABLISH` on once every login calls `establish()` (or the `establish_on_login` receiver is connected); until then the first request binds the session. |
 | Trusted proxy depth | 0 | Forwarded headers are ignored until both an exact depth and exact trusted CIDRs are configured. |
 | Audit pepper | `SECRET_KEY` fallback | Prefer a dedicated secret where rotation or cross-service correlation matters. |
 | Gate failure behavior | Closed | Override only after explicitly accepting the availability/security tradeoff. |
@@ -49,10 +50,11 @@ SessionArmor assumes the application already uses:
 ## Release and rollout checklist
 
 1. Verify middleware ordering after Django session and authentication middleware.
-2. Confirm proxy depth using requests observed through the production ingress path.
-3. Exercise fingerprint changes, idle/absolute expiry, claim drift, exempt paths, and custom rejection responses.
-4. Verify that audit output contains no secrets or unnecessary personal data from custom hooks.
-5. Test gate invalidation and revocation behavior, including long-lived sessions.
-6. Roll out with observable rejection reasons (each `session.terminated` audit event names one) and a documented recovery path for false positives.
+2. Bind sessions at login (`establish()` or the `establish_on_login` receiver), then set `SESSION_ARMOR_REQUIRE_ESTABLISH = True`.
+3. Confirm proxy depth using requests observed through the production ingress path.
+4. Exercise fingerprint changes, idle/absolute expiry, claim drift, exempt paths, and custom rejection responses.
+5. Verify that audit output contains no secrets or unnecessary personal data from custom hooks.
+6. Test gate invalidation and revocation behavior, including long-lived sessions.
+7. Roll out with observable rejection reasons (each `session.terminated` audit event names one) and a documented recovery path for false positives.
 
 For vulnerability reporting and supported versions, see [`SECURITY.md`](../SECURITY.md).

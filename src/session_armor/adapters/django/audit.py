@@ -15,7 +15,14 @@ from enum import Enum
 from django.http.response import HttpResponseBase
 
 from ...exceptions import AuditEmissionError, SessionConfigurationError
-from .utils import get_client_ip, hash_ip, is_authenticated, path_is_exempt, sanitize_for_log
+from .utils import (
+    get_client_ip,
+    hash_ip,
+    is_authenticated,
+    path_is_exempt,
+    sanitize_for_log,
+    subject_identifier,
+)
 
 _FIELD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}\Z")
 # error_type is library evidence on request.failed events: hooks may neither
@@ -159,8 +166,8 @@ class AuditMiddleware:
         return getattr(request, "path", "")
 
     def get_user_identity(self, request) -> Mapping[str, object]:
-        user = request.user
-        return {"uid": getattr(user, "sub", None) or str(getattr(user, "pk", ""))}
+        # The identifier session.terminated events and assurance evidence carry.
+        return {"uid": subject_identifier(request.user)}
 
     def get_extra_fields(self, request, response) -> Mapping[str, object]:
         return {}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -46,6 +47,32 @@ class TestAuditMiddleware:
         prefix, payload = caplog.records[0].message.split(" ", 1)
         assert prefix == "AUDIT"
         assert json.loads(payload)["rid"] == request_id
+
+    @pytest.mark.parametrize(
+        ("attributes", "uid"),
+        [
+            ({"sub": uuid.UUID(int=7), "pk": 42}, "00000000-0000-0000-0000-000000000007"),
+            ({"sub": "", "pk": 42}, "42"),
+            ({"pk": None, "id": 9}, "9"),
+        ],
+    )
+    def test_default_identity_is_the_subject_identifier_as_a_string(self, caplog, attributes, uid):
+        request = make_request()
+        request.user = type("User", (), {"is_authenticated": True, **attributes})()
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            AuditMiddleware(ok_response)(request)
+        assert json.loads(caplog.records[0].message.split(" ", 1)[1])["uid"] == uid
+
+    def test_a_falsy_user_object_is_still_audited(self, caplog):
+        class ClaimsUser(FakeUser):
+            def __len__(self):
+                return 0
+
+        request = make_request()
+        request.user = ClaimsUser()
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            AuditMiddleware(ok_response)(request)
+        assert len(caplog.records) == 1
 
     def test_unauthenticated_and_exempt_requests_are_not_logged(self, caplog):
         class Exempt(AuditMiddleware):

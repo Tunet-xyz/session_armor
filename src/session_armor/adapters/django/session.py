@@ -17,7 +17,7 @@ from django.http.response import HttpResponseBase
 from django.shortcuts import redirect
 from django.utils.functional import Promise
 
-from ...assurance import AssuranceStatus, SessionAssurance
+from ...assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
 from ...exceptions import SessionConfigurationError
 from .utils import (
     _secret_bytes,
@@ -26,6 +26,7 @@ from .utils import (
     is_authenticated,
     path_is_exempt,
     sanitize_for_log,
+    subject_identifier,
 )
 
 _STATE_VERSION = 1
@@ -203,9 +204,15 @@ class SessionSecurityMiddleware:
                     "last-active resolution must be smaller than the idle timeout."
                 )
 
+            require_establish = _boolean("SESSION_ARMOR_REQUIRE_ESTABLISH", False)
             if "_sa_version" not in request.session:
                 if any(str(key).startswith(_PREFIX) for key in request.session.keys()):
                     violation = "partial_security_state"
+                elif require_establish:
+                    # No trust on first use: only establish() binds a session,
+                    # so a cookie that was never bound at login is refused
+                    # instead of being bound to whichever client presents it.
+                    violation = "session_not_established"
                 else:
                     self._init_session(request, now)
 
@@ -277,12 +284,13 @@ class SessionSecurityMiddleware:
         )
 
     def get_subject_identifier(self, user) -> str:
-        value = getattr(user, "sub", None)
-        if value is None:
-            value = getattr(user, "pk", None)
-        if value is None:
-            value = getattr(user, "id", None)
-        return "" if value is None else str(value)
+        """Return the subject's stable identifier: ``sub``, else ``pk``, else ``id``.
+
+        An empty value counts as absent, so a user whose ``sub`` is ``""`` is
+        named by its primary key instead of being refused on every request.
+        """
+
+        return subject_identifier(user)
 
     def get_login_url(self, request) -> str:
         return getattr(settings, "LOGIN_URL", "/")
@@ -391,11 +399,40 @@ class SessionSecurityMiddleware:
             raise ValueError("establish() requires a subject identifier.")
         self._init_session(request, time.time(), user=subject)
 
+    @classmethod
+    def establish_on_login(cls, sender=None, *, request=None, user=None, **kwargs) -> None:
+        """Signal receiver that calls :meth:`establish` for every Django login.
+
+        Connect it once, for example in ``AppConfig.ready()``::
+
+            user_logged_in.connect(MySessionSecurity.establish_on_login)
+
+        ``django.contrib.auth.login()`` then binds each new session to the
+        client that logged in, which ``SESSION_ARMOR_REQUIRE_ESTABLISH = True``
+        requires. A login that cannot be bound (no request, no session, no
+        client address behind the configured proxies) is logged and left
+        unestablished rather than failing the login: with the setting on, its
+        first request is refused; with it off, that request binds the session.
+        Configuration errors still propagate.
+        """
+
+        del sender, kwargs
+        if request is None or user is None:
+            logger.warning("SessionArmor could not establish a login without a request and user")
+            return
+        try:
+            cls(lambda _request: HttpResponseBase()).establish(request, user)
+        except SessionConfigurationError:
+            raise
+        except Exception:
+            # The record adds no request path, header or claim value of its own.
+            logger.warning("SessionArmor could not establish the session at login", exc_info=True)
+
     def _factor_items(self, request) -> tuple[tuple[str, str], ...]:
         factors = self.get_fingerprint_factors(request)
         if not isinstance(factors, Mapping):
             raise TypeError("get_fingerprint_factors() must return a mapping.")
-        if len(factors) > 32:
+        if len(factors) > MAX_BINDING_FACTORS:
             raise ValueError("too many fingerprint factors.")
         items: list[tuple[str, str]] = []
         for name, value in sorted(factors.items()):
@@ -475,12 +512,6 @@ class SessionSecurityMiddleware:
         seen = _stored_timestamp(request.session.get("_sa_seen_at"))
         if started is None or seen is None or seen < started:
             return "invalid_security_state"
-        if started > now + clock_skew or seen > now + clock_skew:
-            return "future_security_state"
-        if now - started > absolute_timeout:
-            return "absolute_timeout"
-        if now - seen > idle_timeout:
-            return "idle_timeout"
 
         stored_binding = request.session.get("_sa_binding_mac")
         stored_claims = request.session.get("_sa_claims_mac")
@@ -491,11 +522,20 @@ class SessionSecurityMiddleware:
             or not isinstance(stored_state, str)
         ):
             return "invalid_security_state"
+        # Integrity first: the timestamps are acted on only once the state MAC
+        # covers them. Otherwise altered state with old timestamps would be
+        # reported, and audited, as a routine timeout.
         state = _verified_with(
             lambda key: self._state_mac(request, user=user, key=key), stored_state
         )
         if state is None:
             return "state_integrity_failure"
+        if started > now + clock_skew or seen > now + clock_skew:
+            return "future_security_state"
+        if now - started > absolute_timeout:
+            return "absolute_timeout"
+        if now - seen > idle_timeout:
+            return "idle_timeout"
         binding = _verified_with(lambda key: self._binding_mac(request, key=key), stored_binding)
         if binding is None:
             return "fingerprint_mismatch"

@@ -14,6 +14,7 @@ from session_armor.adapters.django.utils import (
     is_authenticated,
     path_is_exempt,
     sanitize_for_log,
+    subject_identifier,
 )
 
 
@@ -286,6 +287,35 @@ class TestIsAuthenticated:
         req = FakeRequest()
         assert is_authenticated(req) is False
 
+    @pytest.mark.parametrize(("dunder", "falsy"), [("__len__", 0), ("__bool__", False)])
+    def test_a_falsy_user_object_is_still_authenticated(self, dunder, falsy):
+        # A claims mapping or similar user type may be empty, or falsy, while
+        # authenticated; its own truth value must not skip the middleware.
+        req = FakeRequest()
+        req.user = type("ClaimsUser", (FakeUser,), {dunder: lambda self: falsy})()
+        assert not req.user
+        assert is_authenticated(req) is True
+
+
+class TestSubjectIdentifier:
+    @pytest.mark.parametrize(
+        ("attributes", "expected"),
+        [
+            ({"sub": "auth0|abc", "pk": 4, "id": 4}, "auth0|abc"),
+            ({"sub": None, "pk": 4}, "4"),
+            ({"sub": "", "pk": 4}, "4"),
+            ({"pk": None, "id": 9}, "9"),
+            ({"pk": 0}, "0"),
+            ({"sub": "", "pk": "", "id": None}, ""),
+            ({}, ""),
+        ],
+    )
+    def test_first_non_empty_of_sub_pk_and_id(self, attributes, expected):
+        assert subject_identifier(type("User", (), attributes)()) == expected
+
+    def test_no_user(self):
+        assert subject_identifier(None) == ""
+
 
 # ── sanitize_for_log ─────────────────────────────────────────────────────
 
@@ -346,3 +376,27 @@ class TestPathIsExempt:
         assert path_is_exempt("/admin/", ("/",)) is False
         assert path_is_exempt("/account/delete/", ("/", "/static/")) is False
         assert path_is_exempt("/static/app.css", ("/", "/static/")) is True
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/static/../admin/",
+            "/static/..",
+            "/static/./admin/",
+            "/static/.",
+            "/../static/app.js",
+            "/./static",
+        ],
+    )
+    def test_dot_segments_are_never_exempt(self, path):
+        assert not path_is_exempt(path, ("/static", "/"))
+
+    @pytest.mark.parametrize(
+        "path", ["/.well-known/security.txt", "/static/..hidden", "/static/a..b/c", "/static/..."]
+    )
+    def test_dots_inside_a_segment_are_ordinary(self, path):
+        assert path_is_exempt(path, ("/static", "/.well-known"))
+
+    def test_prefixes_are_still_validated_for_a_dot_segment_path(self):
+        with pytest.raises(SessionConfigurationError):
+            path_is_exempt("/static/../admin/", ("relative",))

@@ -12,7 +12,12 @@ from django.core.cache import cache
 from django.http import HttpResponse
 from django.test import RequestFactory
 
-from session_armor import GateDecision, SessionAssurance, SessionConfigurationError
+from session_armor import (
+    AssuranceStatus,
+    GateDecision,
+    SessionAssurance,
+    SessionConfigurationError,
+)
 from session_armor.adapters.django import GateMiddleware, SessionSecurityMiddleware
 
 
@@ -309,6 +314,43 @@ class TestGateMiddleware:
         request = make_request()
         request.session_assurance.trusted = False
         assert Sensitive(ok_response)(request).status_code == 403
+
+    def test_only_session_armor_evidence_satisfies_a_trusted_session_requirement(self):
+        class Sensitive(PassGate):
+            requires_trusted_session = True
+
+        # Another object with a truthy ``trusted`` attribute is not evidence.
+        request = make_request()
+        assert request.session_assurance.trusted is True
+        assert Sensitive(ok_response)(request).status_code == 403
+        del request.session_assurance
+        assert Sensitive(ok_response)(request).status_code == 403
+
+        request.session_assurance = SessionAssurance.unverified("exempt_path")
+        assert Sensitive(ok_response)(request).status_code == 403
+
+        request.session_assurance = SessionAssurance(
+            status=AssuranceStatus.TRUSTED,
+            reason="validated",
+            subject_identifier="user-1",
+            session_identifier="session-1",
+            established_at=1.0,
+            verified_at=2.0,
+            last_activity_at=2.0,
+        )
+        assert Sensitive(ok_response)(request).status_code == 200
+
+    def test_cache_scope_names_the_subject_like_the_session_middleware(self):
+        gate = PassGate(ok_response)
+        request = make_request()
+        del request.session_assurance
+        request.user = FakeUser(sub="")
+        request.user.pk = 7
+        assert gate.get_cache_scope(request) == "7"
+        assert gate(request).status_code == 200
+
+        request.user = FakeUser(sub="")
+        assert gate(request).status_code == 403
 
     def test_exempt_paths_match_the_routed_path_not_the_script_prefix(self):
         class Guarded(FailGate):

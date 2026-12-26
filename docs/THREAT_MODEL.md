@@ -28,13 +28,15 @@ corruption into an authenticated pass-through.
 | Threat | Package control | Residual responsibility |
 | --- | --- | --- |
 | Stolen-cookie replay | Keyed continuity factors, absolute/idle expiry, claim binding, session-key rotation, an audit event for each terminated session | Fingerprints are not device identity; call `establish()` at login and keep cookies secure |
-| State confusion or partial migration | Versioned complete state, strict type/range checks, fail-closed flush | Roll out key and settings changes deliberately; list retired state keys in `SESSION_ARMOR_STATE_KEY_FALLBACKS` so existing sessions survive rotation |
+| Unbound session bound by the wrong client | `establish()` and the `establish_on_login` receiver bind at login; `SESSION_ARMOR_REQUIRE_ESTABLISH` refuses a session that was never bound | Establish every login path, then turn the setting on |
+| State confusion or partial migration | Versioned complete state, strict type/range checks, integrity verified before timestamps are acted on, fail-closed flush | Roll out key and settings changes deliberately; list retired state keys in `SESSION_ARMOR_STATE_KEY_FALLBACKS` so existing sessions survive rotation |
 | Digest ambiguity or comparison oracle | Length framing, purpose-separated HMAC-SHA256, constant-time comparison | Keep state keys and the audit pepper secret; drop a key that may have leaked instead of keeping it as a fallback |
 | Forwarded-header spoofing | Ignore-by-default policy, exact hop count, CIDR validation, invalid-chain rejection | Set the proxy depth and CIDRs from the real ingress path |
 | Clock rollback/future state | Finite non-negative timestamps and bounded future skew | Keep server clocks synchronized |
-| Truthy gate result or stale grant | Typed decisions, identity/session cache scope, bounded/versioned sticky passes | Use TTL gates, state versions, or `invalidate()` where access can be revoked |
+| Truthy gate result or stale grant | Typed decisions, only SessionArmor evidence counts as a trusted session, identity/session cache scope, bounded/versioned sticky passes | Use TTL gates, state versions, or `invalidate()` where access can be revoked |
 | Audit forgery or evidence overwrite | Structured JSON, recursive sanitation, reserved fields, full request IDs | Protect log transport, storage, access, and retention; redact secrets in custom audit paths |
-| Authorization/session confusion | Versioned assurance schema, exact subject match, freshness policy, deny-only boundary | Let an authorization layer such as AccessGate make every grant |
+| Authorization/session confusion | Versioned assurance schema, one subject identifier for state, evidence, gates and audit, ordered evidence timeline, exact subject match, freshness policy, deny-only boundary | Let an authorization layer such as AccessGate make every grant |
+| Checks skipped by request shape | Authentication read from `is_authenticated` alone, never the user object's truth value; exemptions matched on the routed path, by segment, never for a path with `.` or `..` segments | Keep `exempt_paths` minimal |
 
 ## Required invariants
 
@@ -63,10 +65,11 @@ controls.
 
 - Fingerprint continuity is not device identity. An attacker with a valid
   cookie and matching observable factors can still replay it.
-- Unless the login view calls `establish()`, the first authenticated request
-  after login binds the session, whichever client sends it. With a stateless
-  backend such as signed cookies, the login cookie stays unbound until it
-  expires.
+- With `SESSION_ARMOR_REQUIRE_ESTABLISH` off (the default), unless the login
+  view calls `establish()`, the first authenticated request after login binds
+  the session, whichever client sends it. With a stateless backend such as
+  signed cookies, the login cookie stays unbound until it expires. Turning the
+  setting on removes this risk: an unestablished session is terminated.
 - IP binding can reject legitimate mobile or privacy-network changes.
 - AccessGate remains the authorization boundary; SessionArmor evidence is a
   prerequisite, not a grant.

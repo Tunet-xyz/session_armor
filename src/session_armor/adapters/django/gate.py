@@ -15,7 +15,7 @@ from django.http.response import HttpResponseBase
 from ...assurance import AssuranceStatus, SessionAssurance
 from ...decisions import GateDecision, GateOutcome
 from ...exceptions import SessionConfigurationError
-from .utils import is_authenticated, path_is_exempt
+from .utils import is_authenticated, path_is_exempt, subject_identifier
 
 logger = logging.getLogger("session_armor.gate")
 _GATE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
@@ -57,9 +57,7 @@ class GateMiddleware:
             return self.get_response(request)
         if self.requires_auth and not is_authenticated(request):
             return self.get_response(request)
-        if self.requires_trusted_session and not bool(
-            getattr(getattr(request, "session_assurance", None), "trusted", False)
-        ):
+        if self.requires_trusted_session and not self._has_trusted_session(request):
             return self._reject(request, GateDecision.reject("trusted_session_required"))
 
         try:
@@ -147,15 +145,10 @@ class GateMiddleware:
         session_identifier = getattr(assurance, "session_identifier", None)
         if isinstance(session_identifier, str) and session_identifier:
             return session_identifier
-        user = getattr(request, "user", None)
-        value = getattr(user, "sub", None)
-        if value is None:
-            value = getattr(user, "pk", None)
-        if value is None:
-            value = getattr(user, "id", None)
-        if value is None or not str(value):
+        value = subject_identifier(getattr(request, "user", None))
+        if not value:
             raise ValueError("an authenticated gate requires a stable cache scope.")
-        return str(value)
+        return value
 
     @classmethod
     def invalidate(cls, request) -> None:
@@ -337,6 +330,13 @@ class GateMiddleware:
         # Match the path Django routes on. request.path also carries SCRIPT_NAME,
         # which a server may take from a forwarded request header.
         return path_is_exempt(request.path_info, self.exempt_paths)
+
+    @staticmethod
+    def _has_trusted_session(request) -> bool:
+        # Only SessionArmor's own evidence counts: another object with a truthy
+        # ``trusted`` attribute is not a verified session.
+        assurance = getattr(request, "session_assurance", None)
+        return isinstance(assurance, SessionAssurance) and assurance.trusted
 
     def _is_session_exempt(self, request) -> bool:
         if not self.follow_session_exemptions:

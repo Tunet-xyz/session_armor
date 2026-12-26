@@ -16,6 +16,8 @@ from ...exceptions import SessionConfigurationError
 # null bytes, control characters).
 _LOG_UNSAFE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\r\n]")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# A "." or ".." path segment: never exempt (see path_is_exempt).
+_DOT_SEGMENT_RE = re.compile(r"(?:^|/)\.\.?(?:/|$)")
 # Every purpose the session middleware derives a MAC subkey for starts with this.
 _KEY_DERIVATION_NAMESPACE = "session-armor:"
 
@@ -236,9 +238,32 @@ def get_client_fingerprint(request, parts: list[str] | None = None) -> str:
 
 
 def is_authenticated(request) -> bool:
-    """Check whether the request has an authenticated user."""
+    """Check whether the request has an authenticated user.
+
+    Only ``is_authenticated`` decides. The user object's own truth value is
+    never consulted: a user class that defines ``__len__`` or ``__bool__`` (a
+    claims mapping, for example) can be falsy while authenticated, and would
+    otherwise pass every SessionArmor middleware unchecked.
+    """
     user = getattr(request, "user", None)
-    return bool(user and getattr(user, "is_authenticated", False))
+    return user is not None and bool(getattr(user, "is_authenticated", False))
+
+
+def subject_identifier(user) -> str:
+    """Return the stable identifier SessionArmor uses for ``user``, or ``""``.
+
+    The first of ``sub``, ``pk`` and ``id`` that is neither ``None`` nor empty,
+    as a string. Session state, assurance evidence, the gate cache scope and
+    audit events all name the subject through this one function, so they agree.
+    """
+    for name in ("sub", "pk", "id"):
+        value = getattr(user, name, None)
+        if value is None:
+            continue
+        text = str(value)
+        if text:
+            return text
+    return ""
 
 
 def sanitize_for_log(value: str, max_length: int = 200) -> str:
@@ -269,9 +294,15 @@ def path_is_exempt(path: str, prefixes: tuple[str, ...]) -> bool:
     sibling paths like ``/health-internal`` that merely share a string
     prefix — a classic way to widen an exemption further than intended.
     For the same reason ``/`` exempts only the root path, not every path.
+
+    A path with a ``.`` or ``..`` segment is never exempt. Django routes such a
+    path literally, but anything that later normalizes it (a view that maps
+    the path to a file or an upstream URL) would leave the exempt prefix, so
+    ``/static/../admin/`` must not inherit ``/static``'s exemption.
     """
     if not isinstance(path, str) or not path.startswith("/"):
         return False
+    exemptible = _DOT_SEGMENT_RE.search(path) is None
     if not isinstance(prefixes, tuple):
         raise SessionConfigurationError("exempt_paths must be a tuple.")
     for prefix in prefixes:
@@ -284,6 +315,9 @@ def path_is_exempt(path: str, prefixes: tuple[str, ...]) -> bool:
             raise SessionConfigurationError(
                 "Every exempt path must be an absolute URL path without a query or fragment."
             )
+        if not exemptible:
+            # Keep validating the remaining prefixes, but exempt nothing.
+            continue
         if path == prefix:
             return True
         if prefix == "/":

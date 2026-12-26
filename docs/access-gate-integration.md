@@ -26,8 +26,9 @@ from access_gate.adapters.django import DjangoAuthorizer
 
 `SessionAssurancePolicy` also requires AccessGate's `Subject.identifier` to equal
 the evidence's `subject_identifier`, or it denies with `subject_mismatch`.
-SessionArmor's `get_subject_identifier()` uses `user.sub`, then `pk`, then `id`;
-AccessGate's `default_subject_resolver()` uses `pk`, then `id`. For a user model
+SessionArmor's `get_subject_identifier()` uses the first of `user.sub`, `pk`,
+and `id` that is neither `None` nor empty; AccessGate's
+`default_subject_resolver()` uses `pk`, then `id`. For a user model
 with a `sub` claim, give `DjangoAuthorizer` a subject resolver that uses the
 same value, or override `get_subject_identifier()` to return the primary key:
 
@@ -67,6 +68,37 @@ deployment with no continuity factors, or with
 false), is denied with `binding_required` or `claim_binding_required` on every
 request. Relax those arguments only as a reviewed, deliberate choice.
 
+## Sensitive actions
+
+Two optional `SessionAssurancePolicy` arguments use evidence the middleware
+already publishes, for actions that need more than a live session:
+
+```python
+engine = AuthorizationEngine([
+    SessionAssurancePolicy(actions={"case.read"}),
+    # A recent sign-in, on a session bound to the client address.
+    SessionAssurancePolicy(
+        actions={"case.export"},
+        max_session_age=900,
+        required_binding_factors={"ip"},
+        name="session_assurance.export",
+    ),
+    RolePolicy({"case_reader"}, actions={"case.read", "case.export"}),
+])
+```
+
+`max_session_age` (seconds) denies with `session_too_old` when the session was
+established longer ago, however recently it was verified. `established_at` is
+set when the session is bound, so call `establish()` at login (see
+`SESSION_ARMOR_REQUIRE_ESTABLISH`); a sign-in on a session that keeps its state
+does not make it younger. `required_binding_factors` denies with
+`binding_factor_required` unless the evidence names every listed factor: the
+built-in `ip` and `user_agent`, or any name your `get_fingerprint_factors()`
+returns, such as `mtls`.
+
+Evidence timestamps are ordered, `established_at <= last_activity_at <=
+verified_at`, and name at most 32 factors: `SessionAssurance` refuses to issue
+trusted evidence outside the limits `SessionAssurancePolicy` checks.
 Evidence timestamps never exceed `verified_at`. State written by an instance
 whose clock runs ahead (within `SESSION_ARMOR_CLOCK_SKEW`) is reported at the
 verifying instance's time, so `SessionAssurancePolicy(clock_skew=...)` does not
@@ -96,7 +128,10 @@ next request terminates the session.
 ## Schema compatibility
 
 `session-armor.assurance/v1` (`ASSURANCE_SCHEMA`) is a compatibility contract:
-AccessGate matches it literally and denies any other value. It changes only in
+AccessGate matches it literally and denies any other value. AccessGate names the
+same contract as `SESSION_ASSURANCE_SCHEMA` and `SESSION_ASSURANCE_CONTEXT_KEY`
+(SessionArmor's `ASSURANCE_CONTEXT_KEY`), and SessionArmor's test suite checks
+that the two libraries agree. It changes only in
 a minor release whose notes name the AccessGate release that accepts the new
 schema, so pin both packages below their next minor version.
 

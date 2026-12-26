@@ -10,6 +10,8 @@ from types import MappingProxyType
 
 ASSURANCE_SCHEMA = "session-armor.assurance/v1"
 ASSURANCE_CONTEXT_KEY = "session_assurance"
+# AccessGate's SessionAssurancePolicy refuses evidence that names more factors.
+MAX_BINDING_FACTORS = 32
 
 
 class AssuranceStatus(str, Enum):
@@ -69,6 +71,8 @@ class SessionAssurance:
             for value in self.binding_factors
         ):
             raise TypeError("binding_factors must be a tuple of bounded non-empty strings.")
+        if len(self.binding_factors) > MAX_BINDING_FACTORS:
+            raise ValueError(f"binding_factors must name at most {MAX_BINDING_FACTORS} factors.")
         if len(set(self.binding_factors)) != len(self.binding_factors):
             raise ValueError("binding_factors must not contain duplicates.")
         if not isinstance(self.claims_bound, bool):
@@ -83,6 +87,13 @@ class SessionAssurance:
             )
             if any(value is None for value in required):
                 raise ValueError("trusted assurance requires complete session evidence.")
+            # A session is established, then active, then verified. Evidence out
+            # of that order describes no session, and a consumer such as
+            # AccessGate denies it; refuse to issue it as trusted at all.
+            if not self.established_at <= self.last_activity_at <= self.verified_at:  # type: ignore[operator]
+                raise ValueError(
+                    "trusted assurance requires established_at <= last_activity_at <= verified_at."
+                )
 
     @property
     def trusted(self) -> bool:

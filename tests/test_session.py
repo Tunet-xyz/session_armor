@@ -9,6 +9,7 @@ import logging
 from unittest.mock import patch
 
 import pytest
+from django.contrib.auth.signals import user_logged_in
 from django.contrib.sessions.backends.signed_cookies import SessionStore
 from django.http import HttpResponse, HttpResponseForbidden
 from django.test import RequestFactory
@@ -821,3 +822,182 @@ def test_binding_digests_are_keyed_per_factor_and_correlate_with_the_audit_hash(
         "user_agent": hash_ip("TestAgent/1.0", length=12),
     }
     assert hash_ip("10.0.0.1", length=32).startswith(digests["ip"])
+
+
+class TestIntegrityBeforeTimeouts:
+    def test_altered_timestamps_are_an_integrity_failure_not_a_timeout(self, caplog):
+        hooks = []
+
+        class Observed(SessionSecurityMiddleware):
+            def on_timeout(self, request, kind):
+                hooks.append(kind)
+
+        middleware = Observed(ok_response)
+        request = make_request()
+        initialize(middleware, request)
+        # Unsigned timestamps old enough for both timeouts.
+        request.session["_sa_started_at"] = 1.0
+        request.session["_sa_seen_at"] = 1.0
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            assert call_at(middleware, request, 100_000.0).status_code == 302
+        assert hooks == []
+        assert audit_events(caplog) == [
+            (logging.WARNING, "AUDIT_DENIED", terminated("state_integrity_failure"))
+        ]
+
+    def test_an_expired_session_from_a_new_client_is_still_a_timeout(self):
+        middleware = SessionSecurityMiddleware(ok_response)
+        request = make_request()
+        initialize(middleware, request)
+        request.META["REMOTE_ADDR"] = "203.0.113.9"
+        assert call_at(middleware, request, 29_801.0).status_code == 302
+        assert request.session_assurance.reason == "absolute_timeout"
+
+    def test_signed_future_state_is_still_reported_as_future(self):
+        middleware = SessionSecurityMiddleware(ok_response)
+        request = make_request()
+        initialize(middleware, request, now=5_000.0)
+        assert call_at(middleware, request, 1_000.0).status_code == 302
+        assert request.session_assurance.reason == "future_security_state"
+
+
+class TestRequireEstablish:
+    def test_a_session_that_was_never_established_is_refused(self, settings, caplog):
+        settings.SESSION_ARMOR_REQUIRE_ESTABLISH = True
+        middleware = SessionSecurityMiddleware(ok_response)
+        request = make_request(session=FakeSession({"cart": 1}))
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            assert call_at(middleware, request, 1_000.0).status_code == 302
+        assert request.session == {"_flushed": True}
+        assert request.session_assurance.reason == "session_not_established"
+        assert audit_events(caplog) == [
+            (logging.WARNING, "AUDIT_DENIED", terminated("session_not_established"))
+        ]
+
+    def test_an_established_session_is_trusted(self, settings):
+        settings.SESSION_ARMOR_REQUIRE_ESTABLISH = True
+        middleware = SessionSecurityMiddleware(ok_response)
+        request = make_request()
+        with patch("session_armor.adapters.django.session.time.time", return_value=1_000.0):
+            middleware.establish(request)
+        assert call_at(middleware, request, 1_001.0).status_code == 200
+        assert request.session_assurance.trusted
+
+    def test_an_unbound_login_cookie_cannot_be_replayed(self, settings):
+        # A signed-cookie session issued at login and never established: by
+        # default the first client to present it binds it.
+        unbound = SessionStore()
+        unbound["_auth_user_id"] = "user-123"
+        unbound.save()
+        cookie = unbound.session_key
+
+        middleware = SessionSecurityMiddleware(ok_response)
+        thief = make_request(session=SessionStore(session_key=cookie))
+        thief.META["REMOTE_ADDR"] = "203.0.113.9"
+        assert call_at(middleware, thief, 1_000.0).status_code == 200
+
+        settings.SESSION_ARMOR_REQUIRE_ESTABLISH = True
+        thief = make_request(session=SessionStore(session_key=cookie))
+        thief.META["REMOTE_ADDR"] = "203.0.113.9"
+        assert call_at(middleware, thief, 1_000.0).status_code == 302
+        assert thief.session_assurance.reason == "session_not_established"
+
+    def test_the_setting_must_be_a_boolean(self, settings):
+        settings.SESSION_ARMOR_REQUIRE_ESTABLISH = "yes"
+        with pytest.raises(SessionConfigurationError):
+            SessionSecurityMiddleware(ok_response)(make_request())
+
+
+class LoginUser(FakeUser):
+    """A user django.contrib.auth's own login receiver can update."""
+
+    last_login = None
+
+    def save(self, **kwargs):
+        return None
+
+
+class TestEstablishOnLogin:
+    @pytest.fixture
+    def connected(self):
+        class Bound(SessionSecurityMiddleware):
+            def get_critical_claims(self, user):
+                return (str(user.sub),)
+
+        user_logged_in.connect(Bound.establish_on_login)
+        try:
+            yield Bound
+        finally:
+            user_logged_in.disconnect(Bound.establish_on_login)
+
+    def test_the_login_signal_binds_the_session_to_the_login_client(self, settings, connected):
+        settings.SESSION_ARMOR_REQUIRE_ESTABLISH = True
+        request = make_request("/login/")
+        user = LoginUser()
+        with patch("session_armor.adapters.django.session.time.time", return_value=1_000.0):
+            user_logged_in.send(sender=LoginUser, request=request, user=user)
+        assert connected.has_state(request.session)
+
+        middleware = connected(ok_response)
+        assert call_at(middleware, request, 1_001.0).status_code == 200
+        assert request.session_assurance.established_at == 1_000.0
+        # The subclass's own hooks produced the binding.
+        request.user.email = "changed@example.com"
+        assert call_at(middleware, request, 1_002.0).status_code == 200
+
+        request.META["REMOTE_ADDR"] = "203.0.113.9"
+        assert call_at(middleware, request, 1_003.0).status_code == 302
+        assert request.session_assurance.reason == "fingerprint_mismatch"
+
+    def test_a_login_that_cannot_be_bound_is_left_unestablished(self, settings, connected, caplog):
+        request = make_request("/login/")
+        del request.META["REMOTE_ADDR"]
+        with caplog.at_level(logging.WARNING, logger="session_armor.session"):
+            user_logged_in.send(sender=LoginUser, request=request, user=LoginUser())
+            user_logged_in.send(sender=LoginUser, request=None, user=LoginUser())
+        assert not connected.has_state(request.session)
+        assert [record.getMessage() for record in caplog.records] == [
+            "SessionArmor could not establish the session at login",
+            "SessionArmor could not establish a login without a request and user",
+        ]
+        assert "/login/" not in caplog.text
+
+        settings.SESSION_ARMOR_REQUIRE_ESTABLISH = True
+        request.META["REMOTE_ADDR"] = "10.0.0.1"
+        assert call_at(connected(ok_response), request, 1_000.0).status_code == 302
+        assert request.session_assurance.reason == "session_not_established"
+
+    def test_a_configuration_error_fails_the_login(self, settings, connected):
+        settings.SESSION_ARMOR_BIND_IP = "yes"
+        with pytest.raises(SessionConfigurationError):
+            user_logged_in.send(sender=LoginUser, request=make_request(), user=LoginUser())
+
+
+class TestSubjectIdentifier:
+    def test_an_empty_sub_falls_back_to_the_primary_key(self):
+        middleware = SessionSecurityMiddleware(ok_response)
+        request = make_request()
+        request.user = FakeUser(sub="")
+        request.user.pk = 7
+        initialize(middleware, request)
+        assert request.session_assurance.subject_identifier == "7"
+
+    def test_a_user_without_any_identifier_is_still_refused(self):
+        request = make_request()
+        request.user = FakeUser(sub="")
+        assert SessionSecurityMiddleware(ok_response)(request).status_code == 302
+        assert request.session_assurance.reason == "session_evaluation_error"
+
+
+def test_a_falsy_user_object_is_still_evaluated():
+    class ClaimsUser(FakeUser):
+        def __len__(self):
+            return 0
+
+    middleware = SessionSecurityMiddleware(ok_response)
+    request = make_request()
+    request.user = ClaimsUser()
+    initialize(middleware, request)
+    assert request.session_assurance.trusted
+    request.META["HTTP_USER_AGENT"] = "AttackerAgent/9.9"
+    assert call_at(middleware, request, 1_001.0).status_code == 302
