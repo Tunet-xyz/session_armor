@@ -23,6 +23,12 @@ session layer.
 
 All three are **hookable** — override methods to customize behavior without touching internals.
 
+The same session checks run outside Django. `SessionGuard` is the
+framework-neutral engine, with adapters for FastAPI, Starlette and Flask; see
+[FastAPI, Starlette, Flask and other frameworks](https://github.com/Tunet-xyz/session_armor/blob/main/docs/frameworks.md).
+`session_armor.testing` builds real evidence for your tests; see
+[Testing](https://github.com/Tunet-xyz/session_armor/blob/main/docs/testing.md).
+
 ## Version 1.2
 
 The documented assurance contracts, typed gate decisions, explicit Django adapter,
@@ -72,6 +78,12 @@ middleware integration is required:
 
 ```bash
 pip install "SessionArmor[django]"
+```
+
+For FastAPI, Starlette or Flask, install that framework's extra instead:
+
+```bash
+pip install "SessionArmor[fastapi]"      # or [starlette], or [flask]
 ```
 
 ## Quick start
@@ -549,7 +561,7 @@ methods, tools, and limits.
 
 ## Scope and limitations
 
-SessionArmor adds controls around an existing Django authentication and session setup; it does not replace HTTPS, secure cookie settings, CSRF protection, authorization, MFA, or incident response. Fingerprint binding is a replay signal rather than proof of device identity and can require tuning for mobile or privacy-network traffic. See the [security model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/security-model.md) for deployment assumptions, limitations, and a release checklist.
+SessionArmor adds controls around an existing authentication and session setup; it does not replace HTTPS, secure cookie settings, CSRF protection, authorization, MFA, or incident response. Fingerprint binding is a replay signal rather than proof of device identity and can require tuning for mobile or privacy-network traffic. See the [security model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/security-model.md) for deployment assumptions, limitations, and a release checklist.
 
 Independent design review and targeted penetration testing remain appropriate
 before high-impact deployment; the
@@ -565,7 +577,7 @@ repository provides. The controls map to these references:
 
 - [Documentation index](https://github.com/Tunet-xyz/session_armor/blob/main/docs/README.md): guides, security
   documents, and the release procedure.
-- Guides: [security model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/security-model.md), [AccessGate integration](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md), [MCP server](https://github.com/Tunet-xyz/session_armor/blob/main/mcp/README.md).
+- Guides: [security model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/security-model.md), [FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/session_armor/blob/main/docs/frameworks.md), [testing](https://github.com/Tunet-xyz/session_armor/blob/main/docs/testing.md), [AccessGate integration](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md), [MCP server](https://github.com/Tunet-xyz/session_armor/blob/main/mcp/README.md).
 - Security: [security policy](https://github.com/Tunet-xyz/session_armor/blob/main/SECURITY.md),
   [threat model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/THREAT_MODEL.md),
   [security assurance](https://github.com/Tunet-xyz/session_armor/blob/main/docs/SECURITY_ASSURANCE.md),

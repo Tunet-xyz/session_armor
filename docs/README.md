@@ -8,6 +8,8 @@ audit customization. These documents go further.
 | Guide | Contents |
 | --- | --- |
 | [Security model](security-model.md) | What SessionArmor mitigates, deployment assumptions, limitations, defaults, and the rollout checklist |
+| [FastAPI, Starlette, Flask and other frameworks](frameworks.md) | The framework-neutral `SessionGuard` engine, its options, the Starlette and Flask adapters, WebSockets, proxies, and cookie sessions |
+| [Testing](testing.md) | Building real evidence in tests with `session_armor.testing` |
 | [AccessGate integration](access-gate-integration.md) | Passing session-assurance evidence to AccessGate, long requests, schema compatibility, and testing |
 | [MCP server](../mcp/README.md) | The local stdio server: settings review, reference tables, recipes, limits, and boundaries |
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import os
 import re
@@ -369,6 +371,10 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
         if not hasattr(access_gate, "SESSION_ASSURANCE_SCHEMA"):
             pytest.skip("this recipe needs AccessGate 1.2 with step-up session requirements")
 
+    for framework in ("fastapi", "flask"):
+        if f"from {framework} import" in recipe["code"]:
+            pytest.importorskip(framework)
+
     # Definitions and settings only: running a recipe handles no request.
     exec(compile(recipe["code"], f"recipe:{name}", "exec"), {"__name__": "__main__"})  # noqa: S102
 
@@ -379,6 +385,14 @@ def test_the_public_api_list_names_real_exports() -> None:
     public = mcp_server._resource_data(CONTRACT, "public-apis")
     for name in public["functions"]:
         assert name in session_armor.__all__, name
+    for path in public["testHelpers"]:
+        module, _, name = path.rpartition(".")
+        assert name in importlib.import_module(module).__all__, path
+    for framework, description in public["frameworkAdapters"].items():
+        if framework == "other":
+            continue
+        module = description.split(" ", 1)[0]
+        assert importlib.util.find_spec(module) is not None, module
 
 
 def test_recipes_import_only_public_names() -> None:

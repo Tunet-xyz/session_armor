@@ -120,6 +120,9 @@ the package and passes the recipes' settings through `review_settings`.
 | `sudo_mode_view` | A view that requires a login within the last N seconds |
 | `sealed_audit_log` | Sealed audit events and a verifier for altered, forged, replayed and missing ones |
 | `access_gate_step_up` | AccessGate authorization with recent, bound session evidence |
+| `fastapi_sessions` | Session verification in FastAPI or Starlette: bind at login, verify every request, sudo mode |
+| `flask_sessions` | The same in Flask |
+| `test_with_real_evidence` | Tests that use real evidence from `session_armor.testing` |
 
 `settings` gives each setting's default, type, effect, and guidance;
 `termination-reasons` and `system-checks` give each reason's or check's meaning

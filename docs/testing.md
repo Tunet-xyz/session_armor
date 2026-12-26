@@ -1,0 +1,91 @@
+# Testing code that uses SessionArmor
+
+Since 1.2, the Django adapter and AccessGate accept only a real
+`SessionAssurance` as a trusted session. An object that merely has a
+`status` attribute is refused, in tests as in production. `session_armor.testing`
+builds real evidence in one line, so tests run the same checks production does.
+
+`session_armor.testing` is for tests. Application code must not import it:
+`trusted_assurance()` states that a session was verified without verifying one.
+
+## Evidence for a unit test
+
+```python
+from session_armor import StepUpRequirement
+from session_armor.testing import trusted_assurance, unverified_assurance
+
+fresh = trusted_assurance("user-42", age=30)       # signed in 30 seconds ago
+stale = trusted_assurance("user-42", age=3_600)    # signed in an hour ago
+anonymous = unverified_assurance()
+
+sudo = StepUpRequirement(max_age=600)
+assert sudo.check(fresh).passed
+assert sudo.check(stale).reason == "recent_login_required"
+assert sudo.check(anonymous).reason == "trusted_session_required"
+```
+
+`trusted_assurance(subject, *, age=0, idle=0, binding_factors=("ip", "user_agent"), claims_bound=True, now=None)`
+returns the evidence the middleware would publish. `age` is the time since
+sign-in, which is what `require_trusted_session(max_age=...)` and AccessGate's
+`SessionAssurancePolicy(max_session_age=...)` measure.
+
+## A Django view without the middleware
+
+```python
+from session_armor.testing import attach_assurance, trusted_assurance
+
+
+def test_export_requires_a_recent_login(rf, user):
+    request = rf.get("/billing/export/")
+    request.user = user
+    attach_assurance(request, trusted_assurance(str(user.pk), age=3_600))
+    assert export_billing(request).status_code == 302   # sent to log in again
+
+    request = rf.get("/billing/export/")
+    request.user = user
+    attach_assurance(request)                           # fresh evidence for request.user
+    assert export_billing(request).status_code == 200
+```
+
+`attach_assurance(request)` sets `request.session_assurance`, as
+`SessionSecurityMiddleware` does. To test the middleware itself, send requests
+through Django's test client: nothing needs faking.
+
+## An AccessGate policy
+
+```python
+from access_gate import AuthorizationRequest, Subject
+from session_armor import ASSURANCE_CONTEXT_KEY
+from session_armor.testing import trusted_assurance
+
+request = AuthorizationRequest(
+    subject=Subject("user-42", authenticated=True),
+    action="payout.approve",
+    context={ASSURANCE_CONTEXT_KEY: trusted_assurance("user-42", age=30).to_authorization_context()},
+)
+```
+
+## FastAPI and Flask
+
+Sign in through your login route with the test client, then make requests:
+the real middleware runs. Two details matter.
+
+- Starlette's `TestClient` reports the client address as `testclient`, which is
+  not an address, and SessionArmor refuses to bind a session to it. Give the
+  client one: `TestClient(app, client=("127.0.0.1", 50000))`.
+- To start from a signed-in session without calling the login route, build the
+  session data with the guard and put it in the session store:
+
+```python
+from session_armor.testing import established_session, make_test_guard
+
+guard = make_test_guard(require_establish=True)   # signed with a public test key
+session_data = established_session(guard, "user-42", claims=("user@example.com",))
+session_data["user_id"] = "user-42"
+```
+
+  Requests must then come from the same address and User-Agent
+  (`127.0.0.1` and `test-client` by default).
+
+`make_test_guard()` signs with `TEST_STATE_KEY`, a fixed key published in this
+package. Never configure a deployment with it.

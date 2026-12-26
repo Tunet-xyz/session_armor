@@ -1,0 +1,282 @@
+"""SessionArmor for Starlette and FastAPI.
+
+``SessionArmorMiddleware`` verifies the session of every signed-in request with
+a :class:`~session_armor.SessionGuard` and publishes the result as
+``request.state.session_assurance``. It needs a session mapping in
+``scope["session"]``, which Starlette's ``SessionMiddleware`` (or any
+server-side session middleware) provides, so it must run inside that
+middleware. ``add_middleware`` wraps outwards: add this one first::
+
+    app.add_middleware(SessionArmorMiddleware, guard=guard, identity_resolver=identity)
+    app.add_middleware(SessionMiddleware, secret_key=..., https_only=True)
+
+A cookie-backed session lives in the browser. Clearing it tells the browser to
+forget it but cannot recall a copy someone else holds, so pair it with
+``sessions_valid_after`` (revocation) or use a server-side session store.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from inspect import isawaitable
+from typing import Any
+
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException
+from starlette.requests import HTTPConnection
+from starlette.responses import JSONResponse, RedirectResponse, Response
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from .._primitives import path_is_exempt
+from ..assurance import SessionAssurance
+from ..exceptions import SessionConfigurationError
+from ..guard import ClientContext, SessionGuard, SessionIdentity
+from ..step_up import TRUSTED_SESSION_REQUIRED, StepUpRequirement
+
+__all__ = [
+    "SessionArmorMiddleware",
+    "client_context",
+    "establish_session",
+    "require_trusted_session",
+]
+
+logger = logging.getLogger("session_armor.session")
+step_up_logger = logging.getLogger("session_armor.step_up")
+_SCOPE_KEY = "session_armor"
+_POLICY_VIOLATION = 1008
+
+IdentityResolver = Callable[
+    [HTTPConnection], "SessionIdentity | None | Awaitable[SessionIdentity | None]"
+]
+FactorsResolver = Callable[[HTTPConnection], "Mapping[str, str] | None"]
+ViolationHandler = Callable[[HTTPConnection, str], "Response | None | Awaitable[Response | None]"]
+
+
+def client_context(
+    connection: HTTPConnection, *, factors: Mapping[str, str] | None = None
+) -> ClientContext:
+    """Read where a request came from: the socket peer, forwarded chain and User-Agent.
+
+    The forwarded chain is only used when the guard's ``trusted_proxy_depth``
+    is set. Leave it at ``0`` if the server already rewrites the client
+    address (uvicorn's ``--proxy-headers``): trusting the chain twice would
+    read a client-supplied entry.
+    """
+
+    client = connection.scope.get("client")
+    remote = client[0] if client else ""
+    forwarded = ",".join(connection.headers.getlist("x-forwarded-for"))
+    return ClientContext(
+        remote_addr=remote if isinstance(remote, str) else "",
+        forwarded_for=forwarded,
+        user_agent=connection.headers.get("user-agent", ""),
+        factors=factors,
+    )
+
+
+class SessionArmorMiddleware:
+    """Verify signed-in sessions on every HTTP request and WebSocket handshake.
+
+    ``identity_resolver(connection)`` says who is signed in: it returns a
+    :class:`~session_armor.SessionIdentity`, or ``None`` for an anonymous
+    request, which is passed through with ``unverified`` evidence. It may be
+    ``async``. It usually reads the user id the login view stored in
+    ``connection.session``.
+
+    A violation clears the session and never reaches the application. The
+    response is a redirect to ``login_url`` when one is set, otherwise ``401``.
+    ``on_violation(connection, reason)`` may return a response to use instead.
+
+    A WebSocket handshake cannot store session changes (there is no response
+    to carry a cookie), so it is accepted only for a session that an HTTP
+    request or :func:`establish_session` already bound, and a refused
+    handshake is closed with code 1008. The session is checked at the
+    handshake only: close long-lived connections yourself when it matters.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        guard: SessionGuard,
+        identity_resolver: IdentityResolver,
+        exempt_paths: Iterable[str] = (),
+        login_url: str | None = None,
+        on_violation: ViolationHandler | None = None,
+        client_factors: FactorsResolver | None = None,
+        no_store: bool = True,
+        evaluate_in_thread: bool = False,
+    ) -> None:
+        if not isinstance(guard, SessionGuard):
+            raise SessionConfigurationError("guard must be a SessionGuard.")
+        if not callable(identity_resolver):
+            raise SessionConfigurationError("identity_resolver must be callable.")
+        for name, hook in (("on_violation", on_violation), ("client_factors", client_factors)):
+            if hook is not None and not callable(hook):
+                raise SessionConfigurationError(f"{name} must be callable.")
+        if isinstance(exempt_paths, str):
+            raise SessionConfigurationError("exempt_paths must be a sequence of path prefixes.")
+        if login_url is not None and (not isinstance(login_url, str) or not login_url):
+            raise SessionConfigurationError("login_url must be a non-empty string or None.")
+        for name, flag in (("no_store", no_store), ("evaluate_in_thread", evaluate_in_thread)):
+            if not isinstance(flag, bool):
+                raise SessionConfigurationError(f"{name} must be a boolean.")
+        self.app = app
+        self.guard = guard
+        self.identity_resolver = identity_resolver
+        self.exempt_paths = tuple(exempt_paths)
+        # Validates the prefixes once, at start-up.
+        path_is_exempt("/", self.exempt_paths)
+        self.login_url = login_url
+        self.on_violation = on_violation
+        self.client_factors = client_factors
+        self.no_store = no_store
+        self.evaluate_in_thread = evaluate_in_thread
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        state = scope.setdefault("state", {})
+        state["session_assurance"] = SessionAssurance.unverified("not_evaluated")
+        scope[_SCOPE_KEY] = self
+        if path_is_exempt(scope.get("path", ""), self.exempt_paths):
+            state["session_assurance"] = SessionAssurance.unverified("exempt_path")
+            await self.app(scope, receive, send)
+            return
+        if "session" not in scope:
+            raise SessionConfigurationError(
+                "SessionArmorMiddleware must run inside a session middleware: add it "
+                "before SessionMiddleware, because add_middleware wraps outwards."
+            )
+        connection = HTTPConnection(scope)
+        identity = self.identity_resolver(connection)
+        if isawaitable(identity):
+            identity = await identity
+        if identity is None:
+            state["session_assurance"] = SessionAssurance.unverified("unauthenticated")
+            await self.app(scope, receive, send)
+            return
+        if not isinstance(identity, SessionIdentity):
+            raise SessionConfigurationError(
+                "identity_resolver must return a SessionIdentity or None."
+            )
+
+        websocket = scope["type"] == "websocket"
+        client = self.context(connection)
+
+        def evaluate() -> Any:
+            return self.guard.evaluate(
+                scope["session"],
+                identity,
+                client,
+                now=time.time(),
+                require_established=websocket,
+            )
+
+        verdict = await run_in_threadpool(evaluate) if self.evaluate_in_thread else evaluate()
+        state["session_assurance"] = verdict.assurance
+        if verdict.violation is not None:
+            if websocket:
+                await send({"type": "websocket.close", "code": _POLICY_VIOLATION})
+                return
+            response = await self._violation_response(connection, verdict.violation)
+            await response(scope, receive, send)
+            return
+        if websocket or not self.no_store:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_no_store(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or ())
+                if not any(name.lower() == b"cache-control" for name, _value in headers):
+                    headers.append((b"cache-control", b"private, no-store"))
+                    message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_no_store)
+
+    def context(self, connection: HTTPConnection) -> ClientContext:
+        factors = None if self.client_factors is None else self.client_factors(connection)
+        return client_context(connection, factors=factors)
+
+    async def _violation_response(self, connection: HTTPConnection, reason: str) -> Response:
+        if self.on_violation is not None:
+            try:
+                custom = self.on_violation(connection, reason)
+                if isawaitable(custom):
+                    custom = await custom
+            except Exception:
+                logger.exception("SessionArmor violation hook failed")
+            else:
+                if isinstance(custom, Response):
+                    return custom
+                if custom is not None:
+                    logger.error("SessionArmor ignored an invalid violation-hook response")
+        if self.login_url is not None:
+            return RedirectResponse(self.login_url, status_code=303)
+        return JSONResponse({"detail": "Session terminated."}, status_code=401)
+
+
+def _middleware(connection: HTTPConnection) -> SessionArmorMiddleware:
+    middleware = connection.scope.get(_SCOPE_KEY)
+    if not isinstance(middleware, SessionArmorMiddleware):
+        raise SessionConfigurationError("SessionArmorMiddleware is not installed for this request.")
+    return middleware
+
+
+def establish_session(connection: HTTPConnection, identity: SessionIdentity) -> None:
+    """Bind the session to this client and identity. Call it in the login view.
+
+    Call it after storing the signed-in user in the session. It replaces any
+    earlier binding, so it also restarts the clock that ``max_age`` measures.
+    The response to this request publishes no trusted evidence yet: the next
+    request is the first that is verified.
+    """
+
+    middleware = _middleware(connection)
+    if "session" not in connection.scope:
+        raise SessionConfigurationError("establish_session needs a session middleware.")
+    middleware.guard.establish(
+        connection.scope["session"], identity, middleware.context(connection), now=time.time()
+    )
+
+
+def require_trusted_session(
+    *,
+    max_age: float | None = None,
+    binding_factors: Iterable[str] = (),
+    claims_bound: bool = False,
+) -> Callable[[HTTPConnection], Awaitable[SessionAssurance]]:
+    """Return a FastAPI dependency that admits only a session verified on this request.
+
+    ``max_age`` adds "sudo mode": the user must have signed in within that
+    many seconds (call :func:`establish_session` at login so a new login
+    restarts the clock). A request with no trusted session gets ``401``; one
+    whose session does not meet the extra requirements gets ``403``. The
+    response's ``detail`` names which requirement failed (one of
+    ``session_armor.step_up.STEP_UP_REASONS``) so a client can ask the user to
+    sign in again; it carries nothing about the session itself.
+    """
+
+    requirement = StepUpRequirement(
+        max_age=max_age, binding_factors=frozenset(binding_factors), claims_bound=claims_bound
+    )
+
+    async def dependency(request: HTTPConnection) -> SessionAssurance:
+        assurance = getattr(request.state, "session_assurance", None)
+        decision = requirement.check(assurance, now=time.time())
+        if not decision.passed or not isinstance(assurance, SessionAssurance):
+            reason = decision.reason or TRUSTED_SESSION_REQUIRED
+            step_up_logger.info("Step-up required: %s", reason)
+            raise HTTPException(
+                status_code=401 if reason == TRUSTED_SESSION_REQUIRED else 403,
+                # A string, so plain Starlette can render it too.
+                detail=reason,
+            )
+        return assurance
+
+    return dependency

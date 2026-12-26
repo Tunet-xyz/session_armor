@@ -1,0 +1,272 @@
+"""Tests for the Flask adapter."""
+
+from __future__ import annotations
+
+import logging
+import time
+
+import pytest
+
+pytest.importorskip("flask")
+
+from flask import Flask, g, jsonify, make_response, session  # noqa: E402
+
+from session_armor import (  # noqa: E402
+    SessionArmorConfig,
+    SessionConfigurationError,
+    SessionGuard,
+    SessionIdentity,
+)
+from session_armor.adapters.flask import FlaskSessionArmor  # noqa: E402
+
+KEY = "k" * 32
+UA = {"User-Agent": "TestAgent/1.0"}
+
+
+def identity() -> SessionIdentity | None:
+    user = session.get("user")
+    return None if user is None else SessionIdentity(user, (user, f"{user}@example.com"))
+
+
+def build(*, guard: SessionGuard | None = None, establish: bool = True, **options) -> Flask:
+    app = Flask(__name__)
+    app.secret_key = "s" * 32
+    armor = FlaskSessionArmor(
+        guard or SessionGuard(SessionArmorConfig(state_key=KEY)),
+        **{"identity_resolver": identity, "exempt_paths": ("/health",), **options},
+    )
+    seen: list[str] = []
+    app.config["SEEN"] = seen
+
+    @app.before_request
+    def earlier_hook() -> None:
+        # Registered before init_app, and still runs after the session check.
+        seen.append(g.session_assurance.reason)
+
+    armor.init_app(app)
+
+    @app.post("/login/<user>")
+    def login(user: str):
+        session["user"] = user
+        if establish:
+            armor.establish(SessionIdentity(user, (user, f"{user}@example.com")))
+        return jsonify(user=user)
+
+    @app.get("/me")
+    def me():
+        return jsonify(status=g.session_assurance.status.value, reason=g.session_assurance.reason)
+
+    @app.get("/health")
+    def health():
+        return jsonify(reason=g.session_assurance.reason)
+
+    @app.get("/cached")
+    def cached():
+        response = make_response("x")
+        response.headers["Cache-Control"] = "max-age=60"
+        return response
+
+    @app.post("/transfer")
+    @armor.require_trusted_session(max_age=300)
+    def transfer():
+        return jsonify(subject=g.session_assurance.subject_identifier)
+
+    @app.get("/device")
+    @armor.require_trusted_session(binding_factors=("device",))
+    async def device():
+        return jsonify(ok=True)
+
+    return app
+
+
+def test_an_anonymous_request_passes_with_unverified_evidence() -> None:
+    response = build().test_client().get("/me", headers=UA)
+
+    assert response.get_json() == {"status": "unverified", "reason": "unauthenticated"}
+    assert "Cache-Control" not in response.headers
+
+
+def test_a_signed_in_session_is_trusted_and_not_cached() -> None:
+    http = build().test_client()
+    http.post("/login/alice", headers=UA)
+
+    response = http.get("/me", headers=UA)
+
+    assert response.get_json() == {"status": "trusted", "reason": "validated"}
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert http.get("/cached", headers=UA).headers["Cache-Control"] == "max-age=60"
+
+
+def test_no_store_can_be_turned_off() -> None:
+    http = build(no_store=False).test_client()
+    http.post("/login/alice", headers=UA)
+
+    assert "Cache-Control" not in http.get("/me", headers=UA).headers
+
+
+def test_the_session_check_runs_before_hooks_registered_earlier() -> None:
+    app = build()
+    http = app.test_client()
+    http.post("/login/alice", headers=UA)
+    http.get("/me", headers=UA)
+
+    assert app.config["SEEN"] == ["unauthenticated", "validated"]
+
+
+def test_a_session_presented_by_another_client_is_terminated_before_the_view_runs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = build()
+    http = app.test_client()
+    http.post("/login/alice", headers=UA)
+    app.config["SEEN"].clear()
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        stolen = http.get("/me", headers={"User-Agent": "Thief/1.0"})
+
+    assert stolen.status_code == 401
+    assert stolen.get_json() == {"detail": "Session terminated."}
+    assert "fingerprint" not in stolen.get_data(as_text=True)
+    assert "fingerprint_mismatch" in caplog.text
+    # No later hook and no view ran, and the cookie was cleared.
+    assert app.config["SEEN"] == []
+    assert http.get("/me", headers=UA).get_json()["reason"] == "unauthenticated"
+
+
+def test_a_violation_redirects_to_the_login_page_when_one_is_configured() -> None:
+    http = build(login_url="/login").test_client()
+    http.post("/login/alice", headers=UA)
+
+    response = http.get("/me", headers={"User-Agent": "Thief/1.0"})
+
+    assert response.status_code == 303
+    assert response.headers["Location"] == "/login"
+
+
+def test_a_violation_hook_can_replace_the_response_and_a_bad_hook_cannot_admit() -> None:
+    def teapot(reason: str):
+        return make_response(reason, 418)
+
+    def wrong(reason: str):
+        return "ok"
+
+    def broken(reason: str):
+        raise RuntimeError("hook failed")
+
+    for hook, status in ((teapot, 418), (lambda reason: None, 401), (wrong, 401), (broken, 401)):
+        http = build(on_violation=hook).test_client()
+        http.post("/login/alice", headers=UA)
+        assert http.get("/me", headers={"User-Agent": "Thief/1.0"}).status_code == status
+
+
+def test_an_exempt_path_is_not_evaluated() -> None:
+    http = build().test_client()
+    http.post("/login/alice", headers=UA)
+
+    assert http.get("/health", headers={"User-Agent": "Other/1.0"}).get_json() == {
+        "reason": "exempt_path"
+    }
+    assert http.get("/me", headers=UA).get_json()["status"] == "trusted"
+
+
+def test_without_establish_the_first_request_binds_and_require_establish_refuses() -> None:
+    lazy = build(establish=False).test_client()
+    lazy.post("/login/alice", headers=UA)
+    assert lazy.get("/me", headers=UA).get_json()["status"] == "trusted"
+
+    strict = build(
+        establish=False,
+        guard=SessionGuard(SessionArmorConfig(state_key=KEY, require_establish=True)),
+    ).test_client()
+    strict.post("/login/alice", headers=UA)
+    assert strict.get("/me", headers=UA).status_code == 401
+
+
+def test_sudo_mode_admits_a_recent_login_and_refuses_an_old_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    http = build().test_client()
+    assert http.post("/transfer", headers=UA).status_code == 401
+
+    http.post("/login/alice", headers=UA)
+    assert http.post("/transfer", headers=UA).get_json() == {"subject": "alice"}
+
+    real = time.time
+    monkeypatch.setattr("session_armor.adapters.flask.time.time", lambda: real() + 600)
+    assert http.post("/transfer", headers=UA).status_code == 403
+
+
+def test_a_required_binding_factor_comes_from_the_client_factors_hook() -> None:
+    plain = build().test_client()
+    plain.post("/login/alice", headers=UA)
+    assert plain.get("/device", headers=UA).status_code == 403
+
+    bound = build(client_factors=lambda: {"device": "d-1"}).test_client()
+    bound.post("/login/alice", headers=UA)
+    assert bound.get("/device", headers=UA).get_json() == {"ok": True}
+
+
+def test_revocation_signs_a_user_out_on_the_next_request() -> None:
+    cutoff: dict[str, float | None] = {"at": None}
+    engine = SessionGuard(
+        SessionArmorConfig(state_key=KEY), sessions_valid_after=lambda who: cutoff["at"]
+    )
+    http = build(guard=engine).test_client()
+    http.post("/login/alice", headers=UA)
+    assert http.get("/me", headers=UA).get_json()["status"] == "trusted"
+
+    cutoff["at"] = time.time() + 60
+
+    assert http.get("/me", headers=UA).status_code == 401
+
+
+def test_forwarded_addresses_are_ignored_unless_a_proxy_is_trusted() -> None:
+    http = build().test_client()
+    http.post("/login/alice", headers=UA)
+
+    spoofed = http.get("/me", headers={**UA, "X-Forwarded-For": "203.0.113.7"})
+
+    assert spoofed.get_json()["status"] == "trusted"
+
+
+def test_a_resolver_that_returns_the_wrong_type_is_a_configuration_error() -> None:
+    app = build(identity_resolver=lambda: "alice")
+    app.testing = True
+
+    with pytest.raises(SessionConfigurationError, match="SessionIdentity"):
+        app.test_client().get("/me", headers=UA)
+
+
+def test_the_extension_installs_once_and_decorates_only_views() -> None:
+    app = build()
+    armor = app.extensions["session_armor"]
+
+    with pytest.raises(SessionConfigurationError, match="already installed"):
+        armor.init_app(app)
+    with pytest.raises(TypeError):
+        armor.require_trusted_session()(None)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"guard": object()},
+        {"identity_resolver": None},
+        {"on_violation": "no"},
+        {"client_factors": 1},
+        {"exempt_paths": "/health"},
+        {"exempt_paths": ("health",)},
+        {"login_url": ""},
+        {"no_store": 1},
+    ],
+)
+def test_invalid_options_are_refused_at_start_up(options: dict[str, object]) -> None:
+    arguments: dict[str, object] = {
+        "guard": SessionGuard(SessionArmorConfig(state_key=KEY)),
+        "identity_resolver": identity,
+        **options,
+    }
+    guard = arguments.pop("guard")
+
+    with pytest.raises(SessionConfigurationError):
+        FlaskSessionArmor(guard, **arguments)  # type: ignore[arg-type]

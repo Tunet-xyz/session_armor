@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SessionGuard`, the session checks as a framework-neutral engine: binding to
+  the client and the user's critical claims, idle and absolute timeouts,
+  server-side revocation, key rotation, and a `session.terminated` audit event
+  for each violation. `SessionArmorConfig` validates its options when it is
+  created. The engine and the Django middleware accept each other's session
+  state when they share a key.
+- `session_armor.adapters.starlette` for FastAPI and Starlette:
+  `SessionArmorMiddleware`, `establish_session()` for the login route, and the
+  `require_trusted_session()` dependency for sensitive routes ("sudo mode").
+  WebSocket handshakes are verified and accepted only for a session that was
+  already bound. Install `SessionArmor[fastapi]` or `SessionArmor[starlette]`.
+- `session_armor.adapters.flask`: `FlaskSessionArmor`, which verifies the
+  session ahead of every other `before_request` function, with `establish()`
+  and a `require_trusted_session()` view decorator. Install
+  `SessionArmor[flask]`.
+- `session_armor.testing`: `trusted_assurance()`, `unverified_assurance()`,
+  `attach_assurance()`, `make_test_guard()` and `established_session()` build
+  real evidence and session state for tests, now that a test double is not
+  accepted as a trusted session.
+- MCP reference recipes `fastapi_sessions`, `flask_sessions` and
+  `test_with_real_evidence`, and the framework adapters and test helpers in
+  the public API resource.
+- Guides: [FastAPI, Starlette, Flask and other frameworks](docs/frameworks.md)
+  and [Testing](docs/testing.md).
+
+### Changed
+
+- Helpers the engine and the Django adapter share (log sanitising, exempt-path
+  matching, address parsing, MAC framing) moved to a private framework-neutral
+  module. The Django adapter's behaviour and its importable names are
+  unchanged.
+
 ## [1.2.0] - 2026-12-26
 
 ### Added

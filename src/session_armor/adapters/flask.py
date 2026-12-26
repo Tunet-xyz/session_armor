@@ -1,0 +1,207 @@
+"""SessionArmor for Flask.
+
+``FlaskSessionArmor`` verifies the session of every signed-in request with a
+:class:`~session_armor.SessionGuard` before any other ``before_request``
+function runs, and publishes the result as ``flask.g.session_assurance``::
+
+    armor = FlaskSessionArmor(guard, identity_resolver=current_identity)
+    armor.init_app(app)
+
+Flask's default session is a signed cookie that lives in the browser. Clearing
+it tells the browser to forget it but cannot recall a copy someone else holds,
+so pair it with ``sessions_valid_after`` (revocation) or use a server-side
+session extension.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+import time
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any
+
+from flask import Flask, abort, current_app, g, redirect, request, session
+from flask.wrappers import Response as FlaskResponse
+from werkzeug.wrappers import Response
+
+from .._primitives import path_is_exempt
+from ..assurance import SessionAssurance
+from ..exceptions import SessionConfigurationError
+from ..guard import ClientContext, SessionGuard, SessionIdentity
+from ..step_up import TRUSTED_SESSION_REQUIRED, StepUpRequirement
+
+__all__ = ["FlaskSessionArmor"]
+
+logger = logging.getLogger("session_armor.session")
+step_up_logger = logging.getLogger("session_armor.step_up")
+_EXTENSION_KEY = "session_armor"
+_VERIFIED_FLAG = "_session_armor_verified"
+
+IdentityResolver = Callable[[], "SessionIdentity | None"]
+FactorsResolver = Callable[[], "Mapping[str, str] | None"]
+ViolationHandler = Callable[[str], "Response | None"]
+
+
+class FlaskSessionArmor:
+    """Verify signed-in sessions on every request of a Flask application.
+
+    ``identity_resolver()`` says who is signed in: it returns a
+    :class:`~session_armor.SessionIdentity`, or ``None`` for an anonymous
+    request, which is passed through with ``unverified`` evidence. It usually
+    reads the user id the login view stored in ``flask.session``.
+
+    A violation clears the session and never reaches the view. The response is
+    a redirect to ``login_url`` when one is set, otherwise ``401``.
+    ``on_violation(reason)`` may return a response to use instead.
+    """
+
+    def __init__(
+        self,
+        guard: SessionGuard,
+        *,
+        identity_resolver: IdentityResolver,
+        exempt_paths: Iterable[str] = (),
+        login_url: str | None = None,
+        on_violation: ViolationHandler | None = None,
+        client_factors: FactorsResolver | None = None,
+        no_store: bool = True,
+    ) -> None:
+        if not isinstance(guard, SessionGuard):
+            raise SessionConfigurationError("guard must be a SessionGuard.")
+        if not callable(identity_resolver):
+            raise SessionConfigurationError("identity_resolver must be callable.")
+        for name, hook in (("on_violation", on_violation), ("client_factors", client_factors)):
+            if hook is not None and not callable(hook):
+                raise SessionConfigurationError(f"{name} must be callable.")
+        if isinstance(exempt_paths, str):
+            raise SessionConfigurationError("exempt_paths must be a sequence of path prefixes.")
+        if login_url is not None and (not isinstance(login_url, str) or not login_url):
+            raise SessionConfigurationError("login_url must be a non-empty string or None.")
+        if not isinstance(no_store, bool):
+            raise SessionConfigurationError("no_store must be a boolean.")
+        self.guard = guard
+        self.identity_resolver = identity_resolver
+        self.exempt_paths = tuple(exempt_paths)
+        # Validates the prefixes once, at start-up.
+        path_is_exempt("/", self.exempt_paths)
+        self.login_url = login_url
+        self.on_violation = on_violation
+        self.client_factors = client_factors
+        self.no_store = no_store
+
+    def init_app(self, app: Flask) -> None:
+        """Install the check on ``app``, ahead of every other ``before_request`` function."""
+
+        if _EXTENSION_KEY in app.extensions:
+            raise SessionConfigurationError("SessionArmor is already installed on this app.")
+        app.extensions[_EXTENSION_KEY] = self
+        # First, so no other before_request function sees an unverified session.
+        app.before_request_funcs.setdefault(None, []).insert(0, self._before_request)
+        app.after_request(self._after_request)
+
+    def context(self) -> ClientContext:
+        """Read where the current request came from.
+
+        The forwarded chain is only used when the guard's
+        ``trusted_proxy_depth`` is set. Leave it at ``0`` behind Werkzeug's
+        ``ProxyFix``, which already rewrites the client address.
+        """
+
+        factors = None if self.client_factors is None else self.client_factors()
+        return ClientContext(
+            remote_addr=request.remote_addr or "",
+            forwarded_for=",".join(request.headers.getlist("X-Forwarded-For")),
+            user_agent=request.headers.get("User-Agent", ""),
+            factors=factors,
+        )
+
+    def establish(self, identity: SessionIdentity) -> None:
+        """Bind the session to this client and identity. Call it in the login view.
+
+        Call it after storing the signed-in user in the session. It replaces
+        any earlier binding, so it also restarts the clock that ``max_age``
+        measures. The response to this request publishes no trusted evidence
+        yet: the next request is the first that is verified.
+        """
+
+        self.guard.establish(session, identity, self.context(), now=time.time())
+
+    def require_trusted_session(
+        self,
+        *,
+        max_age: float | None = None,
+        binding_factors: Iterable[str] = (),
+        claims_bound: bool = False,
+    ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Run a view only for a session verified on this request.
+
+        ``max_age`` adds "sudo mode": the user must have signed in within that
+        many seconds. A request with no trusted session gets ``401``; one whose
+        session does not meet the extra requirements gets ``403``. The view
+        does not run in either case.
+        """
+
+        requirement = StepUpRequirement(
+            max_age=max_age, binding_factors=frozenset(binding_factors), claims_bound=claims_bound
+        )
+
+        def decorator(view: Callable[..., Any]) -> Callable[..., Any]:
+            if not callable(view):
+                raise TypeError("require_trusted_session decorates a view.")
+
+            @functools.wraps(view)
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                assurance = g.get("session_assurance")
+                decision = requirement.check(assurance, now=time.time())
+                if not decision.passed or not isinstance(assurance, SessionAssurance):
+                    reason = decision.reason or TRUSTED_SESSION_REQUIRED
+                    step_up_logger.info("Step-up required: %s", reason)
+                    abort(401 if reason == TRUSTED_SESSION_REQUIRED else 403)
+                return current_app.ensure_sync(view)(*args, **kwargs)
+
+            return wrapper
+
+        return decorator
+
+    def _before_request(self) -> Response | None:
+        g.session_assurance = SessionAssurance.unverified("not_evaluated")
+        if path_is_exempt(request.path, self.exempt_paths):
+            g.session_assurance = SessionAssurance.unverified("exempt_path")
+            return None
+        identity = self.identity_resolver()
+        if identity is None:
+            g.session_assurance = SessionAssurance.unverified("unauthenticated")
+            return None
+        if not isinstance(identity, SessionIdentity):
+            raise SessionConfigurationError(
+                "identity_resolver must return a SessionIdentity or None."
+            )
+        verdict = self.guard.evaluate(session, identity, self.context(), now=time.time())
+        g.session_assurance = verdict.assurance
+        if verdict.violation is None:
+            setattr(g, _VERIFIED_FLAG, True)
+            return None
+        return self._violation_response(verdict.violation)
+
+    def _after_request(self, response: FlaskResponse) -> FlaskResponse:
+        if self.no_store and g.get(_VERIFIED_FLAG, False):
+            response.headers.setdefault("Cache-Control", "private, no-store")
+        return response
+
+    def _violation_response(self, reason: str) -> Response:
+        if self.on_violation is not None:
+            try:
+                custom = self.on_violation(reason)
+            except Exception:
+                logger.exception("SessionArmor violation hook failed")
+            else:
+                if isinstance(custom, Response):
+                    return custom
+                if custom is not None:
+                    logger.error("SessionArmor ignored an invalid violation-hook response")
+        if self.login_url is not None:
+            return redirect(self.login_url, code=303)
+        return current_app.response_class(
+            '{"detail":"Session terminated."}\n', status=401, mimetype="application/json"
+        )

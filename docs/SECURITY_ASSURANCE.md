@@ -21,6 +21,8 @@ certification, and it does not establish that every deployment is secure.
 | Each terminated session is audited, whatever the middleware order | `adapters/django/session.py` | `tests/test_session.py` |
 | A step-up view runs only for trusted SessionArmor evidence that meets its age and binding requirements; a refused request never reaches the view | `step_up.py`, `adapters/django/decorators.py` | `tests/test_step_up.py` |
 | The audit verification command reports findings by file and line, never prints the key, and does not report an unverified log as verified | `verify_audit.py` | `tests/test_verify_audit.py` |
+| Outside Django the same checks hold: the engine fails closed, verifies state before acting on its timestamps, and agrees with the Django middleware on session state | `guard.py`, `_primitives.py` | `tests/test_guard.py` |
+| The Starlette and Flask adapters verify before the application or any other hook runs, never name the reason to the client, and refuse a WebSocket handshake for an unbound session | `adapters/starlette.py`, `adapters/flask.py` | `tests/test_starlette_adapter.py`, `tests/test_flask_adapter.py` |
 | Sealed audit events: an altered, forged, unsigned, missing or replayed event is reported, and hooks cannot write the seal | `audit_integrity.py`, `adapters/django/audit.py` | `tests/test_audit_integrity.py`, `tests/test_session.py` |
 | Assurance evidence is versioned, subject-bound, ordered in time, and fresh, under the contract AccessGate names | `assurance.py` | `tests/test_assurance.py`, `tests/test_access_gate_bridge.py` |
 | The MCP server is bounded and read-only | `mcp/server.py` | `tests/test_mcp_server.py` |

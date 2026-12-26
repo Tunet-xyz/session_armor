@@ -22,7 +22,7 @@
   "publicAccess": {
     "mcpEndpoint": "sessionarmor-mcp stdio server installed with the package; python mcp/server.py from a source checkout",
     "pythonPackage": "pip install SessionArmor",
-    "pythonApi": ["SessionAssurance", "AssuranceStatus", "GateDecision", "GateOutcome", "AuditSealer", "AuditLogReport", "verify_audit_log", "verify_audit_entry", "parse_audit_line", "StepUpRequirement"],
+    "pythonApi": ["SessionAssurance", "AssuranceStatus", "GateDecision", "GateOutcome", "AuditSealer", "AuditLogReport", "verify_audit_log", "verify_audit_entry", "parse_audit_line", "StepUpRequirement", "SessionGuard", "SessionArmorConfig", "SessionIdentity", "ClientContext", "SessionVerdict"],
     "djangoAdapter": "pip install \"SessionArmor[django]\"; from session_armor.adapters.django import AuditMiddleware, GateMiddleware, SessionSecurityMiddleware",
     "cli": ["sessionarmor-mcp"],
     "docsUrl": "https://github.com/Tunet-xyz/session_armor/blob/main/docs/README.md",
@@ -53,7 +53,7 @@
       "mimeType": "application/json",
       "data": {
         "middleware": ["session_armor.adapters.django.SessionSecurityMiddleware", "session_armor.adapters.django.AuditMiddleware", "session_armor.adapters.django.GateMiddleware"],
-        "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode", "AuditSealer", "AuditLogReport", "StepUpRequirement"],
+        "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode", "AuditSealer", "AuditLogReport", "StepUpRequirement", "SessionGuard", "SessionArmorConfig", "SessionIdentity", "ClientContext", "SessionVerdict"],
         "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY"],
         "extensionPoints": ["exempt_paths", "get_fingerprint_factors(request)", "binding_digests(request)", "get_critical_claims(user)", "rebaseline_claims(request, user=None, *, refresh_assurance=False)", "refresh_assurance(request, user=None)", "establish(request, user=None)", "SessionSecurityMiddleware.establish_on_login (user_logged_in receiver)", "get_sessions_valid_after(user)", "get_login_url(request)", "SessionSecurityMiddleware.has_state(session)", "SessionSecurityMiddleware.discard_state(session)", "get_user_identity(request)", "AuditMiddleware.get_audit_path(request)", "GateMiddleware.check(request) -> GateDecision", "GateMiddleware.on_reject(request, decision)", "GateMiddleware.get_state_version(request)", "GateMiddleware.get_cached_decision(request)", "GateMiddleware.error_cache_ttl", "GateMiddleware.follow_session_exemptions"],
         "agentAccess": {
@@ -66,7 +66,15 @@
         "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"],
         "viewDecorators": ["session_armor.adapters.django.require_trusted_session"],
         "stepUpReasons": ["binding_factor_required", "claims_binding_required", "recent_login_required", "trusted_session_required"],
-        "commands": ["python -m session_armor.verify_audit FILE... (exit 0 verified, 1 findings, 2 not checked)"]
+        "commands": ["python -m session_armor.verify_audit FILE... (exit 0 verified, 1 findings, 2 not checked)"],
+        "frameworkAdapters": {
+          "django": "session_armor.adapters.django (SessionSecurityMiddleware, AuditMiddleware, GateMiddleware, require_trusted_session)",
+          "fastapi": "session_armor.adapters.starlette (SessionArmorMiddleware, establish_session, require_trusted_session, client_context); evidence at request.state.session_assurance",
+          "starlette": "session_armor.adapters.starlette (the same module as fastapi)",
+          "flask": "session_armor.adapters.flask (FlaskSessionArmor); evidence at flask.g.session_assurance",
+          "other": "session_armor.SessionGuard: establish() at login, evaluate() on each request, with any mutable session mapping"
+        },
+        "testHelpers": ["session_armor.testing.trusted_assurance", "session_armor.testing.unverified_assurance", "session_armor.testing.attach_assurance", "session_armor.testing.make_test_guard", "session_armor.testing.established_session"]
       }
     },
     {
@@ -147,6 +155,18 @@
           "goal": "Require a verified session and a recent login for a sensitive view with require_trusted_session (recipe sudo_mode_view).",
           "modes": ["mcp-tools", "python-api"],
           "approval": "user chooses which views are sensitive and the max_age for each"
+        },
+        {
+          "id": "add_to_fastapi_or_flask",
+          "goal": "Add session verification to a FastAPI, Starlette or Flask app with SessionGuard and its adapter (recipes fastapi_sessions, flask_sessions).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "user reviews where the state key is stored, the session store (a cookie session cannot be recalled), and the proxy settings"
+        },
+        {
+          "id": "test_protected_code",
+          "goal": "Test views and policies that need a trusted session with real evidence from session_armor.testing (recipe test_with_real_evidence).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "none; test code only. session_armor.testing must not be imported by application code"
         }
       ]
     },
@@ -226,6 +246,21 @@
             "summary": "Authorize with AccessGate using SessionArmor's evidence: any action needs a trusted session, a sensitive one a recent sign-in.",
             "requires": "SessionArmor[django] and AccessGate[django] 1.2 or later",
             "code": "# payouts/views.py\nfrom django.http import JsonResponse\n\nfrom access_gate import AuthorizationEngine, RolePolicy, SessionAssurancePolicy\nfrom access_gate.adapters.django import DjangoAuthorizer\nfrom session_armor.adapters.django import SessionSecurityMiddleware\n\nauthorizer = DjangoAuthorizer(\n    AuthorizationEngine(\n        [\n            # Deny-only: a trusted session never grants anything by itself.\n            SessionAssurancePolicy(),\n            SessionAssurancePolicy(\n                actions={\"payout.approve\"},\n                max_session_age=900,  # signed in during the last 15 minutes\n                required_binding_factors={\"ip\"},\n                name=\"payout_step_up\",\n            ),\n            RolePolicy({\"treasurer\"}, actions={\"payout.read\", \"payout.approve\"}),\n        ]\n    )\n)\n\n\n@authorizer.require(\"payout.read\")\ndef payout_list(request):\n    return JsonResponse({\"payouts\": []})\n\n\ndef payout_approve(request, payout_id: str):\n    # Slow work happened since the middleware ran: re-verify the session first.\n    # This can withdraw trust, never grant it.\n    SessionSecurityMiddleware(lambda request: request).refresh_assurance(request)\n    decision = authorizer.check(request, \"payout.approve\")\n    if not decision.allowed:\n        return JsonResponse({\"error\": \"sign in again to approve\"}, status=403)\n    return JsonResponse({\"approved\": payout_id})\n"
+          },
+          "fastapi_sessions": {
+            "summary": "Verify sessions in a FastAPI or Starlette app: bind at login, verify every request, require a recent login for a sensitive route.",
+            "requires": "SessionArmor[fastapi] (or SessionArmor[starlette]) 1.3 or later",
+            "code": "# app.py\nimport os\n\nfrom fastapi import Depends, FastAPI, Request\nfrom starlette.middleware.sessions import SessionMiddleware\n\nfrom session_armor import SessionArmorConfig, SessionAssurance, SessionGuard, SessionIdentity\nfrom session_armor.adapters.starlette import (\n    SessionArmorMiddleware,\n    establish_session,\n    require_trusted_session,\n)\n\n# At least 32 random bytes from your secret store; never a literal in the code.\nSTATE_KEY = os.environ.get(\"SESSION_ARMOR_STATE_KEY\", \"\")\nCOOKIE_KEY = os.environ.get(\"SESSION_COOKIE_KEY\", \"\")\n\nguard = SessionGuard(\n    SessionArmorConfig(\n        state_key=STATE_KEY or \"replace-me-with-32-random-bytes!!\",\n        require_establish=True,  # only establish_session() binds a session\n        idle_timeout=1_800,\n        absolute_timeout=28_800,\n    )\n)\n\n\ndef identity(connection) -> SessionIdentity | None:\n    # Who is signed in, from what the login route stored. None means anonymous.\n    user_id = connection.session.get(\"user_id\")\n    if user_id is None:\n        return None\n    # Claims that must not change during the session.\n    return SessionIdentity(str(user_id), (str(connection.session.get(\"email\", \"\")),))\n\n\napp = FastAPI()\n# add_middleware wraps outwards: SessionArmor first, so the session middleware is outside it.\napp.add_middleware(SessionArmorMiddleware, guard=guard, identity_resolver=identity)\napp.add_middleware(\n    SessionMiddleware, secret_key=COOKIE_KEY or \"replace-me\", https_only=True, same_site=\"lax\"\n)\n\n\n@app.post(\"/login\")\nasync def login(request: Request) -> dict[str, bool]:\n    # ... verify the credentials first ...\n    request.session[\"user_id\"] = \"42\"\n    request.session[\"email\"] = \"user@example.com\"\n    establish_session(request, SessionIdentity(\"42\", (\"user@example.com\",)))\n    return {\"ok\": True}\n\n\n@app.get(\"/me\")\nasync def me(request: Request) -> dict[str, str]:\n    assurance: SessionAssurance = request.state.session_assurance\n    return {\"session\": assurance.status.value}\n\n\n# Sudo mode: signed in within the last 10 minutes, or 403 recent_login_required.\n@app.post(\"/api-keys\")\nasync def create_api_key(\n    assurance: SessionAssurance = Depends(require_trusted_session(max_age=600)),\n) -> dict[str, str]:\n    return {\"created_for\": assurance.subject_identifier}\n"
+          },
+          "flask_sessions": {
+            "summary": "Verify sessions in a Flask app: bind at login, verify every request before any other hook, require a recent login for a sensitive view.",
+            "requires": "SessionArmor[flask] 1.3 or later",
+            "code": "# app.py\nimport os\n\nfrom flask import Flask, g, jsonify, session\n\nfrom session_armor import SessionArmorConfig, SessionGuard, SessionIdentity\nfrom session_armor.adapters.flask import FlaskSessionArmor\n\napp = Flask(__name__)\n# Both keys come from your secret store; never a literal in the code.\napp.secret_key = os.environ.get(\"FLASK_SECRET_KEY\", \"\") or \"replace-me\"\napp.config.update(SESSION_COOKIE_SECURE=True, SESSION_COOKIE_SAMESITE=\"Lax\")\n\nguard = SessionGuard(\n    SessionArmorConfig(\n        state_key=os.environ.get(\"SESSION_ARMOR_STATE_KEY\", \"\")\n        or \"replace-me-with-32-random-bytes!!\",\n        require_establish=True,  # only armor.establish() binds a session\n    )\n)\n\n\ndef identity() -> SessionIdentity | None:\n    user_id = session.get(\"user_id\")\n    if user_id is None:\n        return None\n    return SessionIdentity(str(user_id), (str(session.get(\"email\", \"\")),))\n\n\narmor = FlaskSessionArmor(guard, identity_resolver=identity, login_url=\"/login\")\narmor.init_app(app)\n\n\n@app.post(\"/login\")\ndef login():\n    # ... verify the credentials first ...\n    session[\"user_id\"] = \"42\"\n    session[\"email\"] = \"user@example.com\"\n    armor.establish(SessionIdentity(\"42\", (\"user@example.com\",)))\n    return jsonify(ok=True)\n\n\n@app.get(\"/me\")\ndef me():\n    return jsonify(session=g.session_assurance.status.value)\n\n\n# Sudo mode: signed in within the last 10 minutes, or 403.\n@app.post(\"/api-keys\")\n@armor.require_trusted_session(max_age=600)\ndef create_api_key():\n    return jsonify(created_for=g.session_assurance.subject_identifier)\n"
+          },
+          "test_with_real_evidence": {
+            "summary": "Test a view or policy that needs a trusted session with real evidence from session_armor.testing, instead of a test double (which 1.2 refuses).",
+            "requires": "SessionArmor 1.3 or later; the Django part needs Django",
+            "code": "# tests/test_billing.py\nfrom session_armor import StepUpRequirement\nfrom session_armor.testing import (\n    attach_assurance,\n    established_session,\n    make_test_guard,\n    trusted_assurance,\n    unverified_assurance,\n)\n\n# Real SessionAssurance objects: the same checks run as in production.\nfresh = trusted_assurance(\"user-42\", age=30)       # signed in 30 seconds ago\nstale = trusted_assurance(\"user-42\", age=3_600)    # signed in an hour ago\nanonymous = unverified_assurance()\n\nsudo = StepUpRequirement(max_age=600)\nassert sudo.check(fresh).passed\nassert sudo.check(stale).reason == \"recent_login_required\"\nassert sudo.check(anonymous).reason == \"trusted_session_required\"\n\n\ndef test_export_requires_a_recent_login(rf):\n    # A Django view behind @require_trusted_session(max_age=600), without the middleware.\n    from billing.views import export_billing\n\n    request = rf.get(\"/billing/export/\")\n    attach_assurance(request, stale)\n    assert export_billing(request).status_code == 302  # sent to log in again\n\n    request = rf.get(\"/billing/export/\")\n    attach_assurance(request, fresh)\n    assert export_billing(request).status_code == 200\n\n\n# For FastAPI or Flask, start from a session the guard really established and\n# send requests from the same address and User-Agent.\nguard = make_test_guard(require_establish=True)\nsession_data = established_session(guard, \"user-42\", claims=(\"user@example.com\",))\nassert session_data[\"_sa_version\"] == 1\n"
           }
         },
         "settings": {

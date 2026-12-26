@@ -75,6 +75,17 @@ controls.
   signed cookies, the login cookie stays unbound until it expires. Turning the
   setting on removes this risk: an unestablished session is terminated.
 - IP binding can reject legitimate mobile or privacy-network changes.
+- The Starlette and Flask adapters usually run over a cookie-backed session.
+  Terminating one clears the browser's cookie but cannot recall a copy;
+  the binding, the signed timestamps and `sessions_valid_after` limit what a
+  copy is worth. A server-side session store removes the risk.
+- A WebSocket's session is verified at the handshake only. A connection that
+  stays open outlives a later timeout or revocation unless the application
+  closes it.
+- The Starlette and Flask adapters verify only requests whose
+  `identity_resolver` names a user. A resolver that returns `None` for a
+  signed-in user leaves that request unverified; its evidence says
+  `unauthenticated`, so an AccessGate `SessionAssurancePolicy` still denies.
 - AccessGate remains the authorization boundary; SessionArmor evidence is a
   prerequisite, not a grant.
 
