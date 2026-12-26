@@ -28,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `attach_assurance()`, `make_test_guard()` and `established_session()` build
   real evidence and session state for tests, now that a test double is not
   accepted as a trusted session.
+- `session_armor.adapters.django.testing.force_login()` signs a user in on
+  Django's test client and binds the session. Django's own `force_login()` and
+  `login()` use a request with no client address, which cannot be bound, so
+  with `SESSION_ARMOR_REQUIRE_ESTABLISH` the next request was refused.
+- `examples/notes`: a runnable Django project that uses SessionArmor and
+  AccessGate together, with a ten-minute walkthrough. The test suite runs it.
 - MCP reference recipes `fastapi_sessions`, `flask_sessions` and
   `test_with_real_evidence`, and the framework adapters and test helpers in
   the public API resource.

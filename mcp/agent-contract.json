@@ -74,7 +74,8 @@
           "flask": "session_armor.adapters.flask (FlaskSessionArmor); evidence at flask.g.session_assurance",
           "other": "session_armor.SessionGuard: establish() at login, evaluate() on each request, with any mutable session mapping"
         },
-        "testHelpers": ["session_armor.testing.trusted_assurance", "session_armor.testing.unverified_assurance", "session_armor.testing.attach_assurance", "session_armor.testing.make_test_guard", "session_armor.testing.established_session"]
+        "testHelpers": ["session_armor.testing.trusted_assurance", "session_armor.testing.unverified_assurance", "session_armor.testing.attach_assurance", "session_armor.testing.make_test_guard", "session_armor.testing.established_session", "session_armor.adapters.django.testing.force_login"],
+        "examples": ["examples/notes in the repository: a runnable Django project that uses SessionArmor and AccessGate together"]
       }
     },
     {

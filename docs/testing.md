@@ -48,8 +48,30 @@ def test_export_requires_a_recent_login(rf, user):
 ```
 
 `attach_assurance(request)` sets `request.session_assurance`, as
-`SessionSecurityMiddleware` does. To test the middleware itself, send requests
-through Django's test client: nothing needs faking.
+`SessionSecurityMiddleware` does.
+
+## Django's test client
+
+To test through the middleware, send requests with Django's test client. Sign
+in through your login view, or use SessionArmor's `force_login`:
+
+```python
+from django.test import Client
+from session_armor.adapters.django.testing import force_login
+
+client = Client()
+force_login(client, user)
+assert client.get("/billing/").status_code == 200
+```
+
+Django's own `client.force_login()` and `client.login()` sign in with a request
+that has no client address, so the session cannot be bound to the client. With
+`SESSION_ARMOR_REQUIRE_ESTABLISH = True` the next request is then refused with
+`session_not_established`, and a warning is logged at sign-in. SessionArmor's
+`force_login` signs in from `127.0.0.1` with no User-Agent, which is what the
+test client sends. If your client sends a User-Agent, pass the same one:
+`force_login(client, user, user_agent="...")`. Pass `middleware=YourSubclass`
+if `MIDDLEWARE` lists a subclass.
 
 ## An AccessGate policy
 

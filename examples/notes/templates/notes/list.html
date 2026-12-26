@@ -1,0 +1,26 @@
+<!doctype html>
+<title>Notes</title>
+<h1>Notes of {{ request.user.get_username }}</h1>
+<p>Session: {{ request.session_assurance.status.value }}</p>
+<ul>
+  {% for note in notes %}
+  <li>
+    <a href="{% url 'note-detail' note.pk %}">{{ note.title }}</a>
+    <form method="post" action="{% url 'note-delete' note.pk %}" style="display:inline">
+      {% csrf_token %}
+      <button type="submit">Delete</button>
+    </form>
+  </li>
+  {% empty %}
+  <li>No notes yet.</li>
+  {% endfor %}
+</ul>
+<form method="post">
+  {% csrf_token %}
+  <input name="title" required maxlength="200" placeholder="A new note">
+  <button type="submit">Add</button>
+</form>
+<form method="post" action="{% url 'logout' %}">
+  {% csrf_token %}
+  <button type="submit">Sign out</button>
+</form>

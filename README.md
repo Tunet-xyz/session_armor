@@ -29,6 +29,10 @@ framework-neutral engine, with adapters for FastAPI, Starlette and Flask; see
 `session_armor.testing` builds real evidence for your tests; see
 [Testing](https://github.com/Tunet-xyz/session_armor/blob/main/docs/testing.md).
 
+New here? The [notes example](https://github.com/Tunet-xyz/session_armor/tree/main/examples/notes)
+is a small Django project that uses SessionArmor and AccessGate together, with a
+ten-minute walkthrough.
+
 ## Version 1.2
 
 The documented assurance contracts, typed gate decisions, explicit Django adapter,
