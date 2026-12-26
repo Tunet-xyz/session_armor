@@ -418,6 +418,25 @@ class TestMiddlewareSealing:
             with pytest.raises(AuditEmissionError):
                 middleware(ok)(make_request())
 
+    @pytest.mark.parametrize("field", ["chain", "seq", "mac"])
+    def test_without_a_signing_key_the_seal_names_stay_ordinary_fields(
+        self, caplog, field: str
+    ) -> None:
+        class Extra(AuditMiddleware):
+            def get_extra_fields(self, request, response):
+                return {field: "supply-chain-7"}
+
+        class BeforeLog(AuditMiddleware):
+            def before_log(self, request, response, entry):
+                return {**entry, field: "added"}
+
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            Extra(ok)(make_request())
+            BeforeLog(ok)(make_request())
+
+        first, second = (json.loads(text.split(" ", 1)[1]) for text in messages(caplog))
+        assert (first[field], second[field]) == ("supply-chain-7", "added")
+
     @override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY=KEY)
     def test_a_custom_formatter_receives_the_sealed_event(self, caplog) -> None:
         seen: list[dict[str, object]] = []

@@ -31,9 +31,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `session_armor.verify_audit_log(lines, key)` returns an `AuditLogReport` of
   altered or forged events, unsigned lines, gaps where events are missing, and
   replayed or reordered events; `verify_audit_entry`, `parse_audit_line` and
-  `AuditSealer` are public too, and none of them needs Django. `chain`, `seq`
-  and `mac` join the reserved audit fields that hooks cannot supply or alter.
-  Without the setting, audit lines are unchanged. An invalid key is reported
+  `AuditSealer` are public too, and none of them needs Django. While the
+  setting is on, `chain`, `seq` and `mac` are reserved audit fields that hooks
+  cannot supply or alter. Without the setting, audit lines and field names are
+  unchanged. An invalid key is reported
   by the `session_armor.E001` system check.
 - Django system checks. Add `"session_armor.adapters.django"` to
   `INSTALLED_APPS` and `manage.py check` reports, before any request, every
@@ -403,7 +404,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fail_open=False` as defense-grade default on GateMiddleware.
 - CI/CD with GitHub Actions (tests on Python 3.10–3.13, PyPI publishing via trusted publishing).
 
-[Unreleased]: https://github.com/Tunet-xyz/session_armor/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/Tunet-xyz/session_armor/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/Tunet-xyz/session_armor/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/Tunet-xyz/session_armor/releases/tag/v1.0.0
 [0.5.0]: https://github.com/Tunet-xyz/session_armor/releases/tag/v0.5.0
 [0.1.0]: https://pypi.org/project/SessionArmor/0.1.0/

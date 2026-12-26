@@ -14,6 +14,7 @@ from enum import Enum
 
 from django.http.response import HttpResponseBase
 
+from ...audit_integrity import SEAL_FIELDS
 from ...exceptions import AuditEmissionError, SessionConfigurationError
 from .utils import (
     _audit_sealer,
@@ -28,23 +29,8 @@ from .utils import (
 _FIELD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}\Z")
 # error_type is library evidence on request.failed events: hooks may neither
 # supply it nor alter it.
-# chain, seq and mac are the seal (SESSION_ARMOR_AUDIT_SIGNING_KEY): only the
-# library writes them, after every hook has run.
 _RESERVED = frozenset(
-    {
-        "event",
-        "rid",
-        "method",
-        "path",
-        "status",
-        "ip_hash",
-        "ua",
-        "duration_ms",
-        "error_type",
-        "chain",
-        "seq",
-        "mac",
-    }
+    {"event", "rid", "method", "path", "status", "ip_hash", "ua", "duration_ms", "error_type"}
 )
 _MAX_MESSAGE_LENGTH = 16_384
 
@@ -214,12 +200,17 @@ class AuditMiddleware:
         response,
         error_type: str | None = None,
     ) -> None:
+        sealer = _audit_sealer()
+        # With sealing on, chain, seq and mac are the seal: only the library
+        # writes them, after every hook has run. With it off they stay ordinary
+        # field names, as they were before sealing existed.
+        reserved = _RESERVED if sealer is None else _RESERVED | SEAL_FIELDS
         identity = self.get_user_identity(request)
         extra = self.get_extra_fields(request, response)
         for label, fields in (("identity", identity), ("extra", extra)):
             if not isinstance(fields, Mapping):
                 raise AuditEmissionError(f"{label} audit fields must be a mapping.")
-            conflict = _RESERVED & set(fields)
+            conflict = reserved & set(fields)
             if conflict:
                 raise AuditEmissionError(f"custom audit fields override reserved fields: {sorted(conflict)}")
         shadowed = set(identity) & set(extra)
@@ -252,7 +243,7 @@ class AuditMiddleware:
             raise AuditEmissionError("audit entry was not a mapping.")
         if not _is_default(self, "before_log"):
             # Snapshot the evidence: the hook may edit the entry in place.
-            evidence = {key: safe_entry.get(key) for key in _RESERVED}
+            evidence = {key: safe_entry.get(key) for key in reserved}
             prepared = self.before_log(request, response, safe_entry)
             if prepared is None:
                 if not self.allow_suppression:
@@ -261,7 +252,7 @@ class AuditMiddleware:
             prepared = _safe_value(prepared)
             if not isinstance(prepared, Mapping):
                 raise AuditEmissionError("before_log() must return a mapping or None.")
-            if any(prepared.get(key) != evidence[key] for key in _RESERVED):
+            if any(prepared.get(key) != evidence[key] for key in reserved):
                 raise AuditEmissionError("before_log() altered reserved audit evidence.")
         else:
             # The default hook returns the entry unchanged and _safe_value() is
@@ -273,7 +264,6 @@ class AuditMiddleware:
             # cannot fail on a sanitized mapping: skip rendering a line that is
             # dropped (the length limit below only concerns a written line).
             return
-        sealer = _audit_sealer()
         if sealer is not None and type(level) is int and not self._logger.isEnabledFor(level):
             # A line the logger drops must not use an event number: the gap
             # would read as a removed event.

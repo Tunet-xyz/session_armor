@@ -497,7 +497,9 @@ be checked (no key, an unreadable file, or no sealed event at all). Give rotated
 files oldest first; `--from-start` requires every chain to begin at event 1, and
 `--json` prints the findings for a pipeline.
 
-Hooks cannot supply `chain`, `seq`, or `mac`; a custom `format_entry()` receives
+With a signing key set, hooks cannot supply `chain`, `seq`, or `mac` (rename
+any custom field with one of those names before turning sealing on); a custom
+`format_entry()` receives
 the sealed event and must write those fields unchanged for the line to verify.
 HMAC-SHA256 is a symmetric construction, so the seal is not weakened by a
 quantum computer in the way public-key signatures are.
