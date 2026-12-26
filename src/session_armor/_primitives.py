@@ -1,0 +1,220 @@
+"""Framework-neutral primitives shared by the session engine and its adapters.
+
+Private: the public surface is the package's documented API. Nothing here
+reads configuration or a request; every input is an argument.
+"""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import hmac
+import ipaddress
+import math
+import re
+from collections.abc import Sequence
+
+from .exceptions import SessionConfigurationError
+
+# Characters that can corrupt structured log parsing (newlines, ANSI escapes,
+# null bytes, control characters).
+_LOG_UNSAFE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\r\n]")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# A "." or ".." path segment: never exempt (see path_is_exempt).
+_DOT_SEGMENT_RE = re.compile(r"(?:^|/)\.\.?(?:/|$)")
+# Every purpose the session middleware derives a MAC subkey for starts with this.
+_KEY_DERIVATION_NAMESPACE = "session-armor:"
+
+
+def _secret_bytes(value: object, name: str) -> bytes:
+    """Encode a configured secret. Only text and bytes are keys: ``bytes()``
+    would turn an integer into a public all-zero key."""
+    if isinstance(value, str):
+        encoded = value.encode("utf-8")
+    elif isinstance(value, bytes | bytearray):
+        encoded = bytes(value)
+    else:
+        raise SessionConfigurationError(f"{name} must be bytes or a string.")
+    if len(encoded) < 16:
+        raise SessionConfigurationError(f"{name} must contain at least 16 bytes.")
+    return encoded
+
+
+def _proxy_network(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    network = ipaddress.ip_network(value, strict=False)
+    if isinstance(network, ipaddress.IPv6Network) and network.prefixlen >= 96:
+        mapped = network.network_address.ipv4_mapped
+        if mapped is not None:
+            # Compare IPv4-mapped ranges in IPv4 form, like addresses (see _ip).
+            return ipaddress.ip_network(f"{mapped}/{network.prefixlen - 96}")
+    return network
+
+
+def _ip(
+    value: object, *, allow_port: bool = False
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip()
+    if allow_port:
+        # Some proxies append the port: "a.b.c.d:port" or "[v6]:port".
+        if text.startswith("["):
+            text, bracket, port = text[1:].partition("]")
+            if not bracket or (port and not (port[0] == ":" and _is_port(port[1:]))):
+                return None
+        elif text.count(":") == 1:
+            text, _, port = text.partition(":")
+            if not _is_port(port):
+                return None
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    # A dual-stack socket reports IPv4 peers as "::ffff:a.b.c.d". Use the IPv4
+    # form so IPv4 CIDRs match it and the result does not depend on how the
+    # running Python version prints mapped addresses.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
+def _is_port(value: str) -> bool:
+    return value.isascii() and value.isdigit()
+
+
+def sanitize_for_log(value: str, max_length: int = 200) -> str:
+    """
+    Sanitize a user-controlled string for safe inclusion in log entries.
+
+    Strips control characters, ANSI escape sequences, null bytes, and
+    truncates to ``max_length`` to prevent log injection / log flooding.
+    """
+    if not isinstance(value, str):
+        raise TypeError("log values must be strings.")
+    if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length < 0:
+        raise ValueError("max_length must be a non-negative integer.")
+    clean = _ANSI_ESCAPE_RE.sub("", value)
+    clean = _LOG_UNSAFE_RE.sub("", clean)
+    return clean[:max_length]
+
+
+def path_is_exempt(path: str, prefixes: tuple[str, ...]) -> bool:
+    """
+    Return ``True`` if *path* falls under any exempt *prefix*.
+
+    Matching respects path-segment boundaries: a prefix matches the exact
+    path or a path immediately followed by ``/``. So ``/health`` exempts
+    ``/health`` and ``/health/live`` but **not** ``/health-internal``.
+
+    Plain ``str.startswith`` would let ``/health`` accidentally exempt
+    sibling paths like ``/health-internal`` that merely share a string
+    prefix — a classic way to widen an exemption further than intended.
+    For the same reason ``/`` exempts only the root path, not every path.
+
+    A path with a ``.`` or ``..`` segment is never exempt. Django routes such a
+    path literally, but anything that later normalizes it (a view that maps
+    the path to a file or an upstream URL) would leave the exempt prefix, so
+    ``/static/../admin/`` must not inherit ``/static``'s exemption.
+    """
+    if not isinstance(path, str) or not path.startswith("/"):
+        return False
+    exemptible = _DOT_SEGMENT_RE.search(path) is None
+    if not isinstance(prefixes, tuple):
+        raise SessionConfigurationError("exempt_paths must be a tuple.")
+    for prefix in prefixes:
+        if (
+            not isinstance(prefix, str)
+            or not prefix.startswith("/")
+            or "?" in prefix
+            or "#" in prefix
+        ):
+            raise SessionConfigurationError(
+                "Every exempt path must be an absolute URL path without a query or fragment."
+            )
+        if not exemptible:
+            # Keep validating the remaining prefixes, but exempt nothing.
+            continue
+        if path == prefix:
+            return True
+        if prefix == "/":
+            continue
+        boundary = prefix if prefix.endswith("/") else prefix + "/"
+        if path.startswith(boundary):
+            return True
+    return False
+
+
+def _frame(values: Sequence[str]) -> bytes:
+    if isinstance(values, str) or not isinstance(values, Sequence):
+        raise TypeError("security inputs must be a sequence of strings.")
+    if len(values) > 128:
+        raise ValueError("security inputs exceed the maximum item count.")
+    framed = bytearray(len(values).to_bytes(4, "big"))
+    for value in values:
+        if not isinstance(value, str):
+            raise TypeError("security inputs must contain only strings.")
+        encoded = value.encode("utf-8")
+        if len(encoded) > 16_384:
+            raise ValueError("a security input exceeds the maximum encoded length.")
+        framed.extend(len(encoded).to_bytes(4, "big"))
+        framed.extend(encoded)
+    return bytes(framed)
+
+
+@functools.lru_cache(maxsize=64)
+def _subkey(key: bytes, purpose: str) -> bytes:
+    # Keyed on the key bytes, so a rotated or overridden key derives afresh.
+    return hmac.digest(key, purpose.encode("ascii"), hashlib.sha256)
+
+
+def _stored_timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    result = float(value)
+    if not math.isfinite(result) or result < 0:
+        return None
+    return result
+
+
+def keyed_hash(pepper: bytes, value: str, length: int) -> str:
+    """HMAC-SHA256 of ``value`` under ``pepper``, truncated to ``length`` hex characters.
+
+    Values starting with ``session-armor:`` are hashed under a separate derived
+    key: the session engine derives its MAC subkeys as HMAC(key, purpose) with
+    purposes in that namespace, and the pepper and the state key may be the
+    same secret, so no digest returned here can be one of those subkeys.
+    """
+
+    if value.startswith(_KEY_DERIVATION_NAMESPACE):
+        pepper = hmac.digest(pepper, b"session-armor:audit:v1", hashlib.sha256)
+    digest = hmac.new(pepper, value.encode("utf-8"), hashlib.sha256).hexdigest()
+    return digest[:length] if length else digest
+
+
+def forwarded_client_ip(
+    remote: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    forwarded: str,
+    depth: int,
+    networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> str:
+    """Return the client address behind ``depth`` trusted proxies, or ``""``.
+
+    The socket peer and the ``depth - 1`` rightmost ``X-Forwarded-For`` entries
+    are the trusted hops and must all fall inside ``networks``. The client is
+    the entry immediately to their left; entries further left are
+    client-controlled and never read.
+    """
+
+    entries = forwarded.split(",")
+    if remote is None or len(entries) < depth:
+        return ""
+    chain = [_ip(part, allow_port=True) for part in entries[-depth:]]
+    if any(part is None for part in chain):
+        return ""
+    addresses = [part for part in chain if part is not None] + [remote]
+
+    trusted_hops = addresses[-depth:]
+    if any(not any(address in network for network in networks) for address in trusted_hops):
+        return ""
+
+    return str(addresses[-depth - 1])

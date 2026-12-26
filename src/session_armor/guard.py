@@ -1,0 +1,572 @@
+"""The framework-neutral session engine.
+
+``SessionGuard`` evaluates one request's session: it binds a new session to the
+client and the user's critical claims, and on every later request verifies that
+binding, the timeouts, and server-side revocation. It reads nothing from a
+framework. An adapter hands it the session mapping, who the user is, and where
+the request came from, and acts on the verdict.
+
+The Django adapter (``session_armor.adapters.django``) predates this module and
+keeps its own middleware; both use the same state layout, MAC construction and
+termination reasons.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import secrets
+import time
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from dataclasses import dataclass
+
+from ._primitives import (
+    _frame,
+    _ip,
+    _proxy_network,
+    _secret_bytes,
+    _stored_timestamp,
+    _subkey,
+    forwarded_client_ip,
+    keyed_hash,
+    sanitize_for_log,
+)
+from .assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
+from .audit_integrity import AuditSealer
+from .exceptions import SessionConfigurationError
+
+logger = logging.getLogger("session_armor.session")
+
+_STATE_VERSION = 1
+_PREFIX = "_sa_"
+_TIMEOUT_REASONS = frozenset({"absolute_timeout", "idle_timeout"})
+# Bound in place of an absent or empty User-Agent. A valid header value cannot
+# contain NUL, so a session started with a User-Agent never matches one without.
+_NO_USER_AGENT = "\x00absent"
+_STATE_KEYS = frozenset(
+    {
+        "_sa_version",
+        "_sa_nonce",
+        "_sa_started_at",
+        "_sa_seen_at",
+        "_sa_binding_mac",
+        "_sa_claims_mac",
+        "_sa_state_mac",
+    }
+)
+_ONE_YEAR = 31_536_000
+
+
+def _seconds(value: object, name: str, *, allow_zero: bool = False) -> int:
+    minimum = 0 if allow_zero else 1
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= _ONE_YEAR:
+        qualifier = "non-negative" if allow_zero else "positive"
+        raise SessionConfigurationError(
+            f"{name} must be a {qualifier} integer no greater than one year."
+        )
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class SessionArmorConfig:
+    """Settings for a :class:`SessionGuard`. Validated when it is created.
+
+    ``state_key`` signs the session state: at least 16 bytes, 32 recommended,
+    and never shared with a client. ``state_key_fallbacks`` are retired keys,
+    accepted to verify existing state and never used to sign. The other
+    options have the meaning and defaults of the ``SESSION_ARMOR_*`` Django
+    settings of the same name.
+    """
+
+    state_key: bytes | str
+    state_key_fallbacks: Sequence[bytes | str] = ()
+    absolute_timeout: int = 28_800
+    idle_timeout: int = 1_800
+    clock_skew: int = 60
+    last_active_resolution: int = 0
+    require_establish: bool = False
+    bind_ip: bool = True
+    bind_user_agent: bool = True
+    require_binding: bool = True
+    detect_claim_drift: bool = True
+    trusted_proxy_depth: int = 0
+    trusted_proxy_cidrs: Sequence[str] = ()
+    audit_pepper: bytes | str | None = None
+    audit_signing_key: bytes | str | None = None
+    audit_logger_name: str = "security.audit"
+
+    def __post_init__(self) -> None:
+        _secret_bytes(self.state_key, "state_key")
+        fallbacks = self.state_key_fallbacks
+        if isinstance(fallbacks, str | bytes | bytearray) or not isinstance(fallbacks, Sequence):
+            raise SessionConfigurationError("state_key_fallbacks must be a sequence of keys.")
+        for value in fallbacks:
+            _secret_bytes(value, "Each state_key_fallbacks key")
+        object.__setattr__(self, "state_key_fallbacks", tuple(fallbacks))
+        _seconds(self.absolute_timeout, "absolute_timeout")
+        _seconds(self.idle_timeout, "idle_timeout")
+        _seconds(self.clock_skew, "clock_skew", allow_zero=True)
+        _seconds(self.last_active_resolution, "last_active_resolution", allow_zero=True)
+        if self.last_active_resolution >= self.idle_timeout:
+            raise SessionConfigurationError(
+                "last_active_resolution must be smaller than the idle timeout."
+            )
+        for name in (
+            "require_establish",
+            "bind_ip",
+            "bind_user_agent",
+            "require_binding",
+            "detect_claim_drift",
+        ):
+            if not isinstance(getattr(self, name), bool):
+                raise SessionConfigurationError(f"{name} must be a boolean.")
+        depth = self.trusted_proxy_depth
+        if isinstance(depth, bool) or not isinstance(depth, int) or not 0 <= depth <= 16:
+            raise SessionConfigurationError(
+                "trusted_proxy_depth must be an integer between 0 and 16."
+            )
+        cidrs = self.trusted_proxy_cidrs
+        if isinstance(cidrs, str | bytes) or not isinstance(cidrs, Sequence):
+            raise SessionConfigurationError("trusted_proxy_cidrs must be a sequence of networks.")
+        try:
+            networks = tuple(_proxy_network(value) for value in cidrs)
+        except (TypeError, ValueError) as error:
+            raise SessionConfigurationError(
+                "trusted_proxy_cidrs contains an invalid network."
+            ) from error
+        if any(network.prefixlen == 0 for network in networks):
+            raise SessionConfigurationError("A catch-all trusted proxy CIDR is not permitted.")
+        if depth and not networks:
+            raise SessionConfigurationError(
+                "trusted_proxy_cidrs is required when trusted_proxy_depth is non-zero."
+            )
+        object.__setattr__(self, "trusted_proxy_cidrs", tuple(cidrs))
+        if self.audit_pepper is not None:
+            _secret_bytes(self.audit_pepper, "audit_pepper")
+        if self.audit_signing_key is not None:
+            # AuditSealer applies the 32-byte minimum.
+            AuditSealer(self.audit_signing_key)
+        if not isinstance(self.audit_logger_name, str) or not self.audit_logger_name:
+            raise SessionConfigurationError("audit_logger_name must be a non-empty string.")
+
+
+@dataclass(frozen=True, slots=True)
+class ClientContext:
+    """Where a request came from, as the adapter read it from the connection.
+
+    ``remote_addr`` is the socket peer. ``forwarded_for`` is the raw
+    ``X-Forwarded-For`` header; it is ignored unless ``trusted_proxy_depth`` is
+    set. ``factors`` adds named continuity signals of your own, such as a
+    device identifier or an mTLS certificate fingerprint.
+    """
+
+    remote_addr: str = ""
+    forwarded_for: str = ""
+    user_agent: str = ""
+    factors: Mapping[str, str] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionIdentity:
+    """Who the session belongs to.
+
+    ``subject`` is the user's stable identifier. ``claims`` are identity
+    values that must stay the same for the life of the session (an email
+    address, a tenant, a role set): a change terminates it with
+    ``claim_drift``.
+    """
+
+    subject: str
+    claims: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.subject, str) or not self.subject or len(self.subject) > 512:
+            raise ValueError("subject must be a non-empty string of at most 512 characters.")
+        if isinstance(self.claims, str) or not isinstance(self.claims, Sequence):
+            raise TypeError("claims must be a sequence of strings.")
+        if not all(isinstance(claim, str) for claim in self.claims):
+            raise TypeError("claims must be a sequence of strings.")
+        object.__setattr__(self, "claims", tuple(self.claims))
+
+
+@dataclass(frozen=True, slots=True)
+class SessionVerdict:
+    """The result of evaluating one request.
+
+    ``assurance`` is the evidence to publish for the request. ``violation`` is
+    ``None`` when the session is valid; otherwise it is the termination reason,
+    the session mapping has been cleared, and the request must not proceed as
+    the signed-in user.
+    """
+
+    assurance: SessionAssurance
+    violation: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.violation is None
+
+
+RevocationLookup = Callable[[SessionIdentity], "float | None"]
+
+
+class SessionGuard:
+    """Bind sessions to their client and identity, and verify that on every request."""
+
+    def __init__(
+        self,
+        config: SessionArmorConfig,
+        *,
+        sessions_valid_after: RevocationLookup | None = None,
+    ) -> None:
+        if not isinstance(config, SessionArmorConfig):
+            raise TypeError("config must be a SessionArmorConfig.")
+        if sessions_valid_after is not None and not callable(sessions_valid_after):
+            raise TypeError("sessions_valid_after must be callable.")
+        self.config = config
+        self._key = _secret_bytes(config.state_key, "state_key")
+        self._fallbacks = tuple(
+            _secret_bytes(value, "Each state_key_fallbacks key")
+            for value in config.state_key_fallbacks
+        )
+        self._pepper = (
+            self._key
+            if config.audit_pepper is None
+            else _secret_bytes(config.audit_pepper, "audit_pepper")
+        )
+        self._networks = tuple(_proxy_network(value) for value in config.trusted_proxy_cidrs)
+        self._sealer = (
+            None if config.audit_signing_key is None else AuditSealer(config.audit_signing_key)
+        )
+        self._sessions_valid_after = sessions_valid_after
+
+    # -- public API ---------------------------------------------------------
+
+    def client_ip(self, client: ClientContext) -> str:
+        """Return the client address, or ``""`` when it cannot be trusted.
+
+        With ``trusted_proxy_depth = 0`` the socket peer is the client and
+        ``X-Forwarded-For`` is ignored. With a depth of N, the peer and the
+        N - 1 rightmost forwarded entries must be trusted proxies and the
+        client is the entry to their left.
+        """
+
+        remote = _ip(client.remote_addr)
+        depth = self.config.trusted_proxy_depth
+        if depth == 0 or not client.forwarded_for:
+            return "" if remote is None else str(remote)
+        return forwarded_client_ip(remote, client.forwarded_for, depth, self._networks)
+
+    def hash_ip(self, ip: str, length: int = 16) -> str:
+        """Keyed pseudonym of an address, as audit events record it."""
+
+        return keyed_hash(self._pepper, ip, length)
+
+    @staticmethod
+    def has_state(session: Mapping[str, object]) -> bool:
+        return any(str(key).startswith(_PREFIX) for key in session)
+
+    @staticmethod
+    def discard_state(session: MutableMapping[str, object]) -> None:
+        for key in [key for key in session if str(key).startswith(_PREFIX)]:
+            del session[key]
+
+    def establish(
+        self,
+        session: MutableMapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Bind the session to this client and identity. Call it at login.
+
+        Without it, the first request that presents the session sets the
+        baseline, from whichever client sends it. ``require_establish`` refuses
+        such a session instead.
+        """
+
+        self._check_identity(identity)
+        self._init(session, identity, client, time.time() if now is None else now)
+
+    def evaluate(
+        self,
+        session: MutableMapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        *,
+        now: float | None = None,
+        require_established: bool | None = None,
+    ) -> SessionVerdict:
+        """Verify the session for one request of a signed-in user.
+
+        Any failure of the evaluation itself is a violation
+        (``session_evaluation_error``): the engine fails closed. On a
+        violation the session mapping is cleared and one audit event is
+        written. Configuration errors propagate.
+
+        ``require_established=True`` refuses an unbound session for this
+        request whatever ``config.require_establish`` says. An adapter uses it
+        where it cannot store a new binding, such as a WebSocket handshake.
+        It can only tighten the configured behaviour: ``False`` is ignored.
+        """
+
+        self._check_identity(identity)
+        current = time.time() if now is None else now
+        violation: str | None = None
+        assurance: SessionAssurance | None = None
+        try:
+            if "_sa_version" not in session:
+                if self.has_state(session):
+                    violation = "partial_security_state"
+                elif self.config.require_establish or require_established is True:
+                    # No trust on first use: only establish() binds a session.
+                    violation = "session_not_established"
+                else:
+                    self._init(session, identity, client, current)
+            if violation is None:
+                violation = self._validate(session, identity, client, current)
+            if violation is None:
+                previous = float(session["_sa_seen_at"])  # type: ignore[arg-type]
+                if current - previous >= self.config.last_active_resolution:
+                    session["_sa_seen_at"] = current
+                    session["_sa_state_mac"] = self._state_mac(session, identity)
+                assurance = self._assurance(session, identity, client, current)
+        except SessionConfigurationError:
+            raise
+        except Exception:
+            # Fail closed, but keep the cause diagnosable. The record adds no
+            # request path, header or claim value of its own.
+            logger.warning("SessionArmor session evaluation failed", exc_info=True)
+            violation = "session_evaluation_error"
+        if violation is None and assurance is not None:
+            return SessionVerdict(assurance)
+        reason = violation or "session_evaluation_error"
+        try:
+            session.clear()
+        except Exception as error:
+            raise RuntimeError("SessionArmor could not invalidate the session.") from error
+        self._audit_termination(identity, client, reason)
+        return SessionVerdict(SessionAssurance.unverified(reason), reason)
+
+    # -- internals ----------------------------------------------------------
+
+    @staticmethod
+    def _check_identity(identity: object) -> None:
+        if not isinstance(identity, SessionIdentity):
+            raise TypeError("identity must be a SessionIdentity.")
+
+    def _mac(self, purpose: str, values: Sequence[str], key: bytes | None = None) -> str:
+        derived = _subkey(self._key if key is None else key, purpose)
+        return hmac.digest(derived, _frame(values), "sha256").hex()
+
+    def _verified_with(self, compute: Callable[[bytes | None], str], stored: str) -> bool | None:
+        """True if ``stored`` verifies with the current key, False if only with a
+        retired key, None if with neither."""
+
+        if hmac.compare_digest(compute(None), stored):
+            return True
+        for key in self._fallbacks:
+            if hmac.compare_digest(compute(key), stored):
+                return False
+        return None
+
+    def _factor_items(self, client: ClientContext) -> tuple[tuple[str, str], ...]:
+        factors: dict[str, str] = {}
+        if self.config.bind_ip:
+            factors["ip"] = self.client_ip(client)
+        if self.config.bind_user_agent:
+            factors["user_agent"] = client.user_agent or _NO_USER_AGENT
+        if client.factors is not None:
+            if not isinstance(client.factors, Mapping):
+                raise TypeError("ClientContext.factors must be a mapping.")
+            factors.update(client.factors)
+        if len(factors) > MAX_BINDING_FACTORS:
+            raise ValueError("too many fingerprint factors.")
+        items: list[tuple[str, str]] = []
+        for name, value in sorted(factors.items()):
+            if (
+                not isinstance(name, str)
+                or not name
+                or len(name) > 64
+                or not isinstance(value, str)
+                or not value
+            ):
+                # An address that could not be trusted is "", and lands here.
+                raise ValueError("fingerprint factors require bounded names and non-empty values.")
+            items.append((name, value))
+        if not items and self.config.require_binding:
+            raise SessionConfigurationError(
+                "At least one fingerprint factor is required by require_binding."
+            )
+        return tuple(items)
+
+    def _binding_mac(self, client: ClientContext, key: bytes | None = None) -> str:
+        flattened = tuple(part for pair in self._factor_items(client) for part in pair)
+        return self._mac("session-armor:binding:v1", flattened, key)
+
+    def _claims_mac(self, identity: SessionIdentity, key: bytes | None = None) -> str:
+        return self._mac("session-armor:claims:v1", identity.claims, key)
+
+    def _state_mac(
+        self,
+        session: Mapping[str, object],
+        identity: SessionIdentity,
+        key: bytes | None = None,
+    ) -> str:
+        values = (
+            str(session.get("_sa_version", "")),
+            str(session.get("_sa_nonce", "")),
+            format(float(session.get("_sa_started_at", 0)), ".17g"),  # type: ignore[arg-type]
+            format(float(session.get("_sa_seen_at", 0)), ".17g"),  # type: ignore[arg-type]
+            str(session.get("_sa_binding_mac", "")),
+            str(session.get("_sa_claims_mac", "")),
+            identity.subject,
+        )
+        return self._mac("session-armor:state:v1", values, key)
+
+    def _init(
+        self,
+        session: MutableMapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        now: float,
+    ) -> None:
+        binding = self._binding_mac(client)
+        claims = self._claims_mac(identity)
+        self.discard_state(session)
+        session.update(
+            {
+                "_sa_version": _STATE_VERSION,
+                "_sa_nonce": secrets.token_hex(32),
+                "_sa_started_at": now,
+                "_sa_seen_at": now,
+                "_sa_binding_mac": binding,
+                "_sa_claims_mac": claims,
+            }
+        )
+        session["_sa_state_mac"] = self._state_mac(session, identity)
+
+    def _validate(
+        self,
+        session: MutableMapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        now: float,
+    ) -> str | None:
+        if session.get("_sa_version") != _STATE_VERSION or isinstance(
+            session.get("_sa_version"), bool
+        ):
+            return "unsupported_security_state"
+        if not _STATE_KEYS <= set(session.keys()):
+            return "partial_security_state"
+        nonce = session.get("_sa_nonce")
+        if not isinstance(nonce, str) or len(nonce) != 64:
+            return "invalid_security_state"
+        started = _stored_timestamp(session.get("_sa_started_at"))
+        seen = _stored_timestamp(session.get("_sa_seen_at"))
+        if started is None or seen is None or seen < started:
+            return "invalid_security_state"
+        stored_binding = session.get("_sa_binding_mac")
+        stored_claims = session.get("_sa_claims_mac")
+        stored_state = session.get("_sa_state_mac")
+        if (
+            not isinstance(stored_binding, str)
+            or not isinstance(stored_claims, str)
+            or not isinstance(stored_state, str)
+        ):
+            return "invalid_security_state"
+        # Integrity first: the timestamps are acted on only once the state MAC
+        # covers them. Otherwise altered state with old timestamps would be
+        # reported, and audited, as a routine timeout.
+        state = self._verified_with(lambda key: self._state_mac(session, identity, key), stored_state)
+        if state is None:
+            return "state_integrity_failure"
+        skew = self.config.clock_skew
+        if started > now + skew or seen > now + skew:
+            return "future_security_state"
+        if self._sessions_valid_after is not None:
+            valid_after = self._sessions_valid_after(identity)
+            if valid_after is not None:
+                if _stored_timestamp(valid_after) is None:
+                    # Contained by the caller: an unusable answer never keeps a session.
+                    raise TypeError("sessions_valid_after must return a timestamp or None.")
+                if started < valid_after:
+                    return "session_revoked"
+        if now - started > self.config.absolute_timeout:
+            return "absolute_timeout"
+        if now - seen > self.config.idle_timeout:
+            return "idle_timeout"
+        binding = self._verified_with(lambda key: self._binding_mac(client, key), stored_binding)
+        if binding is None:
+            return "fingerprint_mismatch"
+        claims: bool | None = True
+        if self.config.detect_claim_drift:
+            claims = self._verified_with(lambda key: self._claims_mac(identity, key), stored_claims)
+            if claims is None:
+                return "claim_drift"
+        if not (state and binding and claims):
+            # Verified with a retired key: re-sign what was verified with the
+            # current key, so the fallback is needed for one request only.
+            if not binding:
+                session["_sa_binding_mac"] = self._binding_mac(client)
+            if not claims:
+                session["_sa_claims_mac"] = self._claims_mac(identity)
+            session["_sa_state_mac"] = self._state_mac(session, identity)
+        return None
+
+    def _assurance(
+        self,
+        session: Mapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        now: float,
+    ) -> SessionAssurance:
+        factors = tuple(name for name, _value in self._factor_items(client))
+        session_identifier = self._mac(
+            "session-armor:identifier:v1", (str(session["_sa_nonce"]), identity.subject)
+        )
+        # Stored times may lead this clock by up to clock_skew (another instance
+        # wrote them); evidence never reports activity after its verification.
+        return SessionAssurance(
+            status=AssuranceStatus.TRUSTED,
+            reason="validated",
+            subject_identifier=identity.subject,
+            session_identifier=session_identifier,
+            established_at=min(float(session["_sa_started_at"]), now),  # type: ignore[arg-type]
+            verified_at=now,
+            last_activity_at=min(float(session["_sa_seen_at"]), now),  # type: ignore[arg-type]
+            binding_factors=factors,
+            claims_bound=self.config.detect_claim_drift,
+        )
+
+    def _audit_termination(
+        self, identity: SessionIdentity, client: ClientContext, reason: str
+    ) -> None:
+        """Record an invalidated session: the reason, the subject and a keyed
+        address hash, never a path, User-Agent or raw address. A failure to
+        record it is logged at CRITICAL and never undoes the termination."""
+
+        audit = logging.getLogger(self.config.audit_logger_name)
+        timeout = reason in _TIMEOUT_REASONS
+        try:
+            ip = self.client_ip(client)
+            entry: Mapping[str, object] = {
+                "event": "session.terminated",
+                "reason": reason,
+                "uid": sanitize_for_log(identity.subject, max_length=500) or None,
+                "ip_hash": self.hash_ip(ip, length=32) if ip else None,
+            }
+            level = logging.INFO if timeout else logging.WARNING
+            if self._sealer is not None:
+                if not audit.isEnabledFor(level):
+                    # A dropped line must not use an event number.
+                    return
+                entry = self._sealer.seal(entry)
+            message = json.dumps(entry, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+            audit.log(level, "%s %s", "AUDIT" if timeout else "AUDIT_DENIED", message)
+        except Exception:
+            audit.critical(
+                "Security audit failed while recording a session termination", exc_info=True
+            )

@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import hmac
 import json
 import logging
-import math
 import secrets
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -17,6 +15,7 @@ from django.http.response import HttpResponseBase
 from django.shortcuts import redirect
 from django.utils.functional import Promise
 
+from ..._primitives import _frame, _stored_timestamp, _subkey
 from ...assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
 from ...exceptions import SessionConfigurationError
 from .utils import (
@@ -103,29 +102,6 @@ def _fallback_keys() -> tuple[bytes, ...]:
     return tuple(keys)
 
 
-def _frame(values: Sequence[str]) -> bytes:
-    if isinstance(values, str) or not isinstance(values, Sequence):
-        raise TypeError("security inputs must be a sequence of strings.")
-    if len(values) > 128:
-        raise ValueError("security inputs exceed the maximum item count.")
-    framed = bytearray(len(values).to_bytes(4, "big"))
-    for value in values:
-        if not isinstance(value, str):
-            raise TypeError("security inputs must contain only strings.")
-        encoded = value.encode("utf-8")
-        if len(encoded) > 16_384:
-            raise ValueError("a security input exceeds the maximum encoded length.")
-        framed.extend(len(encoded).to_bytes(4, "big"))
-        framed.extend(encoded)
-    return bytes(framed)
-
-
-@functools.lru_cache(maxsize=64)
-def _subkey(key: bytes, purpose: str) -> bytes:
-    # Keyed on the key bytes, so a rotated or overridden key derives afresh.
-    return hmac.digest(key, purpose.encode("ascii"), hashlib.sha256)
-
-
 def _mac(purpose: str, values: Sequence[str], *, key: bytes | None = None) -> str:
     # Purposes stay in the "session-armor:" namespace, which hash_ip() separates.
     derived = _subkey(_key() if key is None else key, purpose)
@@ -142,15 +118,6 @@ def _verified_with(compute: Callable[[bytes | None], str], stored: str) -> bool 
         if hmac.compare_digest(compute(key), stored):
             return False
     return None
-
-
-def _stored_timestamp(value: object) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        return None
-    result = float(value)
-    if not math.isfinite(result) or result < 0:
-        return None
-    return result
 
 
 class SessionSecurityMiddleware:
