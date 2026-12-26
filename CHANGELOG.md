@@ -38,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SessionAssurancePolicy` applies when it reads the evidence. The middleware
   never produced either.
 
+### Documentation
+
+- The security model has a "Quantum readiness" section: SessionArmor's
+  cryptography is HMAC-SHA256 only, 32-byte keys keep a post-quantum margin,
+  and TLS and identity-provider signatures are what a deployment still has to
+  migrate.
+
 ### Security
 
 - `is_authenticated()` no longer consults the user object's own truth value. A

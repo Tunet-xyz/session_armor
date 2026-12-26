@@ -34,6 +34,27 @@ SessionArmor assumes the application already uses:
   response cannot roll that side effect back; use transactional outbox/audit
   patterns for operations that require atomic business and audit persistence.
 
+## Quantum readiness
+
+SessionArmor contains no public-key cryptography. Session state, continuity
+binding, claim binding, the session identifier, and audit pseudonyms are all
+HMAC-SHA256 under a secret key, with constant-time comparison. A quantum
+computer does not break that construction; the known attack (Grover's search)
+only halves the effective length of the key. So:
+
+- Use at least 32 random bytes (256 bits) for `SECRET_KEY`,
+  `SESSION_ARMOR_STATE_KEY`, and `SESSION_ARMOR_AUDIT_PEPPER`. The package
+  accepts 16 bytes, which leaves little post-quantum margin. A key from Django's
+  `get_random_secret_key()` is long enough.
+- Nothing else in SessionArmor needs to change for a post-quantum deployment,
+  and no stored session state has to be migrated.
+
+What a deployment must still move to post-quantum algorithms lies outside the
+package: TLS key exchange for the session cookie in transit, and the signatures
+on identity-provider tokens. Signed AccessGate policies can already carry a
+hybrid classical and post-quantum signature; see AccessGate's policy format
+guide.
+
 ## Operational defaults to review
 
 | Control | Default | Deployment decision |
