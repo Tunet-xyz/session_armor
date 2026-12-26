@@ -22,6 +22,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bytes, signed-cookie sessions that cannot be revoked, unbound first use,
   IP binding behind an undeclared proxy, and binding switched off. The app is
   optional and adds no models, migrations, URLs or templates.
+- MCP server: two tools that compute with the installed package.
+  `review_settings` runs the system checks above, deployment advice included,
+  over settings an agent passes, and returns each finding with its ID, message
+  and hint. It accepts only the settings SessionArmor reads (so a misspelled
+  name is refused), imports only Django's and SessionArmor's own middleware,
+  never loads the caller's project, and never returns a setting value; a
+  placeholder stands in for each key. `get_reference` returns every setting
+  with its default and guidance, every termination reason and system check
+  with its fix, quantum-readiness guidance, and seven complete recipes. A
+  `reference` resource holds the same tables. The test suite runs every recipe
+  and compares the tables with the source.
 - `SESSION_ARMOR_REQUIRE_ESTABLISH` (default `False`). When `True`, an
   authenticated session that `establish()` never bound is terminated with the
   new reason `session_not_established` instead of being bound to the first

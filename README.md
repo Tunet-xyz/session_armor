@@ -407,10 +407,13 @@ sessionarmor-mcp
 ```
 
 `python -m session_armor.mcp` starts the same server. From a source checkout,
-run `python mcp/server.py`. Its tools return guidance
-for middleware ordering, security settings, audit customization, gate design,
-and rollout planning; the calling agent writes any configuration, for a
-person to review. It runs locally
+run `python mcp/server.py`. `review_settings` runs the system checks over
+settings an agent is given, with placeholders in place of keys, and
+`get_reference` returns every setting, termination reason, and system check
+with its fix, plus complete recipes that the test suite runs. The other tools
+return guidance for middleware ordering, security settings, audit
+customization, gate design, and rollout planning; the calling agent writes any
+configuration, for a person to review. It runs locally
 under the caller's control, makes no network connections, and needs no
 credentials or account. See [mcp/README.md](https://github.com/Tunet-xyz/session_armor/blob/main/mcp/README.md) for its
 methods, tools, and limits.

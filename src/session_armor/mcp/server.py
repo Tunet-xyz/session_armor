@@ -14,6 +14,29 @@ CONTRACT_PATH = Path(__file__).with_name("agent-contract.json")
 MAX_MESSAGE_CHARS = 1_100_000
 MAX_JSON_NUMBER_CHARS = 256
 MAX_ERROR_DETAIL_CHARS = 200
+# Django settings review_settings reads besides SessionArmor's own.
+DJANGO_REVIEW_SETTINGS = frozenset(
+    {
+        "MIDDLEWARE",
+        "SECRET_KEY",
+        "SECRET_KEY_FALLBACKS",
+        "SESSION_ENGINE",
+        "SESSION_COOKIE_SECURE",
+        "SESSION_COOKIE_HTTPONLY",
+        "SESSION_COOKIE_SAMESITE",
+        "SECURE_PROXY_SSL_HEADER",
+        "USE_X_FORWARDED_HOST",
+    }
+)
+# Only these packages' middleware is imported while reviewing: a dotted path
+# from a request must never import arbitrary installed code.
+REVIEW_IMPORT_PREFIXES = ("django.", "session_armor.")
+ASSUMED_MIDDLEWARE = (
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "session_armor.adapters.django.SessionSecurityMiddleware",
+)
+PLACEHOLDER_KEY = "placeholder-key-of-thirty-2-bytes"[:32]
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 JSON_TYPES: dict[str, tuple[type, ...]] = {
     "string": (str,),
@@ -234,10 +257,177 @@ def render_prompt(prompt: Mapping[str, Any], arguments: Mapping[str, Any]) -> st
     )
 
 
+def _tool_error(message: str) -> dict[str, Any]:
+    return {
+        "content": [{"type": "text", "text": message}],
+        "structuredContent": {"errors": [message]},
+        "isError": True,
+    }
+
+
+def _resource_data(contract: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    offering_id = contract["offering"]["id"]
+    for resource in contract.get("resources", []):
+        if resource.get("uri") == f"opensource://{offering_id}/{name}":
+            return cast(Mapping[str, Any], resource.get("data", {}))
+    return {}
+
+
+def _reference_result(contract: Mapping[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    """Look up one topic, or one entry of it, in the contract's reference tables."""
+
+    reference = _resource_data(contract, "reference")
+    topic = arguments.get("topic")
+    entries = reference.get(topic) if isinstance(topic, str) else None
+    if not isinstance(entries, Mapping):
+        raise ValueError(f"topic must be one of {', '.join(sorted(reference))}")
+    name = arguments.get("name")
+    if name is None:
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": f"{topic}: {', '.join(entries)}. Pass name for one entry.",
+                }
+            ],
+            "structuredContent": {"topic": topic, "names": list(entries), "entries": entries},
+            "isError": False,
+        }
+    entry = entries.get(name)
+    if entry is None:
+        return _tool_error(
+            f"No {topic} entry named {_shorten(name)}. Known names: {', '.join(entries)}"
+        )
+    text = entry if isinstance(entry, str) else pretty_json(entry)
+    if isinstance(entry, Mapping) and isinstance(entry.get("code"), str):
+        text = f"{entry.get('summary', name)}\n\n{entry['code']}"
+    return {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": {"topic": topic, "name": name, "entry": entry},
+        "isError": False,
+    }
+
+
+def _reviewable_middleware(value: object, notes: list[str]) -> list[str | None]:
+    """Keep each entry's position; import only Django's and SessionArmor's own."""
+
+    if not isinstance(value, list):
+        raise TypeError("MIDDLEWARE must be a list of dotted paths.")
+    entries: list[str | None] = []
+    skipped = 0
+    for entry in value:
+        if isinstance(entry, str) and entry.startswith(REVIEW_IMPORT_PREFIXES):
+            entries.append(entry)
+        else:
+            entries.append(None)
+            skipped += 1
+    if skipped:
+        notes.append(
+            f"{skipped} MIDDLEWARE entries outside django.* and session_armor.* were not "
+            "imported. Their positions were kept, but a SessionSecurityMiddleware or "
+            "GateMiddleware subclass of your own is not recognised here: run "
+            "manage.py check in the project for those."
+        )
+    return entries
+
+
+def _review_result(contract: Mapping[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    """Run SessionArmor's Django system checks over settings the caller supplies."""
+
+    given = arguments.get("settings")
+    if not isinstance(given, Mapping):
+        raise TypeError("argument settings must be of type object")
+    known = set(_resource_data(contract, "public-apis").get("settings", ()))
+    reviewable = known | DJANGO_REVIEW_SETTINGS
+    unknown = sorted(str(name) for name in given if name not in reviewable)
+    if unknown:
+        return _tool_error(
+            "These are not settings SessionArmor reads, so nothing was reviewed: "
+            f"{_shorten(', '.join(unknown))}. Check the spelling, and pass only "
+            "SESSION_ARMOR_* settings and " + ", ".join(sorted(DJANGO_REVIEW_SETTINGS)) + "."
+        )
+    try:
+        import django
+        from django.conf import settings
+        from django.test.utils import override_settings
+    except ImportError:
+        return _tool_error(
+            'review_settings needs Django in this environment: pip install "SessionArmor[django]".'
+        )
+    if not settings.configured:
+        # A private, minimal configuration: the caller's project is never loaded.
+        settings.configure(
+            SECRET_KEY=PLACEHOLDER_KEY,
+            INSTALLED_APPS=[
+                "django.contrib.contenttypes",
+                "django.contrib.auth",
+                "django.contrib.sessions",
+            ],
+        )
+        django.setup()
+    from ..adapters.django import checks
+
+    values = {str(name): value for name, value in given.items()}
+    notes: list[str] = []
+    try:
+        if "MIDDLEWARE" in values:
+            values["MIDDLEWARE"] = _reviewable_middleware(values["MIDDLEWARE"], notes)
+        else:
+            values["MIDDLEWARE"] = list(ASSUMED_MIDDLEWARE)
+            notes.append("MIDDLEWARE was not given, so middleware order was not reviewed.")
+        if not values.get("SECRET_KEY"):
+            # Django refuses to run without one, so a project always has it.
+            values["SECRET_KEY"] = PLACEHOLDER_KEY
+            notes.append(
+                "SECRET_KEY was not given, so its length was not reviewed. Never send a "
+                "real key: a placeholder of the same length is enough."
+            )
+        with override_settings(**values):
+            for name in sorted(reviewable - values.keys()):
+                if hasattr(settings, name):
+                    delattr(settings, name)
+            messages = [*checks.check_configuration(), *checks.check_deployment()]
+    except Exception as error:
+        return _tool_error(f"The settings could not be reviewed: {type(error).__name__}.")
+    findings = sorted(
+        (
+            {
+                "id": message.id,
+                "level": "error" if message.level >= 40 else "warning",
+                "message": message.msg,
+                "hint": message.hint,
+            }
+            for message in messages
+        ),
+        key=lambda finding: (finding["level"], str(finding["id"])),
+    )
+    errors = sum(1 for finding in findings if finding["level"] == "error")
+    text = (
+        f"Reviewed {len(given)} setting(s): {errors} error(s), "
+        f"{len(findings) - errors} warning(s). Errors break or bypass SessionArmor; "
+        "warnings are deployment advice. Setting values are never returned."
+    )
+    return {
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": {
+            "findings": findings,
+            "errorCount": errors,
+            "warningCount": len(findings) - errors,
+            "notes": notes,
+            "errors": [],
+        },
+        "isError": False,
+    }
+
+
 def call_tool(contract: dict[str, Any], name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     for tool in contract.get("tools", []):
         if tool.get("name") == name:
             check_tool_arguments(tool, arguments)
+            if name == "get_reference":
+                return _reference_result(contract, arguments)
+            if name == "review_settings":
+                return _review_result(contract, arguments)
             structured = {
                 "offering": contract["offering"],
                 "tool": tool,

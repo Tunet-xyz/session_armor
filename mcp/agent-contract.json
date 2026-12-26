@@ -18,7 +18,7 @@
     "documentationUrl": "https://github.com/Tunet-xyz/session_armor/tree/main/mcp",
     "hostedEndpoint": null
   },
-  "instructions": "Agents should assume they do not have access to the user's Django codebase unless explicitly granted. Use public docs, installed package APIs, user-provided settings snippets, and browser-visible docs. Avoid making security changes automatically; prepare reviewed configuration and rollout plans.",
+  "instructions": "Agents should assume they do not have access to the user's Django codebase unless explicitly granted. Use public docs, installed package APIs, user-provided settings snippets, and browser-visible docs. Avoid making security changes automatically; prepare reviewed configuration and rollout plans. Check user-provided settings with review_settings before advising on them, start code from get_reference recipes instead of writing it from memory, and look up a termination reason or system check before suggesting a fix. Never ask for a real SECRET_KEY, state key or audit pepper: a placeholder of the same length is enough.",
   "publicAccess": {
     "mcpEndpoint": "sessionarmor-mcp stdio server installed with the package; python mcp/server.py from a source checkout",
     "pythonPackage": "pip install SessionArmor",
@@ -59,7 +59,10 @@
         "agentAccess": {
           "canUse": ["public README", "installed package imports", "user-provided settings snippets", "redacted audit examples"],
           "cannotUse": ["private source code", "production sessions", "raw personal data", "unapproved security policy changes"]
-        }
+        },
+        "djangoApp": "session_armor.adapters.django (optional; registers the system checks)",
+        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017"],
+        "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"]
       }
     },
     {
@@ -69,12 +72,66 @@
       "description": "Safe workflows an agent can perform or prepare for SessionArmor users.",
       "mimeType": "application/json",
       "data": [
-        {"id": "install_middleware", "goal": "Generate installation and middleware ordering guidance.", "modes": ["mcp-tools", "browser-docs"], "approval": "user reviews before applying settings"},
-        {"id": "configure_session_security", "goal": "Prepare timeout, binding, proxy-depth, and claim-drift settings.", "modes": ["mcp-tools"], "approval": "required before rollout"},
-        {"id": "design_custom_gate", "goal": "Generate a typed, fail-closed GateMiddleware subclass for onboarding or compliance workflows.", "modes": ["mcp-tools", "python-api"], "approval": "user reviews skips, cache scope, revocation, and recovery paths"},
-        {"id": "integrate_accessgate", "goal": "Require fresh SessionArmor evidence with AccessGate SessionAssurancePolicy without treating trust as a permission grant.", "modes": ["mcp-tools", "python-api"], "approval": "user reviews the complete authorization policy set"},
-        {"id": "configure_audit_logging", "goal": "Prepare privacy-preserving audit identity customization and exempt paths.", "modes": ["mcp-tools"], "approval": "required before audit data changes"},
-        {"id": "security_rollout_plan", "goal": "Prepare staged rollout, monitoring, rollback, and user-impact checklist.", "modes": ["mcp-tools", "browser-docs"], "approval": "required before production deployment"}
+        {
+          "id": "install_middleware",
+          "goal": "Generate installation and middleware ordering guidance.",
+          "modes": ["mcp-tools", "browser-docs"],
+          "approval": "user reviews before applying settings"
+        },
+        {
+          "id": "configure_session_security",
+          "goal": "Prepare timeout, binding, proxy-depth, and claim-drift settings.",
+          "modes": ["mcp-tools"],
+          "approval": "required before rollout"
+        },
+        {
+          "id": "design_custom_gate",
+          "goal": "Generate a typed, fail-closed GateMiddleware subclass for onboarding or compliance workflows.",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "user reviews skips, cache scope, revocation, and recovery paths"
+        },
+        {
+          "id": "integrate_accessgate",
+          "goal": "Require fresh SessionArmor evidence with AccessGate SessionAssurancePolicy without treating trust as a permission grant.",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "user reviews the complete authorization policy set"
+        },
+        {
+          "id": "configure_audit_logging",
+          "goal": "Prepare privacy-preserving audit identity customization and exempt paths.",
+          "modes": ["mcp-tools"],
+          "approval": "required before audit data changes"
+        },
+        {
+          "id": "security_rollout_plan",
+          "goal": "Prepare staged rollout, monitoring, rollback, and user-impact checklist.",
+          "modes": ["mcp-tools", "browser-docs"],
+          "approval": "required before production deployment"
+        },
+        {
+          "id": "review_settings",
+          "goal": "Run SessionArmor's system checks over a user's settings with review_settings and explain each finding.",
+          "modes": ["mcp-tools"],
+          "approval": "none; read-only. Never ask for real keys: a placeholder of the same length is enough"
+        },
+        {
+          "id": "bind_at_login",
+          "goal": "Bind sessions at sign-in and require it (recipe bind_sessions_at_login).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "required before SESSION_ARMOR_REQUIRE_ESTABLISH is enabled in production"
+        },
+        {
+          "id": "revoke_sessions",
+          "goal": "Add server-side sign-out-everywhere with get_sessions_valid_after() (recipe revoke_sessions).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "user reviews the stored timestamp and which events set it"
+        },
+        {
+          "id": "explain_termination",
+          "goal": "Look up a session.terminated reason or a system check and its fix with get_reference.",
+          "modes": ["mcp-tools"],
+          "approval": "none; read-only"
+        }
       ]
     },
     {
@@ -86,7 +143,7 @@
       "data": {
         "entrypoints": ["https://github.com/Tunet-xyz/session_armor", "https://pypi.org/project/SessionArmor/", "https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html"],
         "agentAssumptions": ["agent can read public docs and security references", "agent cannot observe production app unless user provides a browser session", "agent must ask before changing live security settings"],
-        "verification": ["confirm middleware order in user-provided settings", "confirm exempt paths are minimal", "confirm rollout plan includes monitoring and rollback"]
+        "verification": ["run python manage.py check --deploy, or review_settings on user-provided settings", "confirm middleware order in user-provided settings", "confirm exempt paths are minimal", "confirm rollout plan includes monitoring and rollback"]
       }
     },
     {
@@ -100,18 +157,478 @@
         "humanApprovalRequiredFor": ["timeout policy changes", "IP/user-agent binding changes", "audit identity field changes", "fail-closed gates", "production rollout"],
         "auditHints": ["record proposed settings", "record security rationale", "record rollout/rollback plan", "redact personal data examples"]
       }
+    },
+    {
+      "uri": "opensource://session_armor/reference",
+      "name": "reference",
+      "title": "Reference Tables And Recipes",
+      "description": "Every setting with its default and guidance, termination reasons and system checks with their fixes, quantum readiness, and complete recipes. The get_reference tool reads one entry.",
+      "mimeType": "application/json",
+      "data": {
+        "recipes": {
+          "install_middleware": {
+            "summary": "Settings for a new installation: the optional app for system checks, middleware in the order that works, and hardened cookies.",
+            "requires": "SessionArmor[django]",
+            "code": "# settings.py\nINSTALLED_APPS = [\n    \"django.contrib.contenttypes\",\n    \"django.contrib.auth\",\n    \"django.contrib.sessions\",\n    # Optional: registers the session_armor.* system checks. No models or URLs.\n    \"session_armor.adapters.django\",\n]\n\nMIDDLEWARE = [\n    \"django.middleware.security.SecurityMiddleware\",\n    \"django.contrib.sessions.middleware.SessionMiddleware\",\n    \"django.contrib.auth.middleware.AuthenticationMiddleware\",\n    # After sessions and authentication, or it protects nothing.\n    \"session_armor.adapters.django.SessionSecurityMiddleware\",\n    \"session_armor.adapters.django.AuditMiddleware\",\n]\n\nSESSION_COOKIE_SECURE = True\nSESSION_COOKIE_HTTPONLY = True\nSESSION_COOKIE_SAMESITE = \"Lax\"\n\nSESSION_ARMOR_ABSOLUTE_TIMEOUT = 28_800  # 8 hours from sign-in\nSESSION_ARMOR_IDLE_TIMEOUT = 1_800  # 30 minutes without a request\n\n# Then run:  python manage.py check --deploy\n"
+          },
+          "bind_sessions_at_login": {
+            "summary": "Bind every session to the client that signed in, then refuse sessions that were never bound.",
+            "requires": "SessionArmor[django]",
+            "code": "# accounts/apps.py\nfrom django.apps import AppConfig\nfrom django.contrib.auth.signals import user_logged_in\n\nfrom session_armor.adapters.django import SessionSecurityMiddleware\n\n\nclass AccountsConfig(AppConfig):\n    name = \"accounts\"\n\n    def ready(self) -> None:\n        # Every django.contrib.auth.login() now binds the new session.\n        # Use your subclass here if MIDDLEWARE lists one.\n        user_logged_in.connect(SessionSecurityMiddleware.establish_on_login)\n\n\n# settings.py, once the receiver is live in production:\nSESSION_ARMOR_REQUIRE_ESTABLISH = True\n# A session without SessionArmor state is then terminated with\n# session_not_established instead of being bound to its first presenter.\n"
+          },
+          "revoke_sessions": {
+            "summary": "Sign a user out everywhere after a password change, a recovery or a lost device, on any session backend.",
+            "requires": "SessionArmor[django]; a nullable DateTimeField such as sessions_revoked_at on the user model",
+            "code": "# security/middleware.py\nfrom django.utils import timezone\n\nfrom session_armor.adapters.django import SessionSecurityMiddleware\n\n\nclass RevocableSessionSecurity(SessionSecurityMiddleware):\n    def get_sessions_valid_after(self, user):\n        # Sessions established before this time are terminated (session_revoked).\n        revoked_at = getattr(user, \"sessions_revoked_at\", None)\n        return revoked_at.timestamp() if revoked_at else None\n\n\ndef revoke_all_sessions(user) -> None:\n    \"\"\"Call after a password change, an account recovery, or a compromise report.\"\"\"\n    user.sessions_revoked_at = timezone.now()\n    user.save(update_fields=[\"sessions_revoked_at\"])\n\n\ndef keep_this_session(request, user) -> None:\n    \"\"\"Call after revoke_all_sessions() to keep the session that made the change.\"\"\"\n    RevocableSessionSecurity(lambda request: request).establish(request, user)\n\n\n# settings.py: list \"security.middleware.RevocableSessionSecurity\" in MIDDLEWARE\n# in place of session_armor.adapters.django.SessionSecurityMiddleware.\n"
+          },
+          "compliance_gate": {
+            "summary": "A fail-closed gate that sends users to accept current terms, cached per identity, and only for trusted sessions.",
+            "requires": "SessionArmor[django]",
+            "code": "# compliance/middleware.py\nfrom django.shortcuts import redirect\n\nfrom session_armor import GateDecision\nfrom session_armor.adapters.django import GateMiddleware\n\n\ndef user_accepted_current_terms(request) -> bool:\n    return bool(getattr(request.user, \"accepted_current_terms\", False))\n\n\nclass ComplianceGate(GateMiddleware):\n    gate_id = \"compliance\"\n    default_cache_ttl = 3_600\n    requires_trusted_session = True\n    # Exempt the page on_reject() redirects to, or a rejected user loops.\n    exempt_paths = (\"/accept-terms/\",)\n\n    def check(self, request) -> GateDecision:\n        if user_accepted_current_terms(request):\n            return GateDecision.allow(\"current_terms_accepted\")\n        return GateDecision.reject(\"terms_acceptance_required\")\n\n    def on_reject(self, request, decision):\n        return redirect(\"/accept-terms/\")\n\n\n# In the view that records acceptance:  ComplianceGate.invalidate(request)\n# settings.py: list the gate after SessionSecurityMiddleware in MIDDLEWARE.\n"
+          },
+          "custom_binding_and_claims": {
+            "summary": "Bind sessions to your own continuity signals and to the identity claims that must not change mid-session.",
+            "requires": "SessionArmor[django]",
+            "code": "# security/middleware.py\nfrom session_armor.adapters.django import SessionSecurityMiddleware\n\n\nclass TenantSessionSecurity(SessionSecurityMiddleware):\n    exempt_paths = (\"/healthz/\",)\n    last_active_resolution = 60  # write last-activity at most once a minute\n\n    def get_fingerprint_factors(self, request):\n        factors = dict(super().get_fingerprint_factors(request))\n        # A client-certificate fingerprint your TLS terminator sets and clients cannot.\n        certificate = request.META.get(\"HTTP_X_CLIENT_CERT_SHA256\", \"\")\n        if certificate:\n            factors[\"mtls\"] = certificate\n        return factors\n\n    def get_critical_claims(self, user):\n        # Values must be strings. A change ends the session with claim_drift.\n        return [str(user.pk), str(getattr(user, \"tenant_id\", \"\")), str(user.is_staff)]\n\n\n# After a reviewed change to those claims, rebaseline instead of signing the user out:\n#   TenantSessionSecurity(lambda request: request).rebaseline_claims(\n#       request, updated_user, refresh_assurance=True\n#   )\n"
+          },
+          "behind_a_proxy": {
+            "summary": "Settings for one load balancer in front of the application, so IP binding sees the client and not the proxy.",
+            "requires": "SessionArmor[django]",
+            "code": "# settings.py\n# One reverse proxy (the load balancer) connects to the application.\nSESSION_ARMOR_TRUSTED_PROXY_DEPTH = 1\n# The networks that proxy connects from. A catch-all range is refused.\nSESSION_ARMOR_TRUSTED_PROXY_CIDRS = (\"10.0.0.0/8\",)\n\n# With depth 1 the client is the rightmost X-Forwarded-For entry; entries further\n# left are client-controlled and never read. Confirm the depth with requests seen\n# through the production ingress path before enabling SESSION_ARMOR_BIND_IP there.\n"
+          },
+          "access_gate_step_up": {
+            "summary": "Authorize with AccessGate using SessionArmor's evidence: any action needs a trusted session, a sensitive one a recent sign-in.",
+            "requires": "SessionArmor[django] and AccessGate[django] 1.1 or later",
+            "code": "# payouts/views.py\nfrom django.http import JsonResponse\n\nfrom access_gate import AuthorizationEngine, RolePolicy, SessionAssurancePolicy\nfrom access_gate.adapters.django import DjangoAuthorizer\nfrom session_armor.adapters.django import SessionSecurityMiddleware\n\nauthorizer = DjangoAuthorizer(\n    AuthorizationEngine(\n        [\n            # Deny-only: a trusted session never grants anything by itself.\n            SessionAssurancePolicy(),\n            SessionAssurancePolicy(\n                actions={\"payout.approve\"},\n                max_session_age=900,  # signed in during the last 15 minutes\n                required_binding_factors={\"ip\"},\n                name=\"payout_step_up\",\n            ),\n            RolePolicy({\"treasurer\"}, actions={\"payout.read\", \"payout.approve\"}),\n        ]\n    )\n)\n\n\n@authorizer.require(\"payout.read\")\ndef payout_list(request):\n    return JsonResponse({\"payouts\": []})\n\n\ndef payout_approve(request, payout_id: str):\n    # Slow work happened since the middleware ran: re-verify the session first.\n    # This can withdraw trust, never grant it.\n    SessionSecurityMiddleware(lambda request: request).refresh_assurance(request)\n    decision = authorizer.check(request, \"payout.approve\")\n    if not decision.allowed:\n        return JsonResponse({\"error\": \"sign in again to approve\"}, status=403)\n    return JsonResponse({\"approved\": payout_id})\n"
+          }
+        },
+        "settings": {
+          "SESSION_ARMOR_ABSOLUTE_TIMEOUT": {
+            "default": 28800,
+            "type": "integer seconds, 1 to 31536000",
+            "effect": "Ends a session this long after it was established, whatever the activity (absolute_timeout).",
+            "guidance": "Shorten for administrative applications. establish() at a new sign-in restarts it."
+          },
+          "SESSION_ARMOR_IDLE_TIMEOUT": {
+            "default": 1800,
+            "type": "integer seconds, 1 to 31536000",
+            "effect": "Ends a session this long after its last request (idle_timeout).",
+            "guidance": "Must be larger than the last-active resolution."
+          },
+          "SESSION_ARMOR_CLOCK_SKEW": {
+            "default": 60,
+            "type": "integer seconds, 0 to 31536000",
+            "effect": "Tolerance for session timestamps ahead of this server's clock before future_security_state.",
+            "guidance": "Keep small; synchronize server clocks instead of raising it."
+          },
+          "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION": {
+            "default": 0,
+            "type": "integer seconds, 0 or more, below the idle timeout",
+            "effect": "How often the last-activity time is rewritten. 0 writes the session on every request.",
+            "guidance": "Set 30 to 60 to cut session writes on a database backend; the idle timeout becomes that much less exact."
+          },
+          "SESSION_ARMOR_BIND_IP": {
+            "default": true,
+            "type": "boolean",
+            "effect": "Binds the session to the client IP address; a change ends it with fingerprint_mismatch.",
+            "guidance": "Behind a proxy, set the trusted proxy depth and networks first. Turn off for mobile or privacy-network users whose address changes, and bind another factor."
+          },
+          "SESSION_ARMOR_BIND_USER_AGENT": {
+            "default": true,
+            "type": "boolean",
+            "effect": "Binds the session to the User-Agent header.",
+            "guidance": "A weak signal on its own: any client can send any value. Browser updates change it and end the session."
+          },
+          "SESSION_ARMOR_DETECT_CLAIM_DRIFT": {
+            "default": true,
+            "type": "boolean",
+            "effect": "Ends the session with claim_drift when get_critical_claims(user) changes mid-session.",
+            "guidance": "After a reviewed server-side change, call rebaseline_claims() instead of turning this off."
+          },
+          "SESSION_ARMOR_REQUIRE_BINDING": {
+            "default": true,
+            "type": "boolean",
+            "effect": "Requires at least one continuity factor; with none, the middleware raises a configuration error.",
+            "guidance": "Leave on. With it off a copied cookie is not noticed."
+          },
+          "SESSION_ARMOR_REQUIRE_ESTABLISH": {
+            "default": false,
+            "type": "boolean",
+            "effect": "When True, a signed-in session that establish() never bound ends with session_not_established instead of being bound to its first presenter.",
+            "guidance": "Connect establish_on_login to user_logged_in, deploy, then set True. Existing sessions without state are signed out once."
+          },
+          "SESSION_ARMOR_NO_STORE": {
+            "default": true,
+            "type": "boolean",
+            "effect": "Adds Cache-Control: private, no-store to responses of verified sessions unless the view set the header.",
+            "guidance": "Leave on so shared caches and the back button do not keep signed-in pages."
+          },
+          "SESSION_ARMOR_TRUSTED_PROXY_DEPTH": {
+            "default": 0,
+            "type": "integer, 0 to 16",
+            "effect": "The number of reverse proxies in front of the application. 0 ignores X-Forwarded-For and uses the socket peer.",
+            "guidance": "Set to the exact number of proxies. Too high lets a client choose its own address; too low binds every session to the proxy."
+          },
+          "SESSION_ARMOR_TRUSTED_PROXY_CIDRS": {
+            "default": [],
+            "type": "list of networks",
+            "effect": "The networks trusted proxies connect from; required when the depth is not 0. Every trusted hop must be inside them.",
+            "guidance": "List the load balancer's ranges. A catch-all such as 0.0.0.0/0 is refused."
+          },
+          "SESSION_ARMOR_STATE_KEY": {
+            "default": "SECRET_KEY",
+            "type": "string or bytes, at least 16 bytes",
+            "effect": "The HMAC-SHA256 key that signs session state, bindings and claims.",
+            "guidance": "Use at least 32 random bytes. A dedicated key can be rotated without touching SECRET_KEY. Never send it to an agent."
+          },
+          "SESSION_ARMOR_STATE_KEY_FALLBACKS": {
+            "default": null,
+            "type": "list of keys, or None",
+            "effect": "Retired keys that still verify existing state and never sign. None follows SECRET_KEY_FALLBACKS while the state key follows SECRET_KEY.",
+            "guidance": "When rotating, move the old key here for one absolute timeout, then remove it."
+          },
+          "SESSION_ARMOR_AUDIT_PEPPER": {
+            "default": "SECRET_KEY",
+            "type": "string or bytes, at least 16 bytes",
+            "effect": "The key for the keyed IP pseudonym (ip_hash) in audit events.",
+            "guidance": "Use at least 32 random bytes; share it between services only if their logs must correlate."
+          }
+        },
+        "termination-reasons": {
+          "idle_timeout": {
+            "logLevel": "INFO",
+            "meaning": "No request for longer than SESSION_ARMOR_IDLE_TIMEOUT.",
+            "fix": "Expected. on_timeout(request, 'idle') runs first."
+          },
+          "absolute_timeout": {
+            "logLevel": "INFO",
+            "meaning": "The session is older than SESSION_ARMOR_ABSOLUTE_TIMEOUT.",
+            "fix": "Expected. The user signs in again."
+          },
+          "fingerprint_mismatch": {
+            "logLevel": "WARNING",
+            "meaning": "A bound continuity factor (IP address, User-Agent, or a custom factor) differs from the one the session was bound to.",
+            "fix": "A copied cookie, or a legitimate network or browser change. binding_digests(request) shows which factor changed without exposing its value. If addresses change legitimately, bind a steadier factor."
+          },
+          "claim_drift": {
+            "logLevel": "WARNING",
+            "meaning": "get_critical_claims(user) no longer matches the claims bound to the session.",
+            "fix": "After a reviewed change, call rebaseline_claims(request, user). Claims must be strings in a stable order."
+          },
+          "state_integrity_failure": {
+            "logLevel": "WARNING",
+            "meaning": "The session state's MAC verifies with neither the current key nor a fallback key: the state was altered, or the key was rotated without fallbacks.",
+            "fix": "When rotating, list the old key in SESSION_ARMOR_STATE_KEY_FALLBACKS (or SECRET_KEY_FALLBACKS). Otherwise treat it as tampering."
+          },
+          "session_evaluation_error": {
+            "logLevel": "WARNING",
+            "meaning": "Evaluating the session raised: a hook failed, or the client address could not be established from the proxy chain. The cause is in the session_armor.session logger.",
+            "fix": "Read the 'SessionArmor session evaluation failed' log record. Check the trusted proxy depth and networks, and your overridden hooks."
+          },
+          "session_not_established": {
+            "logLevel": "WARNING",
+            "meaning": "SESSION_ARMOR_REQUIRE_ESTABLISH is True and this signed-in session was never bound with establish().",
+            "fix": "Connect establish_on_login to user_logged_in or call establish() in the login view. force_login() in tests does not bind."
+          },
+          "session_revoked": {
+            "logLevel": "WARNING",
+            "meaning": "The session was established before the time get_sessions_valid_after(user) returned.",
+            "fix": "Expected after a password change or compromise report. Call establish() to keep the session that made the change."
+          },
+          "partial_security_state": {
+            "logLevel": "WARNING",
+            "meaning": "Some _sa_ session keys exist without the version key.",
+            "fix": "Application code wrote or deleted SessionArmor's private keys. Use discard_state(session) and establish() instead."
+          },
+          "unsupported_security_state": {
+            "logLevel": "WARNING",
+            "meaning": "The state version is not one this release reads.",
+            "fix": "A newer release wrote the state and an older one read it. Deploy one version everywhere."
+          },
+          "invalid_security_state": {
+            "logLevel": "WARNING",
+            "meaning": "A state key is missing or has the wrong type.",
+            "fix": "Do not write _sa_ keys; check the session serializer round-trips numbers and strings."
+          },
+          "future_security_state": {
+            "logLevel": "WARNING",
+            "meaning": "The state's timestamps are ahead of the server clock by more than SESSION_ARMOR_CLOCK_SKEW.",
+            "fix": "Synchronize the clocks of the servers that share sessions."
+          },
+          "subject_changed": {
+            "logLevel": "evidence only",
+            "meaning": "refresh_assurance() was called for a user other than the one the evidence named.",
+            "fix": "Call discard_state() and establish() when the signed-in identity changes."
+          },
+          "trusted_session_required": {
+            "logLevel": "gate rejection",
+            "meaning": "A gate with requires_trusted_session saw no trusted evidence on the request.",
+            "fix": "List the gate after SessionSecurityMiddleware; for paths that middleware exempts, exempt them in the gate or set follow_session_exemptions."
+          }
+        },
+        "system-checks": {
+          "session_armor.E001": {
+            "level": "error",
+            "meaning": "A SessionArmor setting has an invalid value. Without the check it is raised on the first signed-in request.",
+            "fix": "Correct the setting named in the message; get_reference topic settings gives each type and range."
+          },
+          "session_armor.E002": {
+            "level": "error",
+            "meaning": "SessionSecurityMiddleware is not after Django's SessionMiddleware.",
+            "fix": "List django.contrib.sessions.middleware.SessionMiddleware before it."
+          },
+          "session_armor.E003": {
+            "level": "error",
+            "meaning": "SessionSecurityMiddleware runs before AuthenticationMiddleware, never sees a signed-in user, and protects no session.",
+            "fix": "List django.contrib.auth.middleware.AuthenticationMiddleware before it."
+          },
+          "session_armor.E004": {
+            "level": "error",
+            "meaning": "A gate that requires a signed-in user runs before AuthenticationMiddleware and lets every request through.",
+            "fix": "List django.contrib.auth.middleware.AuthenticationMiddleware before the gate."
+          },
+          "session_armor.E005": {
+            "level": "error",
+            "meaning": "A gate with requires_trusted_session runs before SessionSecurityMiddleware (or without it) and rejects every request.",
+            "fix": "List SessionSecurityMiddleware before the gate."
+          },
+          "session_armor.W001": {
+            "level": "warning",
+            "meaning": "The app is installed but SessionSecurityMiddleware is not in MIDDLEWARE.",
+            "fix": "Add it after the session and authentication middleware."
+          },
+          "session_armor.W010": {
+            "level": "warning (deploy)",
+            "meaning": "SESSION_COOKIE_SECURE is not True.",
+            "fix": "Set SESSION_COOKIE_SECURE = True."
+          },
+          "session_armor.W011": {
+            "level": "warning (deploy)",
+            "meaning": "SESSION_COOKIE_HTTPONLY is not True.",
+            "fix": "Set SESSION_COOKIE_HTTPONLY = True."
+          },
+          "session_armor.W012": {
+            "level": "warning (deploy)",
+            "meaning": "SESSION_COOKIE_SAMESITE is not 'Lax' or 'Strict'.",
+            "fix": "Set it to 'Lax' or 'Strict'."
+          },
+          "session_armor.W013": {
+            "level": "warning (deploy)",
+            "meaning": "The state key or audit pepper is shorter than 32 bytes.",
+            "fix": "Use at least 32 random bytes, for example secrets.token_urlsafe(48)."
+          },
+          "session_armor.W014": {
+            "level": "warning (deploy)",
+            "meaning": "Sessions are stored in signed cookies and get_sessions_valid_after() is not overridden, so a copied cookie works until it times out.",
+            "fix": "Use a server-side backend or implement get_sessions_valid_after() (recipe revoke_sessions)."
+          },
+          "session_armor.W015": {
+            "level": "warning (deploy)",
+            "meaning": "SESSION_ARMOR_REQUIRE_ESTABLISH is False: an unbound session is bound to its first presenter.",
+            "fix": "Recipe bind_sessions_at_login."
+          },
+          "session_armor.W016": {
+            "level": "warning (deploy)",
+            "meaning": "Django is configured for a proxy but SESSION_ARMOR_TRUSTED_PROXY_DEPTH is 0, so IP binding sees only the proxy.",
+            "fix": "Recipe behind_a_proxy."
+          },
+          "session_armor.W017": {
+            "level": "warning (deploy)",
+            "meaning": "SESSION_ARMOR_REQUIRE_BINDING is False.",
+            "fix": "Set it to True and keep at least one binding factor."
+          }
+        },
+        "quantum-readiness": {
+          "what_is_exposed": "Nothing in SessionArmor's own cryptography. Session state, bindings, claims and audit pseudonyms are HMAC-SHA256 or SHA-256, which a quantum computer weakens only to the strength of a 128-bit search when the key is at least 32 bytes.",
+          "what_to_do": "Use state keys and audit peppers of at least 32 random bytes (system check session_armor.W013 reports shorter ones), and rotate with SESSION_ARMOR_STATE_KEY_FALLBACKS.",
+          "outside_session_armor": "TLS between the browser and the server, and the identity provider's token signatures, are where quantum-exposed public-key cryptography lives in a session. Follow your TLS terminator's and identity provider's post-quantum guidance.",
+          "with_access_gate": "If policies are distributed as signed envelopes, sign them with AccessGate's HybridPolicySigner (a classical algorithm and ML-DSA together)."
+        }
+      }
     }
   ],
   "tools": [
-    {"name": "describe_offering", "title": "Describe SessionArmor", "description": "Return SessionArmor's offering summary, public access paths, and security rules for explaining its middleware and safe operating model.", "executionMode": "contract", "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true, "destructiveHint": false}},
-    {"name": "list_public_capabilities", "title": "List Public Capabilities", "description": "Return SessionArmor's public package APIs, CLI, docs, and security rules.", "executionMode": "contract", "inputSchema": {"type": "object", "properties": {"surface": {"type": "string", "enum": ["all", "middleware", "settings", "gates", "audit", "browser-docs"]}}}, "annotations": {"readOnlyHint": true, "destructiveHint": false}},
-    {"name": "map_workflow_to_tools", "title": "Map Workflow To Guidance", "description": "Return the public APIs, docs, and approval gates an agent uses to map a SessionArmor goal.", "executionMode": "contract", "inputSchema": {"type": "object", "properties": {"workflow": {"type": "string"}}, "required": ["workflow"]}, "annotations": {"readOnlyHint": true, "destructiveHint": false}},
-    {"name": "prepare_security_configuration", "title": "Prepare Security Configuration", "description": "Return the guidance an agent uses to write a reviewed settings plan for timeouts, fingerprint binding, proxy depth, and claim drift.", "executionMode": "contract", "inputSchema": {"type": "object", "properties": {"riskProfile": {"type": "string"}, "deploymentContext": {"type": "string"}, "proxyDepth": {"type": "integer"}}, "required": ["riskProfile"]}, "annotations": {"readOnlyHint": true, "destructiveHint": false}},
-    {"name": "draft_gate_middleware", "title": "Draft Gate Middleware", "description": "Return the guidance an agent uses to draft a typed fail-closed GateMiddleware subclass with identity-bound cache semantics and rejection handling.", "executionMode": "contract", "inputSchema": {"type": "object", "properties": {"gatePurpose": {"type": "string"}, "recheckPolicy": {"type": "string"}}, "required": ["gatePurpose"]}, "annotations": {"readOnlyHint": true, "destructiveHint": false}},
-    {"name": "operate_browser_docs", "title": "Operate Browser Docs", "description": "Return the public docs, PyPI, and GitHub entry points an agent uses to guide a user through them in a browser.", "executionMode": "browser-session-optional", "inputSchema": {"type": "object", "properties": {"task": {"type": "string"}, "targetUrl": {"type": "string"}}, "required": ["task"]}, "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": true}}
+    {
+      "name": "describe_offering",
+      "title": "Describe SessionArmor",
+      "description": "Return SessionArmor's offering summary, public access paths, and security rules for explaining its middleware and safe operating model.",
+      "executionMode": "contract",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "list_public_capabilities",
+      "title": "List Public Capabilities",
+      "description": "Return SessionArmor's public package APIs, CLI, docs, and security rules.",
+      "executionMode": "contract",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "surface": {
+            "type": "string",
+            "enum": ["all", "middleware", "settings", "gates", "audit", "browser-docs"]
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "map_workflow_to_tools",
+      "title": "Map Workflow To Guidance",
+      "description": "Return the public APIs, docs, and approval gates an agent uses to map a SessionArmor goal.",
+      "executionMode": "contract",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "workflow": {
+            "type": "string"
+          }
+        },
+        "required": ["workflow"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "review_settings",
+      "title": "Review Session Settings",
+      "description": "Return each finding, with its ID and fix, of SessionArmor's own Django system checks (the deployment ones included) run over settings you pass. Accepts SESSION_ARMOR_* settings, MIDDLEWARE, SESSION_ENGINE, the SESSION_COOKIE_* flags, SECRET_KEY, SECRET_KEY_FALLBACKS, SECURE_PROXY_SSL_HEADER and USE_X_FORWARDED_HOST. Replace every key with a placeholder of the same length; values are never returned. Needs Django installed.",
+      "executionMode": "local-read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "settings": {
+            "type": "object",
+            "description": "Setting names and JSON values, for example {\"SESSION_ARMOR_IDLE_TIMEOUT\": 900, \"MIDDLEWARE\": [...]}."
+          }
+        },
+        "required": ["settings"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "get_reference",
+      "title": "Look Up Reference Entries And Recipes",
+      "description": "Return one reference topic, or one named entry of it: complete recipes, every setting with its default and guidance, termination reasons and system checks with their fixes, and quantum readiness. Call it without name to list a topic's entries.",
+      "executionMode": "local-read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "topic": {
+            "type": "string",
+            "enum": ["quantum-readiness", "recipes", "settings", "system-checks", "termination-reasons"]
+          },
+          "name": {
+            "type": "string",
+            "description": "An entry name from the topic, such as a setting, a reason or a recipe name."
+          }
+        },
+        "required": ["topic"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "prepare_security_configuration",
+      "title": "Prepare Security Configuration",
+      "description": "Return the guidance an agent uses to write a reviewed settings plan for timeouts, fingerprint binding, proxy depth, and claim drift.",
+      "executionMode": "contract",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "riskProfile": {
+            "type": "string"
+          },
+          "deploymentContext": {
+            "type": "string"
+          },
+          "proxyDepth": {
+            "type": "integer"
+          }
+        },
+        "required": ["riskProfile"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "draft_gate_middleware",
+      "title": "Draft Gate Middleware",
+      "description": "Return the guidance an agent uses to draft a typed fail-closed GateMiddleware subclass with identity-bound cache semantics and rejection handling.",
+      "executionMode": "contract",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "gatePurpose": {
+            "type": "string"
+          },
+          "recheckPolicy": {
+            "type": "string"
+          }
+        },
+        "required": ["gatePurpose"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      }
+    },
+    {
+      "name": "operate_browser_docs",
+      "title": "Operate Browser Docs",
+      "description": "Return the public docs, PyPI, and GitHub entry points an agent uses to guide a user through them in a browser.",
+      "executionMode": "browser-session-optional",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string"
+          },
+          "targetUrl": {
+            "type": "string"
+          }
+        },
+        "required": ["task"]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "openWorldHint": true
+      }
+    }
   ],
   "prompts": [
-    {"name": "agent_onboarding", "title": "SessionArmor Agent Onboarding", "description": "Orient an agent before helping a developer use SessionArmor.", "arguments": [{"name": "user_goal", "description": "What the user wants to do with SessionArmor.", "required": true}], "template": "You are helping a developer with SessionArmor for: {user_goal}. Use public docs, installed package APIs, and user-provided snippets. Treat security settings as sensitive. Prepare reviewed changes, avoid personal data, and require approval before production rollout."}
+    {
+      "name": "agent_onboarding",
+      "title": "SessionArmor Agent Onboarding",
+      "description": "Orient an agent before helping a developer use SessionArmor.",
+      "arguments": [
+        {
+          "name": "user_goal",
+          "description": "What the user wants to do with SessionArmor.",
+          "required": true
+        }
+      ],
+      "template": "You are helping a developer with SessionArmor for: {user_goal}. Use public docs, installed package APIs, and user-provided snippets. Treat security settings as sensitive. Prepare reviewed changes, avoid personal data, and require approval before production rollout."
+    }
   ],
   "security": {
     "tenantScoped": false,
@@ -119,11 +636,5 @@
     "defaultMode": "read-and-plan-first",
     "approvalRequiredFor": ["security_policy_change", "audit_data_collection_change", "fail_closed_gate", "production_rollout"]
   },
-  "acceptanceChecklist": [
-    "Agents can discover SessionArmor capabilities without source-code access.",
-    "Security workflows document approval, rollout, verification, and rollback.",
-    "No tool requires raw session data, cookies, or personal audit data.",
-    "Browser workflows rely on public docs, PyPI, GitHub, or user-provided app sessions.",
-    "Generated settings and middleware subclasses are review-first, not auto-applied."
-  ]
+  "acceptanceChecklist": ["Agents can discover SessionArmor capabilities without source-code access.", "Security workflows document approval, rollout, verification, and rollback.", "No tool requires raw session data, cookies, or personal audit data.", "Browser workflows rely on public docs, PyPI, GitHub, or user-provided app sessions.", "Generated settings and middleware subclasses are review-first, not auto-applied.", "User-provided settings can be reviewed with the package's own system checks, and no setting value is returned.", "Every recipe the server returns compiles, and its class definitions run, against the installed package.", "Every setting, termination reason and system check in the reference exists in the source."]
 }

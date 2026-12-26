@@ -47,7 +47,7 @@ class NegativeMiddleware(SessionSecurityMiddleware):
 
 class OpenGate(GateMiddleware):
     def check(self, request):
-        return GateDecision.passed()
+        return GateDecision.allow()
 
 
 class TrustedGate(OpenGate):

@@ -322,7 +322,9 @@ def valid_arguments(tool: dict[str, Any], *, required_only: bool = False) -> dic
 
 
 @pytest.mark.parametrize("required_only", [False, True])
-@pytest.mark.parametrize("name", sorted(TOOLS))
+@pytest.mark.parametrize(
+    "name", sorted(name for name, tool in TOOLS.items() if tool["executionMode"] != "local-read")
+)
 def test_every_tool_accepts_arguments_that_match_its_schema(
     name: str, required_only: bool
 ) -> None:

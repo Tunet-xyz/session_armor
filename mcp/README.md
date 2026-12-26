@@ -2,7 +2,9 @@
 
 This directory holds SessionArmor's public agent contract and a launcher for
 the packaged stdio MCP server. Agents can use it to discover SessionArmor's
-middleware, settings, and extension points, and to get guidance for security
+middleware, settings, and extension points, review a user's settings with the
+package's own system checks, look up every setting, termination reason, and
+system check, start from complete recipes, and get guidance for security
 settings, gates, and rollout plans. The server runs locally under the caller's
 control, makes no network connections, and needs no credentials or account.
 There is no hosted SessionArmor MCP service, and nothing here gives access to
@@ -37,9 +39,16 @@ The server implements `initialize`, `ping`, `resources/list`,
 `resources/read`, `tools/list`, `tools/call`, `prompts/list`, and
 `prompts/get`.
 
-Every tool returns the contract's guidance for its task, with the arguments
-you passed and the contract's access and safety rules. The calling agent
-writes any settings or gate code, for a person to review.
+Two tools compute their results with the installed package:
+
+| Tool | Result |
+| --- | --- |
+| `review_settings` | Runs SessionArmor's Django system checks, the deployment ones included, over the settings you pass, and returns each finding with its ID, message, and hint. Needs Django installed. |
+| `get_reference` | Returns a reference topic or one entry: `recipes`, `settings`, `termination-reasons`, `system-checks`, `quantum-readiness`. |
+
+The other tools return the contract's guidance for their task, with the
+arguments you passed and the contract's access and safety rules. The calling
+agent writes any settings or gate code, for a person to review.
 
 | Tool | Guidance on |
 | --- | --- |
@@ -50,8 +59,69 @@ writes any settings or gate code, for a person to review.
 | `draft_gate_middleware` | A typed, fail-closed `GateMiddleware` subclass with identity-bound caching and rejection handling. |
 | `operate_browser_docs` | Walking a user through public docs, PyPI, GitHub issues, or security references in a browser. |
 
-Resources: `overview`, `public-apis`, `workflows`, `browser-surfaces`, and
-`security-and-audit`. Prompt: `agent_onboarding`.
+Resources: `overview`, `public-apis`, `workflows`, `browser-surfaces`,
+`security-and-audit`, and `reference`. Prompt: `agent_onboarding`.
+
+### Reviewing settings
+
+```json
+{
+  "name": "review_settings",
+  "arguments": {
+    "settings": {
+      "MIDDLEWARE": [
+        "django.contrib.sessions.middleware.SessionMiddleware",
+        "session_armor.adapters.django.SessionSecurityMiddleware",
+        "django.contrib.auth.middleware.AuthenticationMiddleware"
+      ],
+      "SECRET_KEY": "placeholder-of-the-real-key-length",
+      "SESSION_ARMOR_IDLE_TIMEOUT": 900,
+      "SESSION_COOKIE_SECURE": true
+    }
+  }
+}
+```
+
+That example returns the error `session_armor.E003` (the middleware runs before
+authentication and protects no session) and the warning `session_armor.W015`
+(sessions are not required to be bound at sign-in). The findings are the ones
+`python manage.py check --deploy` reports in a project with
+`"session_armor.adapters.django"` installed.
+
+- Send a placeholder of the same length in place of every key. Only lengths are
+  checked, and no setting value is ever returned.
+- Only `SESSION_ARMOR_*` settings, `MIDDLEWARE`, `SESSION_ENGINE`,
+  `SESSION_COOKIE_SECURE`, `SESSION_COOKIE_HTTPONLY`, `SESSION_COOKIE_SAMESITE`,
+  `SECRET_KEY`, `SECRET_KEY_FALLBACKS`, `SECURE_PROXY_SSL_HEADER`, and
+  `USE_X_FORWARDED_HOST` are accepted. Any other name is refused, which also
+  catches a misspelled `SESSION_ARMOR_*` setting.
+- Settings left out take their defaults. Without `MIDDLEWARE` the order is not
+  reviewed, and without `SECRET_KEY` its length is not; the result's `notes` say so.
+- Only middleware under `django.` and `session_armor.` is imported. Other
+  entries keep their position but are not inspected, so a subclass of your own
+  is not recognised: run `manage.py check` in the project for those.
+- The review uses a private, minimal Django configuration. The caller's project
+  settings are never loaded.
+
+### Recipes and reference
+
+`get_reference` with `{"topic": "recipes"}` lists the recipes; add
+`"name": "revoke_sessions"` for one. The test suite runs every recipe against
+the package and passes the recipes' settings through `review_settings`.
+
+| Recipe | Shows |
+| --- | --- |
+| `install_middleware` | The optional app, middleware order, and hardened cookies |
+| `bind_sessions_at_login` | `establish_on_login` and `SESSION_ARMOR_REQUIRE_ESTABLISH` |
+| `revoke_sessions` | Sign-out-everywhere with `get_sessions_valid_after()` |
+| `compliance_gate` | A fail-closed `GateMiddleware` for trusted sessions |
+| `custom_binding_and_claims` | Custom continuity factors and critical claims |
+| `behind_a_proxy` | Trusted proxy depth and networks |
+| `access_gate_step_up` | AccessGate authorization with recent, bound session evidence |
+
+`settings` gives each setting's default, type, effect, and guidance;
+`termination-reasons` and `system-checks` give each reason's or check's meaning
+and fix. Tests compare all three tables with the source.
 
 ## Limits
 
@@ -62,7 +132,8 @@ or `Infinity`, has a number longer than 256 characters, or has an invalid
 request shape. `prompts/get` fills a template in one pass and rejects
 undeclared, missing, or non-string arguments; `tools/call` checks each tool's
 required arguments, types, and allowed values; error details are cut to 200
-characters.
+characters. `review_settings` needs Django in the server's environment
+(`pip install "SessionArmor[django]"`) and says so when it is missing.
 
 ## Boundaries
 
@@ -71,6 +142,8 @@ characters.
 - Agents must not depend on raw session data, cookies, personal audit data,
   or private application code unless the user supplies a safe, redacted
   sample.
+- Never give the server, or an agent, a real `SECRET_KEY`, state key, or audit
+  pepper. `review_settings` needs only a placeholder of the same length.
 - Agents work from published package APIs, public documentation, and this
   contract. They must not assume access to private source code, unredacted
   settings, production data, or provider dashboards unless the user grants
