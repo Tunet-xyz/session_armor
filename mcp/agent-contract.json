@@ -22,7 +22,7 @@
   "publicAccess": {
     "mcpEndpoint": "sessionarmor-mcp stdio server installed with the package; python mcp/server.py from a source checkout",
     "pythonPackage": "pip install SessionArmor",
-    "pythonApi": ["SessionAssurance", "GateDecision", "GateOutcome"],
+    "pythonApi": ["SessionAssurance", "AssuranceStatus", "GateDecision", "GateOutcome", "AuditSealer", "AuditLogReport", "verify_audit_log", "verify_audit_entry", "parse_audit_line"],
     "djangoAdapter": "pip install \"SessionArmor[django]\"; from session_armor.adapters.django import AuditMiddleware, GateMiddleware, SessionSecurityMiddleware",
     "cli": ["sessionarmor-mcp"],
     "docsUrl": "https://github.com/Tunet-xyz/session_armor/blob/main/docs/README.md",
@@ -53,8 +53,8 @@
       "mimeType": "application/json",
       "data": {
         "middleware": ["session_armor.adapters.django.SessionSecurityMiddleware", "session_armor.adapters.django.AuditMiddleware", "session_armor.adapters.django.GateMiddleware"],
-        "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode"],
-        "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER"],
+        "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode", "AuditSealer", "AuditLogReport"],
+        "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY"],
         "extensionPoints": ["exempt_paths", "get_fingerprint_factors(request)", "binding_digests(request)", "get_critical_claims(user)", "rebaseline_claims(request, user=None, *, refresh_assurance=False)", "refresh_assurance(request, user=None)", "establish(request, user=None)", "SessionSecurityMiddleware.establish_on_login (user_logged_in receiver)", "get_sessions_valid_after(user)", "get_login_url(request)", "SessionSecurityMiddleware.has_state(session)", "SessionSecurityMiddleware.discard_state(session)", "get_user_identity(request)", "AuditMiddleware.get_audit_path(request)", "GateMiddleware.check(request) -> GateDecision", "GateMiddleware.on_reject(request, decision)", "GateMiddleware.get_state_version(request)", "GateMiddleware.get_cached_decision(request)", "GateMiddleware.error_cache_ttl", "GateMiddleware.follow_session_exemptions"],
         "agentAccess": {
           "canUse": ["public README", "installed package imports", "user-provided settings snippets", "redacted audit examples"],
@@ -62,7 +62,8 @@
         },
         "djangoApp": "session_armor.adapters.django (optional; registers the system checks)",
         "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017"],
-        "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"]
+        "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"],
+        "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"]
       }
     },
     {
@@ -131,6 +132,12 @@
           "goal": "Look up a session.terminated reason or a system check and its fix with get_reference.",
           "modes": ["mcp-tools"],
           "approval": "none; read-only"
+        },
+        {
+          "id": "seal_audit_log",
+          "goal": "Turn on sealed audit events and verify logs for tampering (recipe sealed_audit_log).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "user reviews where the signing key is stored and who can read it"
         }
       ]
     },
@@ -195,6 +202,11 @@
             "summary": "Settings for one load balancer in front of the application, so IP binding sees the client and not the proxy.",
             "requires": "SessionArmor[django]",
             "code": "# settings.py\n# One reverse proxy (the load balancer) connects to the application.\nSESSION_ARMOR_TRUSTED_PROXY_DEPTH = 1\n# The networks that proxy connects from. A catch-all range is refused.\nSESSION_ARMOR_TRUSTED_PROXY_CIDRS = (\"10.0.0.0/8\",)\n\n# With depth 1 the client is the rightmost X-Forwarded-For entry; entries further\n# left are client-controlled and never read. Confirm the depth with requests seen\n# through the production ingress path before enabling SESSION_ARMOR_BIND_IP there.\n"
+          },
+          "sealed_audit_log": {
+            "summary": "Seal audit events with an HMAC and a per-process sequence number, then verify a log for altered, forged, replayed and missing events.",
+            "requires": "SessionArmor (verification needs no Django)",
+            "code": "# settings.py of the application: at least 32 random bytes, from a secret manager.\n#   SESSION_ARMOR_AUDIT_SIGNING_KEY = os.environ[\"AUDIT_SIGNING_KEY\"]\n# Every AUDIT / AUDIT_DENIED line then ends with \"chain\", \"seq\" and \"mac\".\n\n# verify_audit.py, run where the logs are collected:\nimport json\n\nfrom session_armor import AuditSealer, verify_audit_log\n\nkey = b\"k\" * 32  # the same key, read from the secret manager\n\n# Stand-in for the application's log: three sealed events from one process.\nsealer = AuditSealer(key)\nlines = [\n    \"2026-01-01 12:00:00 AUDIT \" + json.dumps(sealer.seal({\"event\": \"request.completed\", \"uid\": \"42\"})),\n    \"2026-01-01 12:00:01 AUDIT_DENIED \" + json.dumps(sealer.seal({\"event\": \"session.terminated\", \"uid\": \"42\"})),\n    \"2026-01-01 12:00:02 AUDIT \" + json.dumps(sealer.seal({\"event\": \"request.completed\", \"uid\": \"7\"})),\n]\n\nreport = verify_audit_log(lines, key)\nassert report.ok and report.verified == 3\n\n# Someone who can edit the log removes the termination event.\nreport = verify_audit_log([lines[0], lines[2]], key)\nassert not report.ok\nassert [(line, expected, found) for line, _chain, expected, found in report.gaps] == [(2, 2, 3)]\n\n# Or rewrites a user id: the seal no longer verifies.\nreport = verify_audit_log([lines[0].replace('\"42\"', '\"1\"'), lines[1], lines[2]], key)\nassert not report.ok\nassert report.invalid == (1,)\n"
           },
           "access_gate_step_up": {
             "summary": "Authorize with AccessGate using SessionArmor's evidence: any action needs a trusted session, a sensitive one a recent sign-in.",
@@ -286,6 +298,12 @@
             "type": "list of keys, or None",
             "effect": "Retired keys that still verify existing state and never sign. None follows SECRET_KEY_FALLBACKS while the state key follows SECRET_KEY.",
             "guidance": "When rotating, move the old key here for one absolute timeout, then remove it."
+          },
+          "SESSION_ARMOR_AUDIT_SIGNING_KEY": {
+            "default": null,
+            "type": "string or bytes, at least 32 bytes, or None",
+            "effect": "When set, every audit event carries chain, seq and mac, so altered, forged, replayed and missing events are detectable with verify_audit_log().",
+            "guidance": "Use a key the log's writers and readers cannot both reach: sign in the application, verify in the log pipeline. Recipe sealed_audit_log."
           },
           "SESSION_ARMOR_AUDIT_PEPPER": {
             "default": "SECRET_KEY",

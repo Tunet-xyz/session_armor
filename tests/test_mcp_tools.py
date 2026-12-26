@@ -373,6 +373,14 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
     exec(compile(recipe["code"], f"recipe:{name}", "exec"), {"__name__": "__main__"})  # noqa: S102
 
 
+def test_the_public_api_list_names_real_exports() -> None:
+    for name in CONTRACT["publicAccess"]["pythonApi"]:
+        assert name in session_armor.__all__, name
+    public = mcp_server._resource_data(CONTRACT, "public-apis")
+    for name in public["functions"]:
+        assert name in session_armor.__all__, name
+
+
 def test_recipes_import_only_public_names() -> None:
     adapter = session_armor.adapters.django.__all__
     for name, recipe in REFERENCE["recipes"].items():
@@ -380,8 +388,9 @@ def test_recipes_import_only_public_names() -> None:
             r"from session_armor\.adapters\.django import (\w+)", recipe["code"]
         ):
             assert imported in adapter, (name, imported)
-        for imported in re.findall(r"from session_armor import (\w+)", recipe["code"]):
-            assert imported in session_armor.__all__, (name, imported)
+        for block in re.findall(r"from session_armor import ([\w, ]+)", recipe["code"]):
+            for imported in re.findall(r"\w+", block):
+                assert imported in session_armor.__all__, (name, imported)
 
 
 def test_the_recipe_settings_pass_the_review() -> None:
@@ -409,3 +418,15 @@ def test_computing_tools_are_marked_local_read_and_read_only() -> None:
     for tool in CONTRACT["tools"]:
         assert tool["annotations"]["readOnlyHint"] is True
         assert tool["annotations"]["destructiveHint"] is False
+
+
+def test_review_reports_an_unusable_audit_signing_key_without_echoing_it() -> None:
+    short = "audit-signing-key-too-short"
+
+    weak = review({**HARDENED, "SESSION_ARMOR_AUDIT_SIGNING_KEY": short})
+    strong = review({**HARDENED, "SESSION_ARMOR_AUDIT_SIGNING_KEY": "a" * 32})
+
+    assert finding_ids(weak) == ["session_armor.E001"]
+    assert "SESSION_ARMOR_AUDIT_SIGNING_KEY" in weak["structuredContent"]["findings"][0]["message"]
+    assert short not in json.dumps(weak)
+    assert finding_ids(strong) == []

@@ -19,6 +19,7 @@ certification, and it does not establish that every deployment is secure.
 | Gate decisions are typed, identity-bound, and bounded in time; only SessionArmor evidence is a trusted session | `adapters/django/gate.py`, `decisions.py` | `tests/test_gate.py` |
 | Audit events are structured and sanitized | `adapters/django/audit.py` | `tests/test_audit.py`, `tests/test_utils.py` |
 | Each terminated session is audited, whatever the middleware order | `adapters/django/session.py` | `tests/test_session.py` |
+| Sealed audit events: an altered, forged, unsigned, missing or replayed event is reported, and hooks cannot write the seal | `audit_integrity.py`, `adapters/django/audit.py` | `tests/test_audit_integrity.py`, `tests/test_session.py` |
 | Assurance evidence is versioned, subject-bound, ordered in time, and fresh, under the contract AccessGate names | `assurance.py` | `tests/test_assurance.py`, `tests/test_access_gate_bridge.py` |
 | The MCP server is bounded and read-only | `mcp/server.py` | `tests/test_mcp_server.py` |
 | Release metadata and build inputs agree | `pyproject.toml`, `requirements/`, release tools | `tests/test_release_tools.py`, `tests/test_release_identity.py` |

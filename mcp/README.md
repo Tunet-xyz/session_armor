@@ -117,6 +117,7 @@ the package and passes the recipes' settings through `review_settings`.
 | `compliance_gate` | A fail-closed `GateMiddleware` for trusted sessions |
 | `custom_binding_and_claims` | Custom continuity factors and critical claims |
 | `behind_a_proxy` | Trusted proxy depth and networks |
+| `sealed_audit_log` | Sealed audit events and a verifier for altered, forged, replayed and missing ones |
 | `access_gate_step_up` | AccessGate authorization with recent, bound session evidence |
 
 `settings` gives each setting's default, type, effect, and guidance;

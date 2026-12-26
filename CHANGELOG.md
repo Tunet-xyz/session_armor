@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Tamper-evident audit events. With `SESSION_ARMOR_AUDIT_SIGNING_KEY` set (at
+  least 32 bytes), every line `AuditMiddleware` and
+  `SessionSecurityMiddleware` write on the audit logger carries `chain` (the
+  writing process), `seq` (its event number) and `mac` (HMAC-SHA256 over every
+  other field, under a subkey derived for this purpose).
+  `session_armor.verify_audit_log(lines, key)` returns an `AuditLogReport` of
+  altered or forged events, unsigned lines, gaps where events are missing, and
+  replayed or reordered events; `verify_audit_entry`, `parse_audit_line` and
+  `AuditSealer` are public too, and none of them needs Django. `chain`, `seq`
+  and `mac` join the reserved audit fields that hooks cannot supply or alter.
+  Without the setting, audit lines are unchanged. An invalid key is reported
+  by the `session_armor.E001` system check.
 - Django system checks. Add `"session_armor.adapters.django"` to
   `INSTALLED_APPS` and `manage.py check` reports, before any request, every
   invalid SessionArmor setting (`session_armor.E001`, with the message the

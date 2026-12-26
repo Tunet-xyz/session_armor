@@ -1,0 +1,469 @@
+"""Sealed audit events: altered, forged, replayed and missing events are detected."""
+
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+import sys
+import threading
+
+import pytest
+from django.http import HttpResponse
+from django.test import RequestFactory, override_settings
+
+from session_armor import (
+    AuditEmissionError,
+    AuditLogReport,
+    AuditSealer,
+    SessionConfigurationError,
+    audit_integrity,
+    parse_audit_line,
+    verify_audit_entry,
+    verify_audit_log,
+)
+from session_armor.adapters.django import AuditMiddleware
+from session_armor.adapters.django import checks as armor_checks
+from session_armor.adapters.django import utils as armor_utils
+
+KEY = b"k" * 32
+OTHER_KEY = b"o" * 32
+
+
+def line(entry: dict[str, object], prefix: str = "AUDIT") -> str:
+    return f"{prefix} " + json.dumps(entry, separators=(",", ":"), sort_keys=True)
+
+
+def sealed_lines(count: int, sealer: AuditSealer | None = None) -> list[str]:
+    sealer = sealer or AuditSealer(KEY)
+    return [line(sealer.seal({"event": "request.completed", "n": index})) for index in range(count)]
+
+
+class TestSealer:
+    def test_a_sealed_entry_carries_a_chain_a_number_and_a_mac(self) -> None:
+        sealer = AuditSealer(KEY)
+
+        first = sealer.seal({"event": "a", "uid": "42"})
+        second = sealer.seal({"event": "b"})
+
+        assert set(first) == {"event", "uid", "chain", "seq", "mac"}
+        assert (first["seq"], second["seq"]) == (1, 2)
+        assert first["chain"] == second["chain"] == sealer.chain
+        assert len(sealer.chain) == 32 and len(str(first["mac"])) == 64
+        assert verify_audit_entry(first, KEY) is True
+        assert verify_audit_entry(second, "k" * 32) is True
+
+    def test_each_sealer_has_its_own_chain(self) -> None:
+        assert AuditSealer(KEY).chain != AuditSealer(KEY).chain
+
+    def test_a_reserved_position_is_used_for_every_form_of_one_event(self) -> None:
+        sealer = AuditSealer(KEY)
+        position = sealer.next_sequence()
+
+        full = sealer.seal({"event": "a", "detail": "x" * 10}, position)
+        reduced = sealer.seal({"event": "a", "truncated": True}, position)
+
+        assert full["seq"] == reduced["seq"] == 1
+        assert full["mac"] != reduced["mac"]
+        assert sealer.seal({"event": "b"})["seq"] == 2
+
+    def test_an_entry_cannot_bring_its_own_seal_fields(self) -> None:
+        sealer = AuditSealer(KEY)
+
+        for field in ("chain", "seq", "mac"):
+            with pytest.raises(ValueError, match="already carries seal fields"):
+                sealer.seal({"event": "a", field: 1})
+        assert sealer.seal({"event": "a"})["seq"] == 1
+
+    def test_a_forked_process_starts_its_own_chain(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        sealer = AuditSealer(KEY)
+        parent = sealer.seal({"event": "a"})
+
+        monkeypatch.setattr(audit_integrity.os, "getpid", lambda: 999_999_999)
+        child = sealer.seal({"event": "a"})
+        again = sealer.seal({"event": "a"})
+
+        assert child["chain"] != parent["chain"]
+        assert (child["seq"], again["seq"]) == (1, 2)
+        assert again["chain"] == child["chain"]
+
+    def test_numbers_are_unique_under_concurrent_sealing(self) -> None:
+        sealer = AuditSealer(KEY)
+        numbers: list[object] = []
+
+        def work() -> None:
+            for _ in range(200):
+                numbers.append(sealer.seal({"event": "a"})["seq"])
+
+        threads = [threading.Thread(target=work) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert sorted(numbers) == list(range(1, 1_601))  # type: ignore[type-var]
+
+    @pytest.mark.parametrize("key", [b"k" * 31, "k" * 31, "", 12345, None, ["k" * 32]])
+    def test_a_short_or_mistyped_key_is_refused_everywhere(self, key: object) -> None:
+        with pytest.raises(SessionConfigurationError, match="audit signing key"):
+            AuditSealer(key)  # type: ignore[arg-type]
+        with pytest.raises(SessionConfigurationError, match="audit signing key"):
+            verify_audit_entry({}, key)  # type: ignore[arg-type]
+        with pytest.raises(SessionConfigurationError, match="audit signing key"):
+            verify_audit_log([], key)  # type: ignore[arg-type]
+
+    def test_bytes_text_and_bytearray_keys_are_the_same_key(self) -> None:
+        entry = AuditSealer(bytearray(KEY)).seal({"event": "a"})
+
+        assert verify_audit_entry(entry, KEY)
+        assert verify_audit_entry(entry, KEY.decode())
+
+    def test_the_mac_is_not_a_plain_hmac_of_the_key(self) -> None:
+        import hashlib
+        import hmac
+
+        entry = AuditSealer(KEY).seal({"event": "a"})
+        body = {name: value for name, value in entry.items() if name != "mac"}
+        plain = hmac.digest(
+            KEY,
+            json.dumps(body, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode(),
+            hashlib.sha256,
+        ).hex()
+
+        assert entry["mac"] != plain
+
+
+class TestVerifyEntry:
+    @pytest.mark.parametrize(
+        "change",
+        [
+            {"uid": "1"},
+            {"event": "request.failed"},
+            {"seq": 2},
+            {"chain": "0" * 32},
+            {"extra": "added"},
+            {"mac": "0" * 64},
+        ],
+    )
+    def test_any_change_breaks_the_seal(self, change: dict[str, object]) -> None:
+        entry = AuditSealer(KEY).seal({"event": "request.completed", "uid": "42"})
+
+        assert verify_audit_entry({**entry, **change}, KEY) is False
+
+    def test_a_removed_field_and_another_key_break_the_seal(self) -> None:
+        entry = AuditSealer(KEY).seal({"event": "request.completed", "uid": "42"})
+        without_uid = {name: value for name, value in entry.items() if name != "uid"}
+
+        assert verify_audit_entry(without_uid, KEY) is False
+        assert verify_audit_entry(entry, OTHER_KEY) is False
+
+    @pytest.mark.parametrize(
+        "seal",
+        [
+            {},
+            {"chain": "c" * 32, "seq": 1},
+            {"chain": "short", "seq": 1, "mac": "0" * 64},
+            {"chain": "C" * 32, "seq": 1, "mac": "0" * 64},
+            {"chain": 5, "seq": 1, "mac": "0" * 64},
+            {"chain": "c" * 32, "seq": 0, "mac": "0" * 64},
+            {"chain": "c" * 32, "seq": True, "mac": "0" * 64},
+            {"chain": "c" * 32, "seq": "1", "mac": "0" * 64},
+            {"chain": "c" * 32, "seq": 1.0, "mac": "0" * 64},
+            {"chain": "c" * 32, "seq": 2**53, "mac": "0" * 64},
+            {"chain": "c" * 32, "seq": 1, "mac": "0" * 63},
+            {"chain": "c" * 32, "seq": 1, "mac": 5},
+        ],
+    )
+    def test_a_malformed_seal_never_verifies(self, seal: dict[str, object]) -> None:
+        assert verify_audit_entry({"event": "a", **seal}, KEY) is False
+
+    def test_values_that_are_not_events_never_verify(self) -> None:
+        entry = AuditSealer(KEY).seal({"event": "a"})
+
+        assert verify_audit_entry("text", KEY) is False  # type: ignore[arg-type]
+        assert verify_audit_entry({**entry, "value": float("nan")}, KEY) is False
+        assert verify_audit_entry({**entry, "value": {1, 2}}, KEY) is False
+
+
+class TestParseLine:
+    def test_the_event_is_read_after_any_formatter_prefix(self) -> None:
+        assert parse_audit_line('AUDIT {"event":"a"}') == {"event": "a"}
+        assert parse_audit_line('2026-01-01 WARNING security.audit AUDIT_DENIED {"a":1}\n') == {
+            "a": 1
+        }
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "",
+            "an ordinary log line",
+            'AUDITED {"event":"a"}',
+            "AUDIT not-json",
+            "AUDIT {broken",
+            'AUDIT ["list"]',
+            'INFO {"event":"a"}',
+        ],
+    )
+    def test_other_lines_are_not_events(self, text: str) -> None:
+        assert parse_audit_line(text) is None
+
+    def test_a_value_that_is_not_text_is_not_a_line(self) -> None:
+        assert parse_audit_line(b'AUDIT {"a":1}') is None  # type: ignore[arg-type]
+
+
+class TestVerifyLog:
+    def test_an_untouched_log_verifies(self) -> None:
+        report = verify_audit_log(["server started", *sealed_lines(4), ""], KEY)
+
+        assert report == AuditLogReport(
+            verified=4, invalid=(), unsigned=(), gaps=(), replayed=(), skipped=2
+        )
+        assert report.ok is True
+
+    def test_a_removed_event_is_a_gap(self) -> None:
+        lines = sealed_lines(5)
+        chain = json.loads(lines[0].split(" ", 1)[1])["chain"]
+
+        report = verify_audit_log([lines[0], lines[1], lines[4]], KEY)
+
+        assert report.gaps == ((3, chain, 3, 5),)
+        assert report.verified == 3
+        assert report.ok is False
+
+    def test_an_altered_event_is_invalid(self) -> None:
+        lines = sealed_lines(3)
+        lines[1] = lines[1].replace('"n":1', '"n":9')
+
+        report = verify_audit_log(lines, KEY)
+
+        assert report.invalid == (2,)
+        assert report.verified == 2
+        # The altered line's number is not trusted, so the next one is a gap.
+        assert [(number, expected, found) for number, _c, expected, found in report.gaps] == [
+            (3, 2, 3)
+        ]
+
+    def test_a_forged_event_is_invalid_or_unsigned(self) -> None:
+        lines = sealed_lines(2)
+        forged = line({"event": "request.completed", "chain": "f" * 32, "seq": 1, "mac": "0" * 64})
+        bare = line({"event": "request.completed", "uid": "attacker"}, "AUDIT_DENIED")
+        partial = line({"event": "request.completed", "seq": 3})
+
+        report = verify_audit_log([*lines, forged, bare, partial], KEY)
+
+        assert report.invalid == (3, 5)
+        assert report.unsigned == (4,)
+        assert report.ok is False
+
+    def test_a_copied_or_reordered_event_is_a_replay(self) -> None:
+        lines = sealed_lines(3)
+
+        copied = verify_audit_log([lines[0], lines[1], lines[1], lines[2]], KEY)
+        reordered = verify_audit_log([lines[1], lines[0], lines[2]], KEY)
+
+        assert copied.replayed == (3,)
+        assert copied.verified == 3 and copied.gaps == ()
+        assert reordered.replayed == (2,)
+        assert reordered.ok is False
+
+    def test_chains_of_several_processes_are_tracked_separately(self) -> None:
+        first, second = sealed_lines(3), sealed_lines(3)
+        interleaved = [first[0], second[0], first[1], second[1], second[2], first[2]]
+
+        assert verify_audit_log(interleaved, KEY).ok is True
+        report = verify_audit_log([first[0], second[0], second[2], first[1]], KEY)
+        assert [(number, expected, found) for number, _c, expected, found in report.gaps] == [
+            (3, 2, 3)
+        ]
+
+    def test_a_rotated_log_may_start_mid_chain_unless_told_otherwise(self) -> None:
+        lines = sealed_lines(4)[2:]
+
+        assert verify_audit_log(lines, KEY).ok is True
+        strict = verify_audit_log(lines, KEY, chains_start_at_one=True)
+        assert [(number, expected, found) for number, _c, expected, found in strict.gaps] == [
+            (1, 1, 3)
+        ]
+        assert verify_audit_log(sealed_lines(2), KEY, chains_start_at_one=True).ok is True
+
+    def test_the_wrong_key_verifies_nothing(self) -> None:
+        report = verify_audit_log(sealed_lines(2), OTHER_KEY)
+
+        assert (report.verified, report.invalid) == (0, (1, 2))
+
+    def test_lines_are_consumed_lazily_and_once(self) -> None:
+        report = verify_audit_log(iter(sealed_lines(3)), KEY)
+
+        assert report.verified == 3
+
+
+class FakeUser:
+    is_authenticated = True
+    sub = "user-456"
+    pk = 42
+
+
+def make_request(path: str = "/test/"):
+    request = RequestFactory().get(path)
+    request.user = FakeUser()
+    request.META["REMOTE_ADDR"] = "10.0.0.1"
+    request.META["HTTP_USER_AGENT"] = "Test/1.0"
+    return request
+
+
+def ok(_request):
+    return HttpResponse("OK")
+
+
+@pytest.fixture(autouse=True)
+def fresh_sealers():
+    armor_utils._sealer_for.cache_clear()
+    yield
+    armor_utils._sealer_for.cache_clear()
+
+
+def messages(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name == "security.audit"]
+
+
+class TestMiddlewareSealing:
+    def test_events_are_unsealed_by_default(self, caplog) -> None:
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            AuditMiddleware(ok)(make_request())
+
+        (message,) = messages(caplog)
+        assert not {"chain", "seq", "mac"} & set(json.loads(message.split(" ", 1)[1]))
+        assert verify_audit_log([message], KEY).unsigned == (1,)
+
+    @override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY=KEY)
+    def test_every_event_is_sealed_and_the_log_verifies(self, caplog) -> None:
+        middleware = AuditMiddleware(ok)
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            for _ in range(3):
+                middleware(make_request())
+            AuditMiddleware(lambda _request: HttpResponse(status=403))(make_request())
+
+        lines = messages(caplog)
+        report = verify_audit_log(lines, KEY, chains_start_at_one=True)
+        assert report == AuditLogReport(
+            verified=4, invalid=(), unsigned=(), gaps=(), replayed=(), skipped=0
+        )
+        assert [json.loads(text.split(" ", 1)[1])["seq"] for text in lines] == [1, 2, 3, 4]
+        assert lines[3].startswith("AUDIT_DENIED ")
+        tampered = [lines[0], lines[1].replace("user-456", "user-999"), lines[3]]
+        assert verify_audit_log(tampered, KEY).ok is False
+
+    @override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY="t" * 32)
+    def test_a_text_key_seals_like_its_bytes(self, caplog) -> None:
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            AuditMiddleware(ok)(make_request())
+
+        assert verify_audit_log(messages(caplog), b"t" * 32).ok is True
+
+    @override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY=KEY)
+    def test_a_dropped_line_uses_no_event_number(self, caplog) -> None:
+        middleware = AuditMiddleware(ok)
+        denied = AuditMiddleware(lambda _request: HttpResponse(status=403))
+
+        class Shouting(AuditMiddleware):
+            def format_entry(self, entry):
+                return super().format_entry(entry)
+
+        with caplog.at_level(logging.WARNING, logger="security.audit"):
+            middleware(make_request())  # DEBUG: dropped
+            Shouting(ok)(make_request())  # DEBUG with a custom formatter: dropped
+            denied(make_request())
+            middleware(make_request())
+            denied(make_request())
+
+        assert verify_audit_log(messages(caplog), KEY, chains_start_at_one=True) == AuditLogReport(
+            verified=2, invalid=(), unsigned=(), gaps=(), replayed=(), skipped=0
+        )
+
+    @override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY=KEY)
+    def test_a_reduced_oversized_event_is_sealed_with_one_number(self, caplog) -> None:
+        class Referer(AuditMiddleware):
+            def get_extra_fields(self, request, response):
+                return {"referer": request.META.get("HTTP_REFERER", "")}
+
+        wide = "\U0001f600" * 500
+        request = make_request("/" + wide)
+        request.META["HTTP_USER_AGENT"] = wide
+        request.META["HTTP_REFERER"] = wide
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            Referer(lambda _request: HttpResponse(status=403))(request)
+            AuditMiddleware(ok)(make_request())
+
+        lines = messages(caplog)
+        first = json.loads(lines[0].split(" ", 1)[1])
+        assert first["truncated"] is True and first["seq"] == 1
+        assert verify_audit_log(lines, KEY, chains_start_at_one=True).verified == 2
+
+    @override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY=KEY)
+    @pytest.mark.parametrize("field", ["chain", "seq", "mac"])
+    def test_hooks_cannot_supply_or_alter_the_seal(self, field: str) -> None:
+        class Identity(AuditMiddleware):
+            def get_user_identity(self, request):
+                return {"uid": "42", field: "forged"}
+
+        class Extra(AuditMiddleware):
+            def get_extra_fields(self, request, response):
+                return {field: "forged"}
+
+        class BeforeLog(AuditMiddleware):
+            def before_log(self, request, response, entry):
+                return {**entry, field: "forged"}
+
+        for middleware in (Identity, Extra, BeforeLog):
+            with pytest.raises(AuditEmissionError):
+                middleware(ok)(make_request())
+
+    @override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY=KEY)
+    def test_a_custom_formatter_receives_the_sealed_event(self, caplog) -> None:
+        seen: list[dict[str, object]] = []
+
+        class Capturing(AuditMiddleware):
+            def format_entry(self, entry):
+                seen.append(dict(entry))
+                return super().format_entry(entry)
+
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            Capturing(ok)(make_request())
+
+        assert verify_audit_entry(seen[0], KEY) is True
+
+    @pytest.mark.parametrize("key", ["short", b"k" * 31, 12345, ["k" * 32]])
+    def test_an_unusable_signing_key_is_a_configuration_error(self, key: object) -> None:
+        with override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY=key):
+            with pytest.raises(SessionConfigurationError, match="SESSION_ARMOR_AUDIT_SIGNING_KEY"):
+                armor_utils._audit_sealer()
+            messages_ = armor_checks.check_configuration()
+        assert "session_armor.E001" in [message.id for message in messages_]
+
+    @pytest.mark.parametrize("key", [None, "", b""])
+    def test_an_unset_signing_key_turns_sealing_off(self, key: object) -> None:
+        with override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY=key):
+            assert armor_utils._audit_sealer() is None
+
+    def test_one_chain_is_shared_by_a_process_and_a_new_key_starts_another(self) -> None:
+        with override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY=KEY):
+            first = armor_utils._audit_sealer()
+            assert armor_utils._audit_sealer() is first
+            assert armor_utils._audit_sealer() is armor_utils._sealer_for(bytes(bytearray(KEY)))
+        with override_settings(SESSION_ARMOR_AUDIT_SIGNING_KEY=bytearray(OTHER_KEY)):
+            second = armor_utils._audit_sealer()
+        assert first is not None and second is not None
+        assert second.chain != first.chain
+
+
+def test_verification_does_not_need_django() -> None:
+    script = (
+        "import sys, json\n"
+        "from session_armor import AuditSealer, verify_audit_log\n"
+        "s = AuditSealer(b'k' * 32)\n"
+        "lines = ['AUDIT ' + json.dumps(s.seal({'event': 'a'})) for _ in range(2)]\n"
+        "assert verify_audit_log(lines, b'k' * 32).ok\n"
+        "assert 'django' not in sys.modules\n"
+    )
+
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=60)  # noqa: S603

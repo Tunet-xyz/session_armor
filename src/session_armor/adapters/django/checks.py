@@ -21,7 +21,7 @@ from django.utils.module_loading import import_string
 from ...exceptions import SessionConfigurationError
 from .gate import GateMiddleware
 from .session import SessionSecurityMiddleware, _boolean, _fallback_keys, _key, _seconds
-from .utils import _audit_pepper, _proxy_depth, _proxy_networks
+from .utils import _audit_pepper, _audit_sealer, _proxy_depth, _proxy_networks
 
 _SESSION_MIDDLEWARE = "django.contrib.sessions.middleware.SessionMiddleware"
 _AUTH_MIDDLEWARE = "django.contrib.auth.middleware.AuthenticationMiddleware"
@@ -92,6 +92,7 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
         _key,
         _fallback_keys,
         _audit_pepper,
+        _audit_sealer,
         _proxy_depth,
         lambda: _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ())),
     ]

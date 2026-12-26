@@ -16,6 +16,7 @@ from django.http.response import HttpResponseBase
 
 from ...exceptions import AuditEmissionError, SessionConfigurationError
 from .utils import (
+    _audit_sealer,
     get_client_ip,
     hash_ip,
     is_authenticated,
@@ -27,8 +28,23 @@ from .utils import (
 _FIELD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}\Z")
 # error_type is library evidence on request.failed events: hooks may neither
 # supply it nor alter it.
+# chain, seq and mac are the seal (SESSION_ARMOR_AUDIT_SIGNING_KEY): only the
+# library writes them, after every hook has run.
 _RESERVED = frozenset(
-    {"event", "rid", "method", "path", "status", "ip_hash", "ua", "duration_ms", "error_type"}
+    {
+        "event",
+        "rid",
+        "method",
+        "path",
+        "status",
+        "ip_hash",
+        "ua",
+        "duration_ms",
+        "error_type",
+        "chain",
+        "seq",
+        "mac",
+    }
 )
 _MAX_MESSAGE_LENGTH = 16_384
 
@@ -257,14 +273,25 @@ class AuditMiddleware:
             # cannot fail on a sanitized mapping: skip rendering a line that is
             # dropped (the length limit below only concerns a written line).
             return
-        message = self._render(prepared)
+        sealer = _audit_sealer()
+        if sealer is not None and type(level) is int and not self._logger.isEnabledFor(level):
+            # A line the logger drops must not use an event number: the gap
+            # would read as a removed event.
+            return
+        # One number for the event, whichever form of it is written.
+        position = None if sealer is None else sealer.next_sequence()
+
+        def sealed(event: Mapping[str, object]) -> Mapping[str, object]:
+            return event if sealer is None else sealer.seal(event, position)
+
+        message = self._render(sealed(prepared))
         if len(message) > _MAX_MESSAGE_LENGTH:
             # Never slice structured output: keep the reserved evidence and the
             # actor, and mark the line as reduced.
             reduced = {
                 key: value for key, value in prepared.items() if key in _RESERVED or key in identity
             }
-            message = self._render({**reduced, "truncated": True})
+            message = self._render(sealed({**reduced, "truncated": True}))
             if len(message) > _MAX_MESSAGE_LENGTH:
                 raise AuditEmissionError("audit entry exceeds the maximum message length.")
         prefix = "AUDIT_DENIED" if status in (401, 403) else "AUDIT"

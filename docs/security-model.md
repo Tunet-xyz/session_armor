@@ -21,6 +21,7 @@ SessionArmor assumes the application already uses:
 - Authentication and authorization checks suited to the application.
 - A correct `SESSION_ARMOR_TRUSTED_PROXY_DEPTH` for the real reverse-proxy chain, with `SESSION_ARMOR_TRUSTED_PROXY_CIDRS` listing those proxies' networks; a non-zero depth without the CIDRs is a configuration error.
 - A secret `SESSION_ARMOR_AUDIT_PEPPER`, preferably separate from `SECRET_KEY` when independent rotation is useful.
+- Optionally, `SESSION_ARMOR_AUDIT_SIGNING_KEY` (at least 32 bytes) to seal audit events. It must not be readable by whoever can edit the stored logs; the verifier (`verify_audit_log`) needs the same key.
 - Centralized logging with access controls, retention limits, and monitoring appropriate to the data recorded by custom hooks.
 
 ## Important limitations

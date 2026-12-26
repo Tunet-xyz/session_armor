@@ -469,6 +469,44 @@ class TestTerminationAudit:
         for detail in ("/private/area/", "10.0.0.1", "Agent"):
             assert detail not in caplog.text
 
+    def test_a_termination_is_sealed_when_a_signing_key_is_set(self, caplog, settings):
+        from session_armor import verify_audit_log
+        from session_armor.adapters.django import utils as armor_utils
+
+        settings.SESSION_ARMOR_AUDIT_SIGNING_KEY = b"s" * 32
+        armor_utils._sealer_for.cache_clear()
+        middleware = SessionSecurityMiddleware(ok_response)
+        with caplog.at_level(logging.WARNING, logger="security.audit"):
+            for now, tamper in ((2_801.0, None), (1_001.0, change_user_agent)):
+                request = make_request()
+                initialize(middleware, request)
+                if tamper is not None:
+                    tamper(request)
+                # The first termination is a timeout (INFO): the logger drops it,
+                # and it must not use an event number.
+                assert call_at(middleware, request, now).status_code == 302
+        lines = [record.getMessage() for record in caplog.records if record.name == "security.audit"]
+        (level, prefix, entry) = audit_events(caplog)[0]
+        assert (level, prefix, entry["seq"]) == (logging.WARNING, "AUDIT_DENIED", 1)
+        assert {name: entry[name] for name in terminated("x")} == terminated("fingerprint_mismatch")
+        report = verify_audit_log(lines, b"s" * 32, chains_start_at_one=True)
+        assert report.ok and report.verified == 1
+        assert not verify_audit_log([lines[0].replace("user-123", "user-999")], b"s" * 32).ok
+        armor_utils._sealer_for.cache_clear()
+
+    def test_an_unusable_signing_key_never_undoes_a_termination(self, caplog, settings):
+        settings.SESSION_ARMOR_AUDIT_SIGNING_KEY = "short"
+        middleware = SessionSecurityMiddleware(ok_response)
+        request = make_request()
+        initialize(middleware, request)
+        change_user_agent(request)
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            assert call_at(middleware, request, 1_001.0).status_code == 302
+        assert request.session == {"_flushed": True}
+        assert [record.levelno for record in caplog.records if record.name == "security.audit"] == [
+            logging.CRITICAL
+        ]
+
     @pytest.mark.parametrize(
         ("now", "reason"), [(2_801.0, "idle_timeout"), (29_801.0, "absolute_timeout")]
     )

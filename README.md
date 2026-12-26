@@ -398,6 +398,54 @@ your `SessionSecurityMiddleware` subclass. If the event cannot be built, a
 `CRITICAL` record on the audit logger takes its place, and the session still
 ends.
 
+### Tamper-evident audit events
+
+Set a signing key and every audit line, request events and session
+terminations alike, is sealed:
+
+```python
+SESSION_ARMOR_AUDIT_SIGNING_KEY = os.environ["AUDIT_SIGNING_KEY"]  # at least 32 bytes
+```
+
+```text
+AUDIT {"chain":"983a…","event":"request.completed",…,"mac":"50b7…","seq":17,…}
+```
+
+`chain` identifies the process that wrote the event, `seq` is that process's
+event number, and `mac` is an HMAC-SHA256 over every other field. Where the
+logs are collected, with the same key and no Django needed:
+
+```python
+from session_armor import verify_audit_log
+
+with open("audit.log", encoding="utf-8") as lines:
+    report = verify_audit_log(lines, key)
+
+report.ok        # False if anything below is non-empty
+report.invalid   # line numbers of altered or forged events
+report.unsigned  # audit lines with no seal
+report.gaps      # (line, chain, expected seq, found seq): events missing before a line
+report.replayed  # copied or reordered events
+```
+
+Someone who can write to the log but does not hold the key cannot change an
+event, add one, or remove one from the middle of a chain without the report
+showing it. Three limits to plan for:
+
+- The end of a chain cannot be proven. Events removed after the last one
+  present, and a whole chain removed, leave no trace; ship logs off the host
+  promptly so that window stays short.
+- Keep the key away from whoever can edit the logs. An attacker who controls
+  the application process holds the key and can write valid events.
+- A line the logger drops for its level uses no number, so a level filter does
+  not read as a gap. A handler that fails after the logger accepted the line
+  does: a gap means "missing", whatever the cause.
+
+Hooks cannot supply `chain`, `seq`, or `mac`; a custom `format_entry()` receives
+the sealed event and must write those fields unchanged for the line to verify.
+HMAC-SHA256 is a symmetric construction, so the seal is not weakened by a
+quantum computer in the way public-key signatures are.
+
 ## MCP server
 
 SessionArmor includes a local stdio MCP server:

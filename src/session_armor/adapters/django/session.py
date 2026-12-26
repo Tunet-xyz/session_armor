@@ -20,6 +20,7 @@ from django.utils.functional import Promise
 from ...assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
 from ...exceptions import SessionConfigurationError
 from .utils import (
+    _audit_sealer,
     _secret_bytes,
     get_client_ip,
     hash_ip,
@@ -650,15 +651,22 @@ class SessionSecurityMiddleware:
         try:
             ip = get_client_ip(request)
             subject = sanitize_for_log(self.get_subject_identifier(user), max_length=500)
-            entry = {
+            entry: Mapping[str, object] = {
                 "event": "session.terminated",
                 "reason": reason,
                 "uid": subject or None,
                 "ip_hash": hash_ip(ip, length=32) if ip else None,
             }
+            level = logging.INFO if timeout else logging.WARNING
+            sealer = _audit_sealer()
+            if sealer is not None:
+                if not audit.isEnabledFor(level):
+                    # A dropped line must not use an event number.
+                    return
+                entry = sealer.seal(entry)
             message = json.dumps(entry, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
             audit.log(
-                logging.INFO if timeout else logging.WARNING,
+                level,
                 "%s %s",
                 "AUDIT" if timeout else "AUDIT_DENIED",
                 message,

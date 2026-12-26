@@ -6,6 +6,13 @@ from .assurance import (
     AssuranceStatus,
     SessionAssurance,
 )
+from .audit_integrity import (
+    AuditLogReport,
+    AuditSealer,
+    parse_audit_line,
+    verify_audit_entry,
+    verify_audit_log,
+)
 from .decisions import GateDecision, GateOutcome
 from .exceptions import AuditEmissionError, SessionArmorError, SessionConfigurationError
 
@@ -14,11 +21,16 @@ __all__ = [
     "ASSURANCE_SCHEMA",
     "AssuranceStatus",
     "AuditEmissionError",
+    "AuditLogReport",
+    "AuditSealer",
     "GateDecision",
     "GateOutcome",
     "SessionArmorError",
     "SessionAssurance",
     "SessionConfigurationError",
+    "parse_audit_line",
+    "verify_audit_entry",
+    "verify_audit_log",
 ]
 
 __version__ = "1.1.0"

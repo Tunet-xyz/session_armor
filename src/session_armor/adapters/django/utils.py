@@ -2,6 +2,7 @@
 Shared utilities for SessionArmor middleware.
 """
 
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -10,6 +11,7 @@ from collections.abc import Iterable
 
 from django.conf import settings
 
+from ...audit_integrity import MINIMUM_SEAL_KEY_BYTES, AuditSealer
 from ...exceptions import SessionConfigurationError
 
 # Characters that can corrupt structured log parsing (newlines, ANSI escapes,
@@ -60,6 +62,33 @@ def _audit_pepper() -> bytes:
         settings, "SECRET_KEY", ""
     )
     return _secret_bytes(pepper, "SESSION_ARMOR_AUDIT_PEPPER (or SECRET_KEY)")
+
+
+@functools.lru_cache(maxsize=4)
+def _sealer_for(key: bytes) -> AuditSealer:
+    # One sealer, and so one chain of event numbers, for each key in a process.
+    return AuditSealer(key)
+
+
+def _audit_sealer() -> AuditSealer | None:
+    """Return the process's audit sealer, or ``None`` when sealing is off."""
+
+    configured = getattr(settings, "SESSION_ARMOR_AUDIT_SIGNING_KEY", None)
+    if configured is None or configured == "" or configured == b"":
+        return None
+    if isinstance(configured, str):
+        configured = configured.encode("utf-8")
+    elif isinstance(configured, bytearray):
+        configured = bytes(configured)
+    if not isinstance(configured, bytes):
+        raise SessionConfigurationError(
+            "SESSION_ARMOR_AUDIT_SIGNING_KEY must be bytes or a string."
+        )
+    if len(configured) < MINIMUM_SEAL_KEY_BYTES:
+        raise SessionConfigurationError(
+            f"SESSION_ARMOR_AUDIT_SIGNING_KEY must contain at least {MINIMUM_SEAL_KEY_BYTES} bytes."
+        )
+    return _sealer_for(configured)
 
 
 def hash_ip(ip: str, length: int = 16) -> str:
