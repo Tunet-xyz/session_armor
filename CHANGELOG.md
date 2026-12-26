@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `user_logged_in` signal that calls `establish()` for every login:
   `user_logged_in.connect(MySessionSecurity.establish_on_login)`. A login it
   cannot bind is logged and left unestablished; configuration errors propagate.
+- `SessionSecurityMiddleware.get_sessions_valid_after(user)`: override it to
+  return the time before which a user's sessions are revoked (after a password
+  change, an account recovery, or a lost device). Every session established
+  earlier is terminated with the new reason `session_revoked` on its next
+  request, including a signed-cookie session that no server can delete, and
+  `refresh_assurance()` withdraws its trust at once. The default revokes
+  nothing.
 - `session_armor.adapters.django.utils.subject_identifier(user)`: the first of
   `sub`, `pk`, and `id` that is neither `None` nor empty, as a string.
 

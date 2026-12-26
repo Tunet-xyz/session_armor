@@ -245,6 +245,22 @@ the receiver cannot bind (no client address, as with the test client's
 `force_login()`) is logged and left unestablished, so tests that use it keep
 the setting off or call `establish()` themselves.
 
+To sign a user out everywhere, override `get_sessions_valid_after(user)` to
+return a timestamp you store when the password changes, the account is
+recovered, or a device is reported lost:
+
+```python
+class MySessionSecurity(SessionSecurityMiddleware):
+    def get_sessions_valid_after(self, user):
+        revoked_at = user.sessions_revoked_at  # a DateTimeField, or None
+        return revoked_at.timestamp() if revoked_at else None
+```
+
+Every session established before that time is terminated with
+`session_revoked` on its next request, whatever the session backend. Call
+`establish()` after storing the timestamp to keep the session that made the
+change.
+
 The subject is named by `get_subject_identifier(user)`: the first of `sub`,
 `pk`, and `id` that is neither `None` nor empty. Gates and audit events use the
 same identifier.
@@ -321,7 +337,8 @@ Timeouts (`idle_timeout`, `absolute_timeout`) are logged at `INFO`. Every other
 reason is logged at `WARNING` with the `AUDIT_DENIED` prefix:
 `fingerprint_mismatch`, `claim_drift`, `state_integrity_failure`,
 `session_evaluation_error`, `session_not_established` (only with
-`SESSION_ARMOR_REQUIRE_ESTABLISH`), and the four reasons for incomplete,
+`SESSION_ARMOR_REQUIRE_ESTABLISH`), `session_revoked` (only with
+`get_sessions_valid_after()`), and the four reasons for incomplete,
 unsupported, malformed, or future-dated session state (`partial_security_state`,
 `unsupported_security_state`, `invalid_security_state`, and
 `future_security_state`). State is verified before its timestamps are read, so

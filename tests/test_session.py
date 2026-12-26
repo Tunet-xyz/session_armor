@@ -1001,3 +1001,91 @@ def test_a_falsy_user_object_is_still_evaluated():
     assert request.session_assurance.trusted
     request.META["HTTP_USER_AGENT"] = "AttackerAgent/9.9"
     assert call_at(middleware, request, 1_001.0).status_code == 302
+
+
+class TestRevocation:
+    @staticmethod
+    def revocable():
+        class Revocable(SessionSecurityMiddleware):
+            def get_sessions_valid_after(self, user):
+                return getattr(user, "sessions_valid_after", None)
+
+        return Revocable(ok_response)
+
+    def test_sessions_established_before_the_revocation_are_terminated(self, caplog):
+        middleware = self.revocable()
+        request = make_request()
+        initialize(middleware, request, now=1_000.0)
+        assert call_at(middleware, request, 1_010.0).status_code == 200
+
+        request.user.sessions_valid_after = 1_020.0
+        with caplog.at_level(logging.DEBUG, logger="security.audit"):
+            assert call_at(middleware, request, 1_030.0).status_code == 302
+        assert request.session == {"_flushed": True}
+        assert request.session_assurance.reason == "session_revoked"
+        assert audit_events(caplog) == [
+            (logging.WARNING, "AUDIT_DENIED", terminated("session_revoked"))
+        ]
+
+    def test_a_session_established_after_the_revocation_is_kept(self):
+        middleware = self.revocable()
+        request = make_request()
+        request.user.sessions_valid_after = 1_000.0
+        # Established at the revocation instant or later: the session that made the change.
+        with patch("session_armor.adapters.django.session.time.time", return_value=1_000.0):
+            middleware.establish(request)
+        assert call_at(middleware, request, 1_001.0).status_code == 200
+        assert request.session_assurance.trusted
+
+    def test_a_revoked_signed_cookie_cannot_be_replayed(self):
+        middleware = self.revocable()
+        login = make_request("/login/", session=SessionStore())
+        with patch("session_armor.adapters.django.session.time.time", return_value=1_000.0):
+            middleware.establish(login)
+        login.session.save()
+        cookie = login.session.session_key
+
+        replay = make_request(session=SessionStore(session_key=cookie))
+        assert call_at(middleware, replay, 1_001.0).status_code == 200
+        replay = make_request(session=SessionStore(session_key=cookie))
+        replay.user.sessions_valid_after = 1_002.0
+        assert call_at(middleware, replay, 1_003.0).status_code == 302
+        assert replay.session_assurance.reason == "session_revoked"
+
+    def test_refresh_assurance_withdraws_trust_from_a_revoked_session(self):
+        middleware = self.revocable()
+        request = make_request()
+        initialize(middleware, request, now=1_000.0)
+        request.user.sessions_valid_after = 1_000.5
+        with patch("session_armor.adapters.django.session.time.time", return_value=1_001.0):
+            evidence = middleware.refresh_assurance(request)
+        assert evidence.reason == "session_revoked"
+        assert not request.session_assurance.trusted
+
+    @pytest.mark.parametrize("answer", ["2026-01-01", float("nan"), float("inf"), -1.0, True])
+    def test_an_unusable_revocation_time_fails_closed(self, answer, caplog):
+        middleware = self.revocable()
+        request = make_request()
+        initialize(middleware, request, now=1_000.0)
+        request.user.sessions_valid_after = answer
+        with caplog.at_level(logging.WARNING, logger="session_armor.session"):
+            assert call_at(middleware, request, 1_001.0).status_code == 302
+        assert request.session_assurance.reason == "session_evaluation_error"
+
+    def test_an_expired_session_is_revoked_before_it_is_timed_out(self):
+        middleware = self.revocable()
+        request = make_request()
+        initialize(middleware, request, now=1_000.0)
+        request.user.sessions_valid_after = 2_000.0
+        assert call_at(middleware, request, 100_000.0).status_code == 302
+        assert request.session_assurance.reason == "session_revoked"
+
+    def test_altered_state_is_an_integrity_failure_not_a_revocation(self):
+        middleware = self.revocable()
+        request = make_request()
+        initialize(middleware, request, now=1_000.0)
+        request.user.sessions_valid_after = 1_500.0
+        request.session["_sa_started_at"] = 1_600.0  # unsigned attempt to outlive the revocation
+        request.session["_sa_seen_at"] = 1_600.0
+        assert call_at(middleware, request, 1_700.0).status_code == 302
+        assert request.session_assurance.reason == "state_integrity_failure"

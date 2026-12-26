@@ -6,6 +6,8 @@ SessionArmor adds reviewable session-integrity, audit, and request-gate controls
 
 - Reuse of a session from a request context whose configured IP or User-Agent fingerprint has changed.
 - Sessions remaining usable beyond configured absolute or idle timeouts.
+- Sessions remaining usable after a password change or a reported compromise, when `get_sessions_valid_after()` is implemented, including signed-cookie sessions that cannot be deleted server-side.
+- A session cookie being bound to the wrong client when it was never bound at login (`SESSION_ARMOR_REQUIRE_ESTABLISH`).
 - Selected authenticated claims changing without the session being re-established.
 - Missing or unsafe audit events for authenticated requests and terminated sessions, including control-character log injection and reversible IPv4 pseudonyms.
 - Compliance, onboarding, maintenance, and similar workflow checks being implemented inconsistently across views.

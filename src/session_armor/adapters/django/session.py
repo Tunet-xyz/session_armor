@@ -292,6 +292,20 @@ class SessionSecurityMiddleware:
 
         return subject_identifier(user)
 
+    def get_sessions_valid_after(self, user) -> float | None:
+        """Return the time (seconds since the epoch) before which ``user``'s sessions are revoked.
+
+        Override it to sign a user out everywhere: store a timestamp when the
+        password changes, an account is recovered or a device is reported
+        lost, and return it here. Every session established before it is then
+        terminated with ``session_revoked`` on its next request, wherever its
+        cookie is, including a signed-cookie session no server can delete.
+        ``None`` (the default) revokes nothing. Call :meth:`establish` after
+        storing the timestamp to keep the session that made the change.
+        """
+
+        return None
+
     def get_login_url(self, request) -> str:
         return getattr(settings, "LOGIN_URL", "/")
 
@@ -532,6 +546,13 @@ class SessionSecurityMiddleware:
             return "state_integrity_failure"
         if started > now + clock_skew or seen > now + clock_skew:
             return "future_security_state"
+        valid_after = self.get_sessions_valid_after(request.user if user is None else user)
+        if valid_after is not None:
+            if _stored_timestamp(valid_after) is None:
+                # Contained by the caller: an unusable answer never keeps a session.
+                raise TypeError("get_sessions_valid_after() must return a timestamp or None.")
+            if started < valid_after:
+                return "session_revoked"
         if now - started > absolute_timeout:
             return "absolute_timeout"
         if now - seen > idle_timeout:

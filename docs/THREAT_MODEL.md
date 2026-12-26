@@ -28,6 +28,7 @@ corruption into an authenticated pass-through.
 | Threat | Package control | Residual responsibility |
 | --- | --- | --- |
 | Stolen-cookie replay | Keyed continuity factors, absolute/idle expiry, claim binding, session-key rotation, an audit event for each terminated session | Fingerprints are not device identity; call `establish()` at login and keep cookies secure |
+| Session outlives a credential change or compromise | `get_sessions_valid_after()` terminates every session established before a stored time (`session_revoked`), on any backend | Store the time on password change, recovery and compromise reports |
 | Unbound session bound by the wrong client | `establish()` and the `establish_on_login` receiver bind at login; `SESSION_ARMOR_REQUIRE_ESTABLISH` refuses a session that was never bound | Establish every login path, then turn the setting on |
 | State confusion or partial migration | Versioned complete state, strict type/range checks, integrity verified before timestamps are acted on, fail-closed flush | Roll out key and settings changes deliberately; list retired state keys in `SESSION_ARMOR_STATE_KEY_FALLBACKS` so existing sessions survive rotation |
 | Digest ambiguity or comparison oracle | Length framing, purpose-separated HMAC-SHA256, constant-time comparison | Keep state keys and the audit pepper secret; drop a key that may have leaked instead of keeping it as a fallback |
