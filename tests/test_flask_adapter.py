@@ -270,3 +270,24 @@ def test_invalid_options_are_refused_at_start_up(options: dict[str, object]) -> 
 
     with pytest.raises(SessionConfigurationError):
         FlaskSessionArmor(guard, **arguments)  # type: ignore[arg-type]
+
+
+def test_sign_out_removes_the_record() -> None:
+    from session_armor import InMemorySessionRegistry
+
+    registry = InMemorySessionRegistry()
+    engine = SessionGuard(SessionArmorConfig(state_key=KEY), registry=registry)
+    app = build(guard=engine)
+    armor = FlaskSessionArmor(engine, identity_resolver=identity)
+
+    @app.post("/logout")
+    def logout():
+        armor.sign_out(SessionIdentity("alice", ("alice", "alice@example.com")))
+        session.clear()
+        return jsonify(ok=True)
+
+    client = app.test_client()
+    client.post("/login/alice", headers=UA)
+    assert len(registry.records("alice")) == 1
+    assert client.post("/logout", headers=UA).get_json() == {"ok": True}
+    assert registry.records("alice") == ()

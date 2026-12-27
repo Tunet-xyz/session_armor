@@ -40,6 +40,7 @@ __all__ = [
     "client_context",
     "establish_session",
     "require_trusted_session",
+    "sign_out_session",
 ]
 
 logger = logging.getLogger("session_armor.session")
@@ -243,6 +244,19 @@ def establish_session(connection: HTTPConnection, identity: SessionIdentity) -> 
     middleware.guard.establish(
         connection.scope["session"], identity, middleware.context(connection), now=time.time()
     )
+
+
+def sign_out_session(connection: HTTPConnection, identity: SessionIdentity) -> None:
+    """Forget this session's binding and its registry record. Call it at logout.
+
+    Call it before clearing the session: it needs the state to find the
+    record. Clearing the rest of the session is the application's job.
+    """
+
+    middleware = _middleware(connection)
+    if "session" not in connection.scope:
+        raise SessionConfigurationError("sign_out_session needs a session middleware.")
+    middleware.guard.sign_out(connection.scope["session"], identity)
 
 
 def require_trusted_session(

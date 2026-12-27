@@ -7,8 +7,9 @@ are not release evidence.
 ## In scope
 
 - All code under `src/session_armor`: the assurance contracts, gate decisions,
-  the framework-neutral session engine, the Django session, gate, and audit
-  middleware, the Starlette and Flask adapters, and the MCP server.
+  the framework-neutral session engine, the session registry and its Django
+  database store, the Django session, gate, and audit middleware, the
+  Starlette and Flask adapters, and the MCP server.
 - The packaged MCP contract and the documented public extension hooks.
 - Build, dependency, and release configuration.
 

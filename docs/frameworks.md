@@ -42,6 +42,8 @@ application at start-up, not on the first request.
 | `require_binding` | `True` | Refuse to run with no binding factor at all. |
 | `detect_claim_drift` | `True` | Terminate the session when the identity's claims change. |
 | `trusted_proxy_depth`, `trusted_proxy_cidrs` | `0`, `()` | How many reverse proxies are in front of the app, and their networks. With `0`, `X-Forwarded-For` is ignored. |
+| `bind_ipv4_prefix`, `bind_ipv6_prefix` | `32`, `128` | Bind to the client's network of this prefix length instead of its exact address. See [network binding](sessions.md#network-binding). |
+| `max_sessions`, `session_limit_action`, `registry_touch_interval` | `None`, `"evict_oldest"`, `60` | The session limit, for a guard that has a registry. See [session records](sessions.md). |
 | `audit_pepper` | `state_key` | Keys the pseudonym of the client address in audit events. |
 | `audit_signing_key` | `None` | Seals each audit event (see "Tamper-evident audit events" in the README). At least 32 bytes. |
 | `audit_logger_name` | `"security.audit"` | The logger that receives `session.terminated` events. |
@@ -50,6 +52,10 @@ application at start-up, not on the first request.
 `lookup(identity)` returns a timestamp, and every session established before it
 is terminated with `session_revoked`. Store that timestamp when a password
 changes or a device is reported lost.
+
+`SessionGuard(config, registry=store)` keeps a record of each session, so a
+user can list their sessions and end one, and the cookie of an ended session
+is refused. See [session records](sessions.md).
 
 Three more objects carry the inputs:
 
@@ -213,6 +219,10 @@ someone else holds. Three things limit what a copy is worth:
 - The timeouts: the copy's own timestamps are signed, so it expires on time.
 - Revocation: pass `sessions_valid_after` to `SessionGuard`, and every session
   established before the stored time is refused, wherever its cookie is.
+- A session registry: pass `registry` to `SessionGuard`, and a session is
+  refused once its record is removed, wherever its cookie is. This ends one
+  session, where revocation ends all of a user's. See
+  [session records](sessions.md).
 
 For sessions that can be deleted on the server, use a server-side session
 store. SessionArmor works with any store that gives it a mutable mapping.

@@ -1,0 +1,98 @@
+"""A session registry stored in a Django database table."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from ....registry import MAX_SESSIONS_PER_SUBJECT, SessionRecord
+from .models import SessionEntry
+
+
+def _record(entry: SessionEntry) -> SessionRecord:
+    return SessionRecord(
+        subject=entry.subject,
+        session_identifier=entry.session_identifier,
+        established_at=entry.established_at,
+        # A row is only ever touched forwards; guard the invariant anyway.
+        last_seen_at=max(entry.last_seen_at, entry.established_at),
+        ip_hash=entry.ip_hash or None,
+        client_label=entry.client_label,
+    )
+
+
+class DatabaseSessionRegistry:
+    """Keep session records in the ``session_armor_session`` table.
+
+    ``using`` names the database alias; ``None`` follows the router. Every
+    method is one indexed query. The table should be writable only by the
+    application: deleting a row ends a session, and adding one can keep an
+    ended session alive.
+    """
+
+    def __init__(self, using: str | None = None) -> None:
+        if using is not None and (not isinstance(using, str) or not using):
+            raise TypeError("using must be a database alias or None.")
+        self._using = using
+
+    def _entries(self):  # type: ignore[no-untyped-def]
+        manager = SessionEntry._default_manager
+        return manager.all() if self._using is None else manager.using(self._using)
+
+    def add(self, record: SessionRecord) -> None:
+        if not isinstance(record, SessionRecord):
+            raise TypeError("record must be a SessionRecord.")
+        self._entries().update_or_create(
+            subject=record.subject,
+            session_identifier=record.session_identifier,
+            defaults={
+                "established_at": record.established_at,
+                "last_seen_at": record.last_seen_at,
+                "ip_hash": record.ip_hash or "",
+                "client_label": record.client_label,
+            },
+        )
+
+    def get(self, subject: str, session_identifier: str) -> SessionRecord | None:
+        entry = (
+            self._entries()
+            .filter(subject=subject, session_identifier=session_identifier)
+            .first()
+        )
+        return None if entry is None else _record(entry)
+
+    def touch(self, subject: str, session_identifier: str, seen_at: float) -> None:
+        self._entries().filter(
+            subject=subject, session_identifier=session_identifier, last_seen_at__lt=seen_at
+        ).update(last_seen_at=seen_at)
+
+    def remove(self, subject: str, session_identifier: str) -> bool:
+        deleted, _ = (
+            self._entries()
+            .filter(subject=subject, session_identifier=session_identifier)
+            .delete()
+        )
+        return int(deleted) > 0
+
+    def records(self, subject: str) -> Sequence[SessionRecord]:
+        # Bounded: a subject can never have more live sessions than this.
+        entries = self._entries().filter(subject=subject).order_by("-last_seen_at")
+        return tuple(_record(entry) for entry in entries[: MAX_SESSIONS_PER_SUBJECT * 2])
+
+    def prune(self, *, established_before: float, last_seen_before: float) -> int:
+        """Delete records of sessions that are over. Returns how many.
+
+        A record goes when it was established before ``established_before``
+        or last seen before ``last_seen_before``. The
+        ``prune_session_records`` command works both out from the settings.
+        """
+
+        from django.db.models import Q
+
+        deleted, _ = (
+            self._entries()
+            .filter(
+                Q(established_at__lt=established_before) | Q(last_seen_at__lt=last_seen_before)
+            )
+            .delete()
+        )
+        return int(deleted)

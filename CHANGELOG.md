@@ -37,7 +37,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP reference recipes `fastapi_sessions`, `flask_sessions` and
   `test_with_real_evidence`, and the framework adapters and test helpers in
   the public API resource.
-- Guides: [FastAPI, Starlette, Flask and other frameworks](docs/frameworks.md)
+- Session records. With a session registry (`SESSION_ARMOR_REGISTRY`, or
+  `SessionGuard(config, registry=...)`), each established session has a
+  record, and a session is valid only while its record exists. Users can list
+  their sessions and end one (`session_armor.adapters.django.sessions`, or
+  `SessionGuard.sessions()`, `end_session()`, `end_other_sessions()`,
+  `end_all_sessions()` and `sign_out()`); the ended session's next request is
+  refused with the new reason `session_ended`, on any session backend. A
+  record holds no cookie, session key, nonce or raw address. Turning the
+  registry on signs every user out once.
+- `session_armor.adapters.django.registry`: an optional app with a database
+  registry (`DatabaseSessionRegistry`, table `session_armor_session`), a
+  read-only admin in which deleting a record ends the session, and the
+  `prune_session_records` management command. `SessionRegistry` is the
+  five-method protocol for your own store; `InMemorySessionRegistry` is for
+  tests and single-process applications.
+- A limit on concurrent sessions: `SESSION_ARMOR_MAX_SESSIONS` with
+  `SESSION_ARMOR_SESSION_LIMIT_ACTION` `"evict_oldest"` (the default) or
+  `"refuse"` (`SessionLimitExceeded`; reason `session_limit_exceeded`).
+- A `session.ended` audit event for each session ended on request or by the
+  limit, sealed when an audit signing key is set.
+- Network binding: `SESSION_ARMOR_BIND_IPV6_PREFIX` and
+  `SESSION_ARMOR_BIND_IPV4_PREFIX` (`bind_ipv6_prefix` and `bind_ipv4_prefix`
+  on `SessionArmorConfig`) bind a session to the client's network instead of
+  its exact address, for IPv6 devices that change address inside their /64.
+  The defaults keep the exact address. Sessions bound before the change keep
+  working and are re-bound on their next request.
+- `SessionSecurityMiddleware.forget_on_logout`, a receiver for
+  `user_logged_out`; `sign_out_session()` for FastAPI and Starlette and
+  `FlaskSessionArmor.sign_out()`.
+- System check `session_armor.W018` for an in-memory registry in a deployment.
+  `session_armor.W014` (cookie-held sessions cannot be recalled) is not
+  raised when a registry is configured.
+- MCP reference recipes `list_and_end_sessions`,
+  `session_records_any_framework` and `ipv6_network_binding`, the six new
+  settings, and the two new termination reasons. A settings review never
+  imports a registry class named in the settings it is given.
+- Guides: [Session records, session limits and network binding](docs/sessions.md),
+  [FastAPI, Starlette, Flask and other frameworks](docs/frameworks.md)
   and [Testing](docs/testing.md).
 
 ### Changed

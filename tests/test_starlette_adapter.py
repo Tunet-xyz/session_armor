@@ -420,3 +420,47 @@ def test_establish_session_needs_a_session_middleware() -> None:
 
     with pytest.raises(SessionConfigurationError, match="needs a session middleware"):
         TestClient(app, client=PEER).get("/health/login")
+
+
+def test_sign_out_removes_the_record_and_listing_shows_live_sessions() -> None:
+    from session_armor import InMemorySessionRegistry
+    from session_armor.adapters.starlette import sign_out_session
+
+    registry = InMemorySessionRegistry()
+    engine = SessionGuard(SessionArmorConfig(state_key=KEY), registry=registry)
+    app = build(guard=engine)
+
+    @app.post("/logout")
+    async def logout(request: Request) -> dict[str, bool]:
+        sign_out_session(request, SessionIdentity("alice", ("alice", "alice@example.com")))
+        request.session.clear()
+        return {"ok": True}
+
+    @app.get("/sessions")
+    async def my_sessions(request: Request) -> list[str]:
+        return [record.client_label for record in engine.sessions("alice")]
+
+    with TestClient(app, headers=UA, client=PEER) as client:
+        client.post("/login/alice")
+        assert client.get("/sessions").json() == ["TestAgent/1.0"]
+        assert client.post("/logout").json() == {"ok": True}
+        assert registry.records("alice") == ()
+
+
+def test_sign_out_needs_a_session_middleware() -> None:
+    from session_armor.adapters.starlette import sign_out_session
+
+    async def logout(request):
+        sign_out_session(request, SessionIdentity("alice"))
+        return PlainTextResponse("ok")
+
+    app = Starlette(routes=[Route("/health/logout", logout)])
+    app.add_middleware(
+        SessionArmorMiddleware,
+        guard=SessionGuard(SessionArmorConfig(state_key=KEY)),
+        identity_resolver=identity,
+        exempt_paths=("/health",),
+    )
+
+    with pytest.raises(SessionConfigurationError, match="sign_out_session needs"):
+        TestClient(app, client=PEER).get("/health/logout")

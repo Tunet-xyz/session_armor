@@ -22,7 +22,7 @@
   "publicAccess": {
     "mcpEndpoint": "sessionarmor-mcp stdio server installed with the package; python mcp/server.py from a source checkout",
     "pythonPackage": "pip install SessionArmor",
-    "pythonApi": ["SessionAssurance", "AssuranceStatus", "GateDecision", "GateOutcome", "AuditSealer", "AuditLogReport", "verify_audit_log", "verify_audit_entry", "parse_audit_line", "StepUpRequirement", "SessionGuard", "SessionArmorConfig", "SessionIdentity", "ClientContext", "SessionVerdict"],
+    "pythonApi": ["SessionAssurance", "AssuranceStatus", "GateDecision", "GateOutcome", "AuditSealer", "AuditLogReport", "verify_audit_log", "verify_audit_entry", "parse_audit_line", "StepUpRequirement", "SessionGuard", "SessionArmorConfig", "SessionIdentity", "ClientContext", "SessionVerdict", "SessionRecord", "SessionRegistry", "InMemorySessionRegistry", "SessionLimitExceeded"],
     "djangoAdapter": "pip install \"SessionArmor[django]\"; from session_armor.adapters.django import AuditMiddleware, GateMiddleware, SessionSecurityMiddleware",
     "cli": ["sessionarmor-mcp"],
     "docsUrl": "https://github.com/Tunet-xyz/session_armor/blob/main/docs/README.md",
@@ -53,16 +53,16 @@
       "mimeType": "application/json",
       "data": {
         "middleware": ["session_armor.adapters.django.SessionSecurityMiddleware", "session_armor.adapters.django.AuditMiddleware", "session_armor.adapters.django.GateMiddleware"],
-        "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode", "AuditSealer", "AuditLogReport", "StepUpRequirement", "SessionGuard", "SessionArmorConfig", "SessionIdentity", "ClientContext", "SessionVerdict"],
-        "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY"],
+        "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode", "AuditSealer", "AuditLogReport", "StepUpRequirement", "SessionGuard", "SessionArmorConfig", "SessionIdentity", "ClientContext", "SessionVerdict", "SessionRecord", "SessionRegistry", "InMemorySessionRegistry", "SessionLimitExceeded"],
+        "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY", "SESSION_ARMOR_BIND_IPV4_PREFIX", "SESSION_ARMOR_BIND_IPV6_PREFIX", "SESSION_ARMOR_REGISTRY", "SESSION_ARMOR_MAX_SESSIONS", "SESSION_ARMOR_SESSION_LIMIT_ACTION", "SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL"],
         "extensionPoints": ["exempt_paths", "get_fingerprint_factors(request)", "binding_digests(request)", "get_critical_claims(user)", "rebaseline_claims(request, user=None, *, refresh_assurance=False)", "refresh_assurance(request, user=None)", "establish(request, user=None)", "SessionSecurityMiddleware.establish_on_login (user_logged_in receiver)", "get_sessions_valid_after(user)", "get_login_url(request)", "SessionSecurityMiddleware.has_state(session)", "SessionSecurityMiddleware.discard_state(session)", "get_user_identity(request)", "AuditMiddleware.get_audit_path(request)", "GateMiddleware.check(request) -> GateDecision", "GateMiddleware.on_reject(request, decision)", "GateMiddleware.get_state_version(request)", "GateMiddleware.get_cached_decision(request)", "GateMiddleware.error_cache_ttl", "GateMiddleware.follow_session_exemptions"],
         "agentAccess": {
           "canUse": ["public README", "installed package imports", "user-provided settings snippets", "redacted audit examples"],
           "cannotUse": ["private source code", "production sessions", "raw personal data", "unapproved security policy changes"]
         },
         "djangoApp": "session_armor.adapters.django (optional; registers the system checks)",
-        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017"],
-        "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"],
+        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018"],
+        "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "session_ended", "session_limit_exceeded", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"],
         "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"],
         "viewDecorators": ["session_armor.adapters.django.require_trusted_session"],
         "stepUpReasons": ["binding_factor_required", "claims_binding_required", "recent_login_required", "trusted_session_required"],
@@ -75,7 +75,14 @@
           "other": "session_armor.SessionGuard: establish() at login, evaluate() on each request, with any mutable session mapping"
         },
         "testHelpers": ["session_armor.testing.trusted_assurance", "session_armor.testing.unverified_assurance", "session_armor.testing.attach_assurance", "session_armor.testing.make_test_guard", "session_armor.testing.established_session", "session_armor.adapters.django.testing.force_login"],
-        "examples": ["examples/notes in the repository: a runnable Django project that uses SessionArmor and AccessGate together"]
+        "examples": ["examples/notes in the repository: a runnable Django project that uses SessionArmor and AccessGate together"],
+        "sessionRecords": {
+          "engine": "SessionGuard(config, registry=...): sessions(subject), end_session(subject, id), end_other_sessions(subject, keep), end_all_sessions(subject), sign_out(session, identity), session_identifier(session, identity)",
+          "django": "SESSION_ARMOR_REGISTRY; session_armor.adapters.django.sessions (session_records, current_session_identifier, end_session, end_other_sessions, end_all_sessions); SessionSecurityMiddleware.forget_on_logout",
+          "djangoDatabaseRegistry": "app session_armor.adapters.django.registry (table session_armor_session, admin, manage.py prune_session_records); class session_armor.adapters.django.registry.store.DatabaseSessionRegistry",
+          "ownStore": "implement session_armor.SessionRegistry: add, get, touch, remove, records",
+          "auditEvent": "session.ended with reason ended_on_request or session_limit, uid, sid (first 16 characters of the session identifier) and count"
+        }
       }
     },
     {
@@ -168,6 +175,18 @@
           "goal": "Test views and policies that need a trusted session with real evidence from session_armor.testing (recipe test_with_real_evidence).",
           "modes": ["mcp-tools", "python-api"],
           "approval": "none; test code only. session_armor.testing must not be imported by application code"
+        },
+        {
+          "id": "manage_user_sessions",
+          "goal": "Let users list and end their sessions, let administrators end one, and limit concurrent sessions with a session registry (recipes list_and_end_sessions, session_records_any_framework).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "required: turning the registry on ends existing sessions once, and the limit can sign users out"
+        },
+        {
+          "id": "tolerate_address_changes",
+          "goal": "Bind sessions to the client's network instead of its exact address where addresses change legitimately (recipe ipv6_network_binding).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "security review: a shorter prefix accepts a copied cookie from the same network"
         }
       ]
     },
@@ -248,6 +267,21 @@
             "requires": "SessionArmor[django] and AccessGate[django] 1.2 or later",
             "code": "# payouts/views.py\nfrom django.http import JsonResponse\n\nfrom access_gate import AuthorizationEngine, RolePolicy, SessionAssurancePolicy\nfrom access_gate.adapters.django import DjangoAuthorizer\nfrom session_armor.adapters.django import SessionSecurityMiddleware\n\nauthorizer = DjangoAuthorizer(\n    AuthorizationEngine(\n        [\n            # Deny-only: a trusted session never grants anything by itself.\n            SessionAssurancePolicy(),\n            SessionAssurancePolicy(\n                actions={\"payout.approve\"},\n                max_session_age=900,  # signed in during the last 15 minutes\n                required_binding_factors={\"ip\"},\n                name=\"payout_step_up\",\n            ),\n            RolePolicy({\"treasurer\"}, actions={\"payout.read\", \"payout.approve\"}),\n        ]\n    )\n)\n\n\n@authorizer.require(\"payout.read\")\ndef payout_list(request):\n    return JsonResponse({\"payouts\": []})\n\n\ndef payout_approve(request, payout_id: str):\n    # Slow work happened since the middleware ran: re-verify the session first.\n    # This can withdraw trust, never grant it.\n    SessionSecurityMiddleware(lambda request: request).refresh_assurance(request)\n    decision = authorizer.check(request, \"payout.approve\")\n    if not decision.allowed:\n        return JsonResponse({\"error\": \"sign in again to approve\"}, status=403)\n    return JsonResponse({\"approved\": payout_id})\n"
           },
+          "list_and_end_sessions": {
+            "summary": "Keep a record of each session so users can see their sessions and end one, and limit how many a user has at once.",
+            "requires": "SessionArmor[django] 1.3 or later; run migrate for the session_armor_registry app",
+            "code": "# settings.py\nINSTALLED_APPS = [\n    \"django.contrib.contenttypes\",\n    \"django.contrib.auth\",\n    \"django.contrib.sessions\",\n    \"session_armor.adapters.django\",\n    \"session_armor.adapters.django.registry\",   # the session_armor_session table\n]\nSESSION_ARMOR_REGISTRY = \"session_armor.adapters.django.registry.store.DatabaseSessionRegistry\"\nSESSION_ARMOR_MAX_SESSIONS = 5                   # optional\nSESSION_ARMOR_SESSION_LIMIT_ACTION = \"evict_oldest\"  # or \"refuse\"\n# Turning the registry on ends sessions established before it, once.\n\n# apps.py, in AppConfig.ready(): record sign-ins and forget sign-outs.\n#     user_logged_in.connect(SessionSecurityMiddleware.establish_on_login)\n#     user_logged_out.connect(SessionSecurityMiddleware.forget_on_logout)\n\n# views.py\nfrom django.http import HttpResponseNotAllowed, JsonResponse\n\nfrom session_armor.adapters.django import sessions\n\n\ndef my_sessions(request):\n    current = sessions.current_session_identifier(request)\n    return JsonResponse(\n        {\n            \"sessions\": [\n                {\n                    \"id\": record.session_identifier,\n                    \"device\": record.client_label,\n                    \"signed_in_at\": record.established_at,\n                    \"last_seen_at\": record.last_seen_at,   # refreshed about once a minute\n                    \"this_device\": record.session_identifier == current,\n                }\n                for record in sessions.session_records(request)\n            ]\n        }\n    )\n\n\ndef end_one_session(request, identifier):\n    if request.method != \"POST\":\n        return HttpResponseNotAllowed([\"POST\"])\n    # The user comes from request.user, so only their own session can be ended.\n    # The ended session's next request is refused with session_ended.\n    return JsonResponse({\"ended\": sessions.end_session(request, identifier)})\n\n\ndef sign_out_everywhere_else(request):\n    if request.method != \"POST\":\n        return HttpResponseNotAllowed([\"POST\"])\n    return JsonResponse({\"ended\": sessions.end_other_sessions(request)})\n\n# An administrator ends sessions in the Django admin by deleting session\n# records, or in code with sessions.end_all_sessions(user).\n# Run \"manage.py prune_session_records\" daily to delete records of sessions\n# that timed out and whose user never came back.\n"
+          },
+          "session_records_any_framework": {
+            "summary": "Session records with the framework-neutral engine: list a user's sessions, end one, and limit them, for FastAPI, Flask or any other framework.",
+            "requires": "SessionArmor 1.3 or later",
+            "code": "from session_armor import (\n    ClientContext,\n    InMemorySessionRegistry,\n    SessionArmorConfig,\n    SessionGuard,\n    SessionIdentity,\n)\n\n# InMemorySessionRegistry is for tests and single-process applications. In\n# production implement the five SessionRegistry methods (add, get, touch,\n# remove, records) over a store every worker shares.\nguard = SessionGuard(\n    SessionArmorConfig(state_key=\"k\" * 32, max_sessions=2),\n    registry=InMemorySessionRegistry(),\n)\nalice = SessionIdentity(\"alice\", (\"alice\",))\nlaptop_client = ClientContext(remote_addr=\"203.0.113.7\", user_agent=\"Laptop\")\nphone_client = ClientContext(remote_addr=\"203.0.113.8\", user_agent=\"Phone\")\n\nlaptop: dict[str, object] = {}\nphone: dict[str, object] = {}\nguard.establish(laptop, alice, laptop_client)\nguard.establish(phone, alice, phone_client)\n\n# An \"active sessions\" page.\nassert sorted(record.client_label for record in guard.sessions(\"alice\")) == [\"Laptop\", \"Phone\"]\n\n# The user ends the phone's session from the laptop.\nphone_id = guard.session_identifier(phone, alice)\nassert guard.end_session(\"alice\", phone_id) is True\nassert guard.evaluate(phone, alice, phone_client).violation == \"session_ended\"\nassert guard.evaluate(laptop, alice, laptop_client).ok\n\n# At logout: guard.sign_out(session, identity) removes the record and the state.\nguard.sign_out(laptop, alice)\nassert guard.sessions(\"alice\") == ()\n"
+          },
+          "ipv6_network_binding": {
+            "summary": "Stop signing IPv6 users out when their device changes its address inside its network, without giving up address binding.",
+            "requires": "SessionArmor 1.3 or later",
+            "code": "# settings.py (Django). With the engine: SessionArmorConfig(bind_ipv6_prefix=64).\nSESSION_ARMOR_BIND_IP = True\n# IPv6 devices rotate their address inside their /64 (privacy extensions).\n# Bind to that network instead of the exact address.\nSESSION_ARMOR_BIND_IPV6_PREFIX = 64\n# IPv4 stays exact. 24 would accept any client in the same /24, for example\n# everyone behind one office or carrier range, so shorten it only if you must.\nSESSION_ARMOR_BIND_IPV4_PREFIX = 32\n\n# Sessions bound to an exact address before this change keep working from that\n# address and are re-bound to the network on their next request. A copied\n# cookie replayed from the same network is no longer caught by the address:\n# keep binding the User-Agent, and add a device factor if you have one.\n"
+          },
           "fastapi_sessions": {
             "summary": "Verify sessions in a FastAPI or Starlette app: bind at login, verify every request, require a recent login for a sensitive route.",
             "requires": "SessionArmor[fastapi] (or SessionArmor[starlette]) 1.3 or later",
@@ -300,6 +334,18 @@
             "type": "boolean",
             "effect": "Binds the session to the User-Agent header.",
             "guidance": "A weak signal on its own: any client can send any value. Browser updates change it and end the session."
+          },
+          "SESSION_ARMOR_BIND_IPV4_PREFIX": {
+            "default": 32,
+            "type": "integer, 24 to 32",
+            "effect": "Binds the session to the client's IPv4 network of this prefix length instead of its exact address.",
+            "guidance": "Leave at 32 unless clients legitimately move inside one network. A shorter prefix accepts a copied cookie from the same network."
+          },
+          "SESSION_ARMOR_BIND_IPV6_PREFIX": {
+            "default": 128,
+            "type": "integer, 48 to 128",
+            "effect": "Binds the session to the client's IPv6 network of this prefix length instead of its exact address.",
+            "guidance": "Set 64 when IPv6 users are signed out by address changes: devices rotate addresses inside their /64. Sessions bound to an exact address keep working after the change."
           },
           "SESSION_ARMOR_DETECT_CLAIM_DRIFT": {
             "default": true,
@@ -355,6 +401,30 @@
             "effect": "When set, every audit event carries chain, seq and mac, so altered, forged, replayed and missing events are detectable with verify_audit_log().",
             "guidance": "Use a key the log's writers and readers cannot both reach: sign in the application, verify in the log pipeline. Recipe sealed_audit_log."
           },
+          "SESSION_ARMOR_REGISTRY": {
+            "default": null,
+            "type": "dotted path to a session registry (or a class of one), a registry object, or None",
+            "effect": "Keeps one record per established session, so sessions can be listed, ended one at a time (session_ended) and limited.",
+            "guidance": "Use session_armor.adapters.django.registry.store.DatabaseSessionRegistry (add the app, run migrate). Connect forget_on_logout. Turning it on ends sessions established before it once. The store must be writable only by the application."
+          },
+          "SESSION_ARMOR_MAX_SESSIONS": {
+            "default": null,
+            "type": "integer, 1 to 1000, or None",
+            "effect": "The most live sessions one user may have. Needs SESSION_ARMOR_REGISTRY.",
+            "guidance": "Two sign-ins at the same moment can briefly leave a user one over the limit."
+          },
+          "SESSION_ARMOR_SESSION_LIMIT_ACTION": {
+            "default": "evict_oldest",
+            "type": "\"evict_oldest\" or \"refuse\"",
+            "effect": "At the limit: end the user's least recently used session, or refuse the new sign-in (session_limit_exceeded).",
+            "guidance": "evict_oldest suits most applications. With refuse, a user locked out of every device must wait for a session to time out."
+          },
+          "SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL": {
+            "default": 60,
+            "type": "integer seconds, 0 to 86400",
+            "effect": "How often a session's record has its last-seen time rewritten. 0 writes on every request.",
+            "guidance": "The registry is still read on every request; this only limits writes."
+          },
           "SESSION_ARMOR_AUDIT_PEPPER": {
             "default": "SECRET_KEY",
             "type": "string or bytes, at least 16 bytes",
@@ -402,6 +472,16 @@
             "logLevel": "WARNING",
             "meaning": "The session was established before the time get_sessions_valid_after(user) returned.",
             "fix": "Expected after a password change or compromise report. Call establish() to keep the session that made the change."
+          },
+          "session_ended": {
+            "logLevel": "WARNING",
+            "meaning": "SESSION_ARMOR_REGISTRY is set and the session has no record: it was ended from another session, by an administrator or by the session limit, or it was established before the registry was turned on.",
+            "fix": "Expected after end_session(), end_other_sessions(), end_all_sessions(), a deleted record, or an eviction. The user signs in again."
+          },
+          "session_limit_exceeded": {
+            "logLevel": "WARNING",
+            "meaning": "SESSION_ARMOR_SESSION_LIMIT_ACTION is refuse and the user already has SESSION_ARMOR_MAX_SESSIONS sessions.",
+            "fix": "The user ends another session or waits for one to time out. Use evict_oldest to end the least recently used session instead."
           },
           "partial_security_state": {
             "logLevel": "WARNING",
@@ -487,8 +567,8 @@
           },
           "session_armor.W014": {
             "level": "warning (deploy)",
-            "meaning": "Sessions are stored in signed cookies and get_sessions_valid_after() is not overridden, so a copied cookie works until it times out.",
-            "fix": "Use a server-side backend or implement get_sessions_valid_after() (recipe revoke_sessions)."
+            "meaning": "Sessions are stored in signed cookies, there is no session registry and get_sessions_valid_after() is not overridden, so a copied cookie works until it times out.",
+            "fix": "Use a server-side backend, set SESSION_ARMOR_REGISTRY with forget_on_logout (recipe list_and_end_sessions), or implement get_sessions_valid_after() (recipe revoke_sessions)."
           },
           "session_armor.W015": {
             "level": "warning (deploy)",
@@ -504,6 +584,11 @@
             "level": "warning (deploy)",
             "meaning": "SESSION_ARMOR_REQUIRE_BINDING is False.",
             "fix": "Set it to True and keep at least one binding factor."
+          },
+          "session_armor.W018": {
+            "level": "warning (deploy)",
+            "meaning": "SESSION_ARMOR_REGISTRY is an in-memory registry: records are per process and lost on restart, which ends every session.",
+            "fix": "Use session_armor.adapters.django.registry.store.DatabaseSessionRegistry or a registry over a shared store."
           }
         },
         "quantum-readiness": {

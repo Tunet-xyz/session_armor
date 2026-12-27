@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import json
@@ -14,10 +15,25 @@ from django.conf import settings
 from django.http.response import HttpResponseBase
 from django.shortcuts import redirect
 from django.utils.functional import Promise
+from django.utils.module_loading import import_string
 
-from ..._primitives import _frame, _stored_timestamp, _subkey
+from ..._primitives import (
+    _frame,
+    _stored_timestamp,
+    _subkey,
+    binding_address,
+    validate_binding_prefixes,
+)
 from ...assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
 from ...exceptions import SessionConfigurationError
+from ...registry import (
+    LIMIT_EVICT_OLDEST,
+    SessionLedger,
+    SessionLimitExceeded,
+    SessionRecord,
+    SessionRegistry,
+    validate_limit,
+)
 from .utils import (
     _audit_sealer,
     _secret_bytes,
@@ -33,6 +49,11 @@ _STATE_VERSION = 1
 logger = logging.getLogger("session_armor.session")
 _PREFIX = "_sa_"
 _TIMEOUT_REASONS = frozenset({"absolute_timeout", "idle_timeout"})
+# Violations found after the state's integrity was verified. The session is
+# over for every copy of it, so its registry record is removed too.
+_RECORD_ENDING_REASONS = frozenset(
+    {"session_revoked", "absolute_timeout", "idle_timeout", "fingerprint_mismatch", "claim_drift"}
+)
 # Bound in place of an absent or empty User-Agent. A valid header value cannot
 # contain NUL, so a session started with a User-Agent never matches one without.
 _NO_USER_AGENT = "\x00absent"
@@ -65,6 +86,87 @@ def _boolean(name: str, default: bool) -> bool:
     if not isinstance(value, bool):
         raise SessionConfigurationError(f"{name} must be a boolean.")
     return value
+
+
+def _binding_prefixes() -> tuple[int, int]:
+    ipv4 = getattr(settings, "SESSION_ARMOR_BIND_IPV4_PREFIX", 32)
+    ipv6 = getattr(settings, "SESSION_ARMOR_BIND_IPV6_PREFIX", 128)
+    try:
+        validate_binding_prefixes(ipv4, ipv6)
+    except ValueError as error:
+        raise SessionConfigurationError(
+            f"SESSION_ARMOR_BIND_IPV4_PREFIX / SESSION_ARMOR_BIND_IPV6_PREFIX: {error}"
+        ) from None
+    return ipv4, ipv6
+
+
+@functools.lru_cache(maxsize=8)
+def _registry_from_path(path: str) -> SessionRegistry:
+    # One instance per dotted path for the life of the process: an in-memory
+    # registry must not be rebuilt for every request.
+    try:
+        target = import_string(path)
+    except ImportError as error:
+        raise SessionConfigurationError(
+            "SESSION_ARMOR_REGISTRY could not be imported."
+        ) from error
+    try:
+        registry = target() if isinstance(target, type) else target
+    except Exception as error:
+        raise SessionConfigurationError(
+            "SESSION_ARMOR_REGISTRY names a class that could not be created without arguments."
+        ) from error
+    if not isinstance(registry, SessionRegistry):
+        raise SessionConfigurationError(
+            "SESSION_ARMOR_REGISTRY must name a session registry or a class of one."
+        )
+    return registry
+
+
+def _registry_settings() -> tuple[object, int | None, str, int]:
+    """Read and validate the registry settings without importing the registry."""
+
+    configured = getattr(settings, "SESSION_ARMOR_REGISTRY", None)
+    max_sessions = getattr(settings, "SESSION_ARMOR_MAX_SESSIONS", None)
+    action = getattr(settings, "SESSION_ARMOR_SESSION_LIMIT_ACTION", LIMIT_EVICT_OLDEST)
+    touch_interval = getattr(settings, "SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL", 60)
+    try:
+        validate_limit(max_sessions, action, touch_interval)
+    except SessionConfigurationError as error:
+        raise SessionConfigurationError(
+            "SESSION_ARMOR_MAX_SESSIONS, SESSION_ARMOR_SESSION_LIMIT_ACTION or "
+            f"SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL is invalid: {error}"
+        ) from None
+    if configured is None and max_sessions is not None:
+        raise SessionConfigurationError(
+            "SESSION_ARMOR_MAX_SESSIONS requires SESSION_ARMOR_REGISTRY."
+        )
+    if isinstance(configured, str) and not configured:
+        raise SessionConfigurationError("SESSION_ARMOR_REGISTRY must not be an empty string.")
+    if configured is not None and not isinstance(configured, str | SessionRegistry):
+        raise SessionConfigurationError(
+            "SESSION_ARMOR_REGISTRY must be a dotted path or a session registry."
+        )
+    return configured, max_sessions, action, touch_interval
+
+
+def _session_ledger() -> SessionLedger | None:
+    """The registry rules from settings, or ``None`` when no registry is configured."""
+
+    configured, max_sessions, action, touch_interval = _registry_settings()
+    if configured is None:
+        return None
+    registry = _registry_from_path(configured) if isinstance(configured, str) else configured
+    if not isinstance(registry, SessionRegistry):  # pragma: no cover - validated above
+        raise SessionConfigurationError("SESSION_ARMOR_REGISTRY is not a session registry.")
+    return SessionLedger(
+        registry,
+        absolute_timeout=_seconds("SESSION_ARMOR_ABSOLUTE_TIMEOUT", 28_800),
+        idle_timeout=_seconds("SESSION_ARMOR_IDLE_TIMEOUT", 1_800),
+        max_sessions=max_sessions,
+        limit_action=action,
+        touch_interval=touch_interval,
+    )
 
 
 def _key() -> bytes:
@@ -158,6 +260,8 @@ class SessionSecurityMiddleware:
             # malformed value would replace the violation's termination with a
             # configuration error. Validate them with the other settings.
             _fallback_keys()
+            _binding_prefixes()
+            _session_ledger()
             resolution = (
                 _seconds("SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", 0, allow_zero=True)
                 if self.last_active_resolution is None
@@ -182,7 +286,10 @@ class SessionSecurityMiddleware:
                     # instead of being bound to whichever client presents it.
                     violation = "session_not_established"
                 else:
-                    self._init_session(request, now)
+                    try:
+                        self._init_session(request, now)
+                    except SessionLimitExceeded:
+                        violation = "session_limit_exceeded"
 
             if violation is None:
                 violation = self._validate_state(
@@ -285,6 +392,146 @@ class SessionSecurityMiddleware:
 
     def on_session_init(self, request) -> None:
         return None
+
+    def get_client_label(self, request) -> str:
+        """A short description of the client for its session record.
+
+        Shown to the user on an "active sessions" page. The default is the
+        User-Agent header; it is sanitised and cut to 200 characters when it
+        is stored. Used only with ``SESSION_ARMOR_REGISTRY``.
+        """
+
+        return request.META.get("HTTP_USER_AGENT", "") or ""
+
+    # -- session records (SESSION_ARMOR_REGISTRY) ----------------------------
+
+    def session_identifier(self, request, user=None) -> str | None:
+        """The identifier of this request's session, as evidence and records name it.
+
+        ``None`` when the session holds no usable state. The value is not
+        verified here: use it to mark "this session" in a list, not to trust.
+        """
+
+        subject = self.get_subject_identifier(request.user if user is None else user)
+        nonce = request.session.get("_sa_nonce")
+        if not subject or not isinstance(nonce, str) or len(nonce) != 64:
+            return None
+        return _mac("session-armor:identifier:v1", (nonce, subject))
+
+    def list_sessions(self, user) -> tuple[SessionRecord, ...]:
+        """The user's live sessions, most recently seen first."""
+
+        return self._ledger().live(self._subject(user), time.time())
+
+    def end_session(self, user, session_identifier: str) -> bool:
+        """End one of ``user``'s sessions. Returns whether it existed.
+
+        Pass the signed-in user, never one named by the request, so a user can
+        only end their own sessions. The session's next request is refused
+        with ``session_ended``.
+        """
+
+        subject = self._subject(user)
+        ended = self._ledger().end(subject, session_identifier)
+        if ended:
+            self._audit_ended(subject, session_identifier, "ended_on_request")
+        return ended
+
+    def end_other_sessions(self, request, user=None) -> int:
+        """End every session of the request's user except this one."""
+
+        owner = request.user if user is None else user
+        keep = self.session_identifier(request, owner)
+        if keep is None:
+            raise ValueError("This request has no established session to keep.")
+        return self._end_all(self._subject(owner), keep)
+
+    def end_all_sessions(self, user) -> int:
+        """End every session of ``user``: for an administrator or a password change."""
+
+        return self._end_all(self._subject(user), None)
+
+    @classmethod
+    def forget_on_logout(cls, sender=None, *, request=None, user=None, **kwargs) -> None:
+        """Signal receiver that removes the session's record at logout.
+
+        Connect it once, next to :meth:`establish_on_login`::
+
+            user_logged_out.connect(MySessionSecurity.forget_on_logout)
+
+        Without it the record of a signed-out session stays listed until it
+        idles out. It never fails a logout: a problem is logged.
+        """
+
+        del sender, kwargs
+        if request is None or user is None or not hasattr(request, "session"):
+            return
+        try:
+            self = cls(lambda _request: HttpResponseBase())
+            if _session_ledger() is not None:
+                self._forget(request, user)
+        except SessionConfigurationError:
+            raise
+        except Exception:
+            logger.warning("SessionArmor could not remove a session record", exc_info=True)
+
+    def _ledger(self) -> SessionLedger:
+        ledger = _session_ledger()
+        if ledger is None:
+            raise SessionConfigurationError("SESSION_ARMOR_REGISTRY is not configured.")
+        return ledger
+
+    def _subject(self, user) -> str:
+        subject = self.get_subject_identifier(user)
+        if not subject:
+            raise ValueError("The user has no subject identifier.")
+        return subject
+
+    def _end_all(self, subject: str, keep: str | None) -> int:
+        ended = self._ledger().end_all(subject, keep=keep)
+        if ended:
+            self._audit_ended(subject, None, "ended_on_request", count=ended)
+        return ended
+
+    def _forget(self, request, user) -> None:
+        """Remove the record of a session that is ending. A registry failure
+        is logged, not raised: the record then lingers until it expires."""
+
+        try:
+            ledger = _session_ledger()
+            identifier = self.session_identifier(request, user)
+            if ledger is not None and identifier is not None:
+                ledger.end(self.get_subject_identifier(user), identifier)
+        except SessionConfigurationError:
+            raise
+        except Exception:
+            logger.warning("SessionArmor could not remove a session record", exc_info=True)
+
+    def _register(self, request, user, now: float) -> None:
+        ledger = _session_ledger()
+        if ledger is None:
+            return
+        subject = self.get_subject_identifier(user)
+        ip = get_client_ip(request)
+        label = self.get_client_label(request)
+        record = SessionRecord(
+            subject=subject,
+            session_identifier=_mac(
+                "session-armor:identifier:v1", (request.session["_sa_nonce"], subject)
+            ),
+            established_at=now,
+            last_seen_at=now,
+            ip_hash=hash_ip(ip, length=32) if ip else None,
+            client_label=label if isinstance(label, str) else "",
+        )
+        try:
+            evicted = ledger.register(record, now)
+        except BaseException:
+            # A session that is not registered must not stay bound.
+            self.discard_state(request.session)
+            raise
+        for old in evicted:
+            self._audit_ended(old.subject, old.session_identifier, "session_limit")
 
     @staticmethod
     def has_state(session) -> bool:
@@ -410,10 +657,14 @@ class SessionSecurityMiddleware:
             # The record adds no request path, header or claim value of its own.
             logger.warning("SessionArmor could not establish the session at login", exc_info=True)
 
-    def _factor_items(self, request) -> tuple[tuple[str, str], ...]:
+    def _factor_items(self, request, *, exact: bool = False) -> tuple[tuple[str, str], ...]:
         factors = self.get_fingerprint_factors(request)
         if not isinstance(factors, Mapping):
             raise TypeError("get_fingerprint_factors() must return a mapping.")
+        ipv4, ipv6 = _binding_prefixes()
+        if not exact and (ipv4, ipv6) != (32, 128) and isinstance(factors.get("ip"), str):
+            # Bind to the client's network instead of its exact address.
+            factors = {**factors, "ip": binding_address(factors["ip"], ipv4, ipv6)}
         if len(factors) > MAX_BINDING_FACTORS:
             raise ValueError("too many fingerprint factors.")
         items: list[tuple[str, str]] = []
@@ -433,8 +684,9 @@ class SessionSecurityMiddleware:
             )
         return tuple(items)
 
-    def _binding_mac(self, request, *, key: bytes | None = None) -> str:
-        flattened = tuple(part for pair in self._factor_items(request) for part in pair)
+    def _binding_mac(self, request, *, key: bytes | None = None, exact: bool = False) -> str:
+        items = self._factor_items(request, exact=exact)
+        flattened = tuple(part for pair in items for part in pair)
         return _mac("session-armor:binding:v1", flattened, key=key)
 
     def _claims_mac(self, user, *, key: bytes | None = None) -> str:
@@ -458,6 +710,10 @@ class SessionSecurityMiddleware:
 
     def _init_session(self, request, now: float, *, user=None) -> None:
         subject = request.user if user is None else user
+        if _session_ledger() is not None:
+            # Establishing again replaces the session: its old record goes too,
+            # so the same session is never counted twice against the limit.
+            self._forget(request, subject)
         request.session.cycle_key()
         self.discard_state(request.session)
         request.session.update(
@@ -471,6 +727,7 @@ class SessionSecurityMiddleware:
             }
         )
         request.session["_sa_state_mac"] = self._state_mac(request, user=subject)
+        self._register(request, subject, now)
         self.on_session_init(request)
 
     def _validate_state(
@@ -526,6 +783,14 @@ class SessionSecurityMiddleware:
         if now - seen > idle_timeout:
             return "idle_timeout"
         binding = _verified_with(lambda key: self._binding_mac(request, key=key), stored_binding)
+        if binding is None and _binding_prefixes() != (32, 128):
+            # State bound before the prefix was shortened names the exact
+            # address. That is the stricter match, so accept it and re-sign
+            # below with the network.
+            exact = _verified_with(
+                lambda key: self._binding_mac(request, key=key, exact=True), stored_binding
+            )
+            binding = None if exact is None else False
         if binding is None:
             return "fingerprint_mismatch"
         claims_user = request.user if user is None else user
@@ -544,6 +809,13 @@ class SessionSecurityMiddleware:
             if not claims:
                 request.session["_sa_claims_mac"] = self._claims_mac(claims_user)
             request.session["_sa_state_mac"] = self._state_mac(request, user=user)
+        ledger = _session_ledger()
+        if ledger is not None:
+            subject = self.get_subject_identifier(claims_user)
+            identifier = _mac("session-armor:identifier:v1", (nonce, subject))
+            if not ledger.check(subject, identifier, now):
+                # Ended from another session, by an administrator, or by the limit.
+                return "session_ended"
         return None
 
     def _assurance(
@@ -592,6 +864,12 @@ class SessionSecurityMiddleware:
                 login_url = candidate
         except Exception:
             logger.exception("SessionArmor login URL hook failed")
+        if reason in _RECORD_ENDING_REASONS and user is not None:
+            try:
+                self._forget(request, user)
+            except SessionConfigurationError:
+                # Reported by the next request; this one still ends the session.
+                logger.warning("SessionArmor could not remove a session record", exc_info=True)
         try:
             request.session.flush()
         except Exception as error:
@@ -642,6 +920,33 @@ class SessionSecurityMiddleware:
             audit.critical(
                 "Security audit failed while recording a session termination", exc_info=True
             )
+
+    def _audit_ended(
+        self, subject: str, session_identifier: str | None, reason: str, *, count: int = 1
+    ) -> None:
+        """Record sessions ended through the registry: by the user, an
+        administrator or the session limit. ``sid`` is a prefix of the session
+        identifier, enough to match evidence without being the whole value."""
+
+        audit = logging.getLogger(self.audit_logger_name)
+        try:
+            entry: Mapping[str, object] = {
+                "event": "session.ended",
+                "reason": reason,
+                "uid": sanitize_for_log(subject, max_length=500) or None,
+                "sid": None if session_identifier is None else session_identifier[:16],
+                "count": count,
+            }
+            sealer = _audit_sealer()
+            if sealer is not None:
+                if not audit.isEnabledFor(logging.INFO):
+                    # A dropped line must not use an event number.
+                    return
+                entry = sealer.seal(entry)
+            message = json.dumps(entry, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+            audit.info("%s %s", "AUDIT", message)
+        except Exception:
+            audit.critical("Security audit failed while recording an ended session", exc_info=True)
 
     def _is_exempt(self, request) -> bool:
         # Match the path Django routes on. request.path also carries SCRIPT_NAME,

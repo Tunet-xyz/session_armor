@@ -1,0 +1,303 @@
+"""A record of each live session, so one session can be listed, limited or ended.
+
+Session state lives with the client's session and says nothing about a user's
+*other* sessions. A :class:`SessionRegistry` keeps one small record per
+established session, on the server. With it the engine can
+
+* refuse a session whose record is gone, which is how one session is ended
+  without signing the user out everywhere;
+* list a user's sessions, for an "active sessions" page;
+* limit how many sessions a user has at once.
+
+A record holds no secret: the session identifier is a keyed digest that cannot
+be turned back into a session, and the client address is stored only as a keyed
+hash. The registry is nevertheless security state. Whoever can delete a record
+ends a session, and whoever can add one can keep an ended session alive, so it
+belongs where only the application can write.
+"""
+
+from __future__ import annotations
+
+import math
+import threading
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import Protocol, runtime_checkable
+
+from ._primitives import sanitize_for_log
+from .exceptions import SessionArmorError, SessionConfigurationError
+
+#: The longest client label a record keeps.
+MAX_CLIENT_LABEL = 200
+#: The most sessions ``max_sessions`` may allow, and the most a registry is
+#: asked to return for one subject.
+MAX_SESSIONS_PER_SUBJECT = 1_000
+
+LIMIT_EVICT_OLDEST = "evict_oldest"
+LIMIT_REFUSE = "refuse"
+_LIMIT_ACTIONS = frozenset({LIMIT_EVICT_OLDEST, LIMIT_REFUSE})
+
+
+class SessionLimitExceeded(SessionArmorError):
+    """The subject already has ``max_sessions`` sessions and the limit refuses more."""
+
+
+def _text(value: object, name: str, limit: int) -> str:
+    if not isinstance(value, str) or not value or len(value) > limit:
+        raise ValueError(f"{name} must be a non-empty string of at most {limit} characters.")
+    return value
+
+
+def _time(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"{name} must be a number.")
+    result = float(value)
+    if not math.isfinite(result) or result < 0:
+        raise ValueError(f"{name} must be a finite non-negative timestamp.")
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class SessionRecord:
+    """One live session, as the registry stores it.
+
+    ``session_identifier`` is the value SessionArmor's evidence reports for the
+    session. ``last_seen_at`` is approximate: it is refreshed at most once per
+    ``registry_touch_interval``. ``ip_hash`` is the keyed pseudonym audit
+    events use, never the address. ``client_label`` is a short description for
+    the user ("which device is this?"), by default the sanitised User-Agent.
+    """
+
+    subject: str
+    session_identifier: str
+    established_at: float
+    last_seen_at: float
+    ip_hash: str | None = None
+    client_label: str = ""
+
+    def __post_init__(self) -> None:
+        _text(self.subject, "subject", 512)
+        _text(self.session_identifier, "session_identifier", 512)
+        object.__setattr__(self, "established_at", _time(self.established_at, "established_at"))
+        object.__setattr__(self, "last_seen_at", _time(self.last_seen_at, "last_seen_at"))
+        if self.last_seen_at < self.established_at:
+            raise ValueError("last_seen_at must not be earlier than established_at.")
+        if self.ip_hash is not None:
+            _text(self.ip_hash, "ip_hash", 128)
+        if not isinstance(self.client_label, str):
+            raise TypeError("client_label must be a string.")
+        object.__setattr__(
+            self, "client_label", sanitize_for_log(self.client_label, max_length=MAX_CLIENT_LABEL)
+        )
+
+
+@runtime_checkable
+class SessionRegistry(Protocol):
+    """Where session records are kept. Implement it over your own store.
+
+    Every method is called on the request path, so each should be one indexed
+    read or write. A method that raises fails the request closed.
+    """
+
+    def add(self, record: SessionRecord) -> None:
+        """Store a new record, replacing one with the same subject and identifier."""
+
+    def get(self, subject: str, session_identifier: str) -> SessionRecord | None:
+        """Return the record, or ``None`` when the session was ended or never registered."""
+
+    def touch(self, subject: str, session_identifier: str, seen_at: float) -> None:
+        """Set ``last_seen_at`` of an existing record. Never create one."""
+
+    def remove(self, subject: str, session_identifier: str) -> bool:
+        """Delete the record. Return whether there was one."""
+
+    def records(self, subject: str) -> Sequence[SessionRecord]:
+        """Return every record of ``subject``, in any order."""
+
+
+class InMemorySessionRegistry:
+    """A registry held in this process: for tests and single-process applications.
+
+    Records are lost on restart, which ends every session, and are not shared
+    between worker processes. Use a database- or cache-backed registry in
+    production.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._records: dict[str, dict[str, SessionRecord]] = {}
+
+    def add(self, record: SessionRecord) -> None:
+        if not isinstance(record, SessionRecord):
+            raise TypeError("record must be a SessionRecord.")
+        with self._lock:
+            self._records.setdefault(record.subject, {})[record.session_identifier] = record
+
+    def get(self, subject: str, session_identifier: str) -> SessionRecord | None:
+        with self._lock:
+            return self._records.get(subject, {}).get(session_identifier)
+
+    def touch(self, subject: str, session_identifier: str, seen_at: float) -> None:
+        with self._lock:
+            records = self._records.get(subject, {})
+            record = records.get(session_identifier)
+            if record is not None and seen_at > record.last_seen_at:
+                records[session_identifier] = replace(record, last_seen_at=seen_at)
+
+    def remove(self, subject: str, session_identifier: str) -> bool:
+        with self._lock:
+            records = self._records.get(subject)
+            if records is None or session_identifier not in records:
+                return False
+            del records[session_identifier]
+            if not records:
+                del self._records[subject]
+            return True
+
+    def records(self, subject: str) -> Sequence[SessionRecord]:
+        with self._lock:
+            return tuple(self._records.get(subject, {}).values())
+
+
+def validate_limit(max_sessions: object, action: object, touch_interval: object) -> None:
+    """Check the session-limit options. Raises :class:`SessionConfigurationError`."""
+
+    if max_sessions is not None and (
+        isinstance(max_sessions, bool)
+        or not isinstance(max_sessions, int)
+        or not 1 <= max_sessions <= MAX_SESSIONS_PER_SUBJECT
+    ):
+        raise SessionConfigurationError(
+            f"max_sessions must be None or an integer from 1 to {MAX_SESSIONS_PER_SUBJECT}."
+        )
+    if action not in _LIMIT_ACTIONS:
+        raise SessionConfigurationError(
+            'session_limit_action must be "evict_oldest" or "refuse".'
+        )
+    if (
+        isinstance(touch_interval, bool)
+        or not isinstance(touch_interval, int)
+        or not 0 <= touch_interval <= 86_400
+    ):
+        raise SessionConfigurationError(
+            "registry_touch_interval must be an integer from 0 to 86400 seconds."
+        )
+
+
+class SessionLedger:
+    """The rules the engine applies to a registry. Shared by every adapter.
+
+    ``absolute_timeout`` and ``idle_timeout`` are the session's own limits: a
+    record past either describes a session that can no longer be used, so it
+    is not counted, not listed, and removed when it is met.
+    """
+
+    def __init__(
+        self,
+        registry: SessionRegistry,
+        *,
+        absolute_timeout: int,
+        idle_timeout: int,
+        max_sessions: int | None = None,
+        limit_action: str = LIMIT_EVICT_OLDEST,
+        touch_interval: int = 60,
+    ) -> None:
+        if not isinstance(registry, SessionRegistry):
+            raise SessionConfigurationError(
+                "The session registry must provide add, get, touch, remove and records."
+            )
+        validate_limit(max_sessions, limit_action, touch_interval)
+        self.registry = registry
+        self._absolute_timeout = absolute_timeout
+        self._idle_timeout = idle_timeout
+        self._max_sessions = max_sessions
+        self._limit_action = limit_action
+        self._touch_interval = touch_interval
+
+    def _expired(self, record: SessionRecord, now: float) -> bool:
+        # last_seen_at trails real activity by up to touch_interval, so only a
+        # record idle for longer than both together is certainly dead.
+        return (
+            now - record.established_at > self._absolute_timeout
+            or now - record.last_seen_at > self._idle_timeout + self._touch_interval
+        )
+
+    def _records(self, subject: str) -> list[SessionRecord]:
+        records = list(self.registry.records(subject))
+        if len(records) > MAX_SESSIONS_PER_SUBJECT * 2 or not all(
+            isinstance(record, SessionRecord) and record.subject == subject for record in records
+        ):
+            raise TypeError("The session registry returned invalid records.")
+        return records
+
+    def live(self, subject: str, now: float) -> tuple[SessionRecord, ...]:
+        """The subject's usable sessions, most recently seen first. Removes dead records."""
+
+        live = []
+        for record in self._records(subject):
+            if self._expired(record, now):
+                self.registry.remove(subject, record.session_identifier)
+            else:
+                live.append(record)
+        live.sort(key=lambda record: (record.last_seen_at, record.established_at), reverse=True)
+        return tuple(live)
+
+    def register(self, record: SessionRecord, now: float) -> tuple[SessionRecord, ...]:
+        """Record a newly established session and apply the limit.
+
+        Returns the sessions that were ended to make room. Raises
+        :class:`SessionLimitExceeded`, having stored nothing, when the limit
+        refuses the session. Two sign-ins at the same moment can each see room
+        and leave the subject one over the limit until the next sign-in; a
+        registry that needs an exact limit must enforce it in its store.
+        """
+
+        evicted: list[SessionRecord] = []
+        if self._max_sessions is not None:
+            others = [
+                other
+                for other in self.live(record.subject, now)
+                if other.session_identifier != record.session_identifier
+            ]
+            excess = len(others) + 1 - self._max_sessions
+            if excess > 0:
+                if self._limit_action == LIMIT_REFUSE:
+                    raise SessionLimitExceeded("The subject has too many sessions.")
+                # ``others`` is most recently seen first: end the stalest.
+                evicted = others[-excess:]
+        self.registry.add(record)
+        for old in evicted:
+            self.registry.remove(old.subject, old.session_identifier)
+        return tuple(evicted)
+
+    def check(self, subject: str, session_identifier: str, now: float) -> bool:
+        """Whether the session is still registered. Refreshes ``last_seen_at`` when stale."""
+
+        record = self.registry.get(subject, session_identifier)
+        if record is None:
+            return False
+        if (
+            not isinstance(record, SessionRecord)
+            or record.subject != subject
+            or record.session_identifier != session_identifier
+        ):
+            raise TypeError("The session registry returned an invalid record.")
+        if now - record.last_seen_at >= self._touch_interval and now > record.last_seen_at:
+            self.registry.touch(subject, session_identifier, now)
+        return True
+
+    def end(self, subject: str, session_identifier: str) -> bool:
+        """End one session. Its next request is refused with ``session_ended``."""
+
+        return bool(self.registry.remove(subject, session_identifier))
+
+    def end_all(self, subject: str, *, keep: str | None = None) -> int:
+        """End every session of the subject except ``keep``. Returns how many ended."""
+
+        ended = 0
+        for record in self._records(subject):
+            if record.session_identifier != keep and self.registry.remove(
+                subject, record.session_identifier
+            ):
+                ended += 1
+        return ended

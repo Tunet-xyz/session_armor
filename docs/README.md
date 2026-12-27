@@ -10,6 +10,7 @@ audit customization. These documents go further.
 | [Notes example](../examples/notes/README.md) | A runnable Django project that uses SessionArmor and AccessGate together, with a ten-minute walkthrough |
 | [Security model](security-model.md) | What SessionArmor mitigates, deployment assumptions, limitations, defaults, and the rollout checklist |
 | [FastAPI, Starlette, Flask and other frameworks](frameworks.md) | The framework-neutral `SessionGuard` engine, its options, the Starlette and Flask adapters, WebSockets, proxies, and cookie sessions |
+| [Session records, session limits and network binding](sessions.md) | Listing and ending a user's sessions, limiting concurrent sessions, the database registry, writing your own store, and binding to a network for IPv6 clients |
 | [Testing](testing.md) | Building real evidence in tests with `session_armor.testing` |
 | [AccessGate integration](access-gate-integration.md) | Passing session-assurance evidence to AccessGate, long requests, schema compatibility, and testing |
 | [MCP server](../mcp/README.md) | The local stdio server: settings review, reference tables, recipes, limits, and boundaries |

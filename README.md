@@ -29,6 +29,12 @@ framework-neutral engine, with adapters for FastAPI, Starlette and Flask; see
 `session_armor.testing` builds real evidence for your tests; see
 [Testing](https://github.com/Tunet-xyz/session_armor/blob/main/docs/testing.md).
 
+In 1.3 or later, a session registry lets users see and end their sessions,
+lets an administrator end any session, and limits how many a user has at once;
+and a session can be bound to the client's network instead of its exact
+address, for IPv6 devices that change address. Both are off by default; see
+[Session records, session limits and network binding](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md).
+
 New here? The [notes example](https://github.com/Tunet-xyz/session_armor/tree/main/examples/notes)
 is a small Django project that uses SessionArmor and AccessGate together, with a
 ten-minute walkthrough.
@@ -121,6 +127,14 @@ SESSION_ARMOR_AUDIT_PEPPER = SECRET_KEY
 # Forwarded headers are ignored at depth 0; a non-zero depth also needs CIDRs.
 SESSION_ARMOR_TRUSTED_PROXY_DEPTH = 0
 SESSION_ARMOR_TRUSTED_PROXY_CIDRS = ()
+
+# 1.3 or later (docs/sessions.md)
+SESSION_ARMOR_BIND_IPV4_PREFIX = 32   # 24 to 32; 32 binds the exact address
+SESSION_ARMOR_BIND_IPV6_PREFIX = 128  # 48 to 128; 64 binds the client's /64
+SESSION_ARMOR_REGISTRY = None         # a session registry: list and end sessions
+SESSION_ARMOR_MAX_SESSIONS = None     # sessions a user may have at once
+SESSION_ARMOR_SESSION_LIMIT_ACTION = "evict_oldest"  # or "refuse"
+SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL = 60
 ```
 
 > **Note on audit IP hashing.** Audit logs pseudonymize the client IP with a
@@ -464,7 +478,8 @@ reason is logged at `WARNING` with the `AUDIT_DENIED` prefix:
 `fingerprint_mismatch`, `claim_drift`, `state_integrity_failure`,
 `session_evaluation_error`, `session_not_established` (only with
 `SESSION_ARMOR_REQUIRE_ESTABLISH`), `session_revoked` (only with
-`get_sessions_valid_after()`), and the four reasons for incomplete,
+`get_sessions_valid_after()`), `session_ended` and `session_limit_exceeded`
+(only with `SESSION_ARMOR_REGISTRY`), and the four reasons for incomplete,
 unsupported, malformed, or future-dated session state (`partial_security_state`,
 `unsupported_security_state`, `invalid_security_state`, and
 `future_security_state`). State is verified before its timestamps are read, so
@@ -581,7 +596,7 @@ repository provides. The controls map to these references:
 
 - [Documentation index](https://github.com/Tunet-xyz/session_armor/blob/main/docs/README.md): guides, security
   documents, and the release procedure.
-- Guides: [security model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/security-model.md), [FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/session_armor/blob/main/docs/frameworks.md), [testing](https://github.com/Tunet-xyz/session_armor/blob/main/docs/testing.md), [AccessGate integration](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md), [MCP server](https://github.com/Tunet-xyz/session_armor/blob/main/mcp/README.md).
+- Guides: [security model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/security-model.md), [FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/session_armor/blob/main/docs/frameworks.md), [session records, limits and network binding](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md), [testing](https://github.com/Tunet-xyz/session_armor/blob/main/docs/testing.md), [AccessGate integration](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md), [MCP server](https://github.com/Tunet-xyz/session_armor/blob/main/mcp/README.md).
 - Security: [security policy](https://github.com/Tunet-xyz/session_armor/blob/main/SECURITY.md),
   [threat model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/THREAT_MODEL.md),
   [security assurance](https://github.com/Tunet-xyz/session_armor/blob/main/docs/SECURITY_ASSURANCE.md),

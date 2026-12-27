@@ -192,7 +192,7 @@ def test_settings_the_package_does_not_read_are_refused(settings: Any, unknown: 
 
 
 def test_every_setting_the_package_reads_can_be_reviewed() -> None:
-    settings = dict.fromkeys(re.findall(r'"(SESSION_ARMOR_[A-Z_]+)"', SOURCE), None)
+    settings = dict.fromkeys(re.findall(r'"(SESSION_ARMOR_[A-Z0-9_]+)"', SOURCE), None)
 
     result = review({**settings, **dict.fromkeys(mcp_server.DJANGO_REVIEW_SETTINGS, None)})
 
@@ -314,14 +314,14 @@ def test_the_reference_topics_match_the_tool_schema_and_the_resource() -> None:
 
 
 def test_the_settings_reference_covers_exactly_the_settings_the_package_reads() -> None:
-    assert set(REFERENCE["settings"]) == set(re.findall(r'"(SESSION_ARMOR_[A-Z_]+)"', SOURCE))
+    assert set(REFERENCE["settings"]) == set(re.findall(r'"(SESSION_ARMOR_[A-Z0-9_]+)"', SOURCE))
     for name, entry in REFERENCE["settings"].items():
         assert set(entry) == {"default", "type", "effect", "guidance"}, name
 
 
 def test_documented_defaults_match_the_code() -> None:
     for name, default in re.findall(
-        r'_(?:seconds|boolean)\(\s*"(SESSION_ARMOR_[A-Z_]+)", ([0-9_]+|True|False)', SOURCE
+        r'_(?:seconds|boolean)\(\s*"(SESSION_ARMOR_[A-Z0-9_]+)", ([0-9_]+|True|False)', SOURCE
     ):
         expected = {"True": True, "False": False}.get(default, None)
         if expected is None:
@@ -459,3 +459,35 @@ def test_step_up_reference_matches_the_package() -> None:
     for reason in step_up.STEP_UP_REASONS:
         assert reason in REFERENCE["recipes"]["sudo_mode_view"]["code"]
     assert "session_armor.verify_audit" in public["commands"][0]
+
+
+def test_a_registry_named_in_a_review_is_never_imported() -> None:
+    import sys
+
+    module = "tests.registry_that_must_not_be_imported"
+    result = review(
+        {
+            **HARDENED,
+            "SESSION_ARMOR_REGISTRY": f"{module}.Registry",
+            "SESSION_ARMOR_MAX_SESSIONS": 3,
+        }
+    )
+
+    assert module not in sys.modules
+    assert result["isError"] is False and finding_ids(result) == []
+    assert any(
+        "SESSION_ARMOR_REGISTRY names a class, which was not imported" in note
+        for note in result["structuredContent"]["notes"]
+    )
+
+
+def test_a_review_still_checks_the_other_registry_settings() -> None:
+    limit_without_registry = review({**HARDENED, "SESSION_ARMOR_MAX_SESSIONS": 3})
+    bad_limit = review(
+        {**HARDENED, "SESSION_ARMOR_REGISTRY": "app.Registry", "SESSION_ARMOR_MAX_SESSIONS": 0}
+    )
+    bad_prefix = review({**HARDENED, "SESSION_ARMOR_BIND_IPV6_PREFIX": 8})
+    wrong_type = review({**HARDENED, "SESSION_ARMOR_REGISTRY": 5})
+
+    for result in (limit_without_registry, bad_limit, bad_prefix, wrong_type):
+        assert finding_ids(result) == ["session_armor.E001"]

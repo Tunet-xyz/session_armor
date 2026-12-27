@@ -37,7 +37,7 @@ def test_contract_lists_every_setting_the_package_reads() -> None:
     )
 
     assert set(public_apis["data"]["settings"]) == set(
-        re.findall(r'"(SESSION_ARMOR_[A-Z_]+)"', source)
+        re.findall(r'"(SESSION_ARMOR_[A-Z0-9_]+)"', source)
     )
 
 

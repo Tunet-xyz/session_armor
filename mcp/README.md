@@ -123,6 +123,9 @@ the package and passes the recipes' settings through `review_settings`.
 | `fastapi_sessions` | Session verification in FastAPI or Starlette: bind at login, verify every request, sudo mode |
 | `flask_sessions` | The same in Flask |
 | `test_with_real_evidence` | Tests that use real evidence from `session_armor.testing` |
+| `list_and_end_sessions` | A session registry in Django: an "active sessions" page, ending a session, and a session limit |
+| `session_records_any_framework` | The same with `SessionGuard`, for FastAPI, Flask or any other framework |
+| `ipv6_network_binding` | Binding to the client's network so IPv6 address changes do not sign users out |
 
 `settings` gives each setting's default, type, effect, and guidance;
 `termination-reasons` and `system-checks` give each reason's or check's meaning

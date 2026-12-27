@@ -218,3 +218,35 @@ def forwarded_client_ip(
         return ""
 
     return str(addresses[-depth - 1])
+
+
+def validate_binding_prefixes(ipv4: object, ipv6: object) -> None:
+    """Check the address-binding prefix lengths. Raises ``ValueError``.
+
+    The floors keep "bound to the client address" meaningful: a shorter prefix
+    would bind a session to a whole provider rather than to a network.
+    """
+
+    for value, name, low, high in ((ipv4, "IPv4", 24, 32), (ipv6, "IPv6", 48, 128)):
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            raise ValueError(
+                f"The {name} binding prefix must be an integer from {low} to {high}."
+            )
+
+
+def binding_address(address: str, ipv4_prefix: int, ipv6_prefix: int) -> str:
+    """Return what a session binds to for ``address``.
+
+    With full-length prefixes (the default) that is the address itself. With a
+    shorter prefix it is the address's network, such as ``2001:db8:1:2::/64``,
+    so a client that moves inside its network keeps its session. A value that
+    is not an address is returned unchanged.
+    """
+
+    parsed = _ip(address)
+    if parsed is None:
+        return address
+    prefix = ipv4_prefix if parsed.version == 4 else ipv6_prefix
+    if prefix == parsed.max_prefixlen:
+        return address
+    return str(ipaddress.ip_network((parsed, prefix), strict=False))

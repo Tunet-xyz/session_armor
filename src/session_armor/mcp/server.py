@@ -375,6 +375,28 @@ def _review_result(contract: Mapping[str, Any], arguments: dict[str, Any]) -> di
         else:
             values["MIDDLEWARE"] = list(ASSUMED_MIDDLEWARE)
             notes.append("MIDDLEWARE was not given, so middleware order was not reviewed.")
+        if isinstance(values.get("SESSION_ARMOR_REGISTRY"), str) and values[
+            "SESSION_ARMOR_REGISTRY"
+        ]:
+            # A dotted path would be imported by the checks. Review the other
+            # registry settings against a stand-in instead.
+            from ..registry import SessionRecord
+
+            class _StandInRegistry:
+                def add(self, record: SessionRecord) -> None: ...
+                def get(self, subject: str, session_identifier: str) -> None: ...
+                def touch(self, subject: str, session_identifier: str, seen_at: float) -> None: ...
+                def remove(self, subject: str, session_identifier: str) -> bool:
+                    return False
+
+                def records(self, subject: str) -> tuple[SessionRecord, ...]:
+                    return ()
+
+            values["SESSION_ARMOR_REGISTRY"] = _StandInRegistry()
+            notes.append(
+                "SESSION_ARMOR_REGISTRY names a class, which was not imported: whether it "
+                "exists and is a session registry was not reviewed."
+            )
         if not values.get("SECRET_KEY"):
             # Django refuses to run without one, so a project always has it.
             values["SECRET_KEY"] = PLACEHOLDER_KEY

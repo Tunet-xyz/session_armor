@@ -1,0 +1,91 @@
+"""List and end a user's sessions from a view. Needs ``SESSION_ARMOR_REGISTRY``.
+
+Every function takes the user from ``request.user``, never from the request's
+data, so a user reaches only their own sessions::
+
+    from session_armor.adapters.django import sessions
+
+    def my_sessions(request):
+        current = sessions.current_session_identifier(request)
+        return render(request, "sessions.html", {
+            "sessions": sessions.session_records(request),
+            "current": current,
+        })
+
+    @require_POST
+    def end_one(request, identifier):
+        sessions.end_session(request, identifier)
+        return redirect("my-sessions")
+
+Pass your subclass as ``middleware`` if ``MIDDLEWARE`` lists one.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from django.http.response import HttpResponseBase
+
+from ...registry import SessionRecord
+from .session import SessionSecurityMiddleware
+
+__all__ = [
+    "current_session_identifier",
+    "end_all_sessions",
+    "end_other_sessions",
+    "end_session",
+    "session_records",
+]
+
+_Middleware = type[SessionSecurityMiddleware]
+
+
+def _instance(middleware: _Middleware) -> SessionSecurityMiddleware:
+    if not (isinstance(middleware, type) and issubclass(middleware, SessionSecurityMiddleware)):
+        raise TypeError("middleware must be SessionSecurityMiddleware or a subclass.")
+    return middleware(lambda _request: HttpResponseBase())
+
+
+def session_records(
+    request: Any, *, middleware: _Middleware = SessionSecurityMiddleware
+) -> tuple[SessionRecord, ...]:
+    """The signed-in user's live sessions, most recently seen first."""
+
+    return _instance(middleware).list_sessions(request.user)
+
+
+def current_session_identifier(
+    request: Any, *, middleware: _Middleware = SessionSecurityMiddleware
+) -> str | None:
+    """The identifier of this request's session, to mark it in a list."""
+
+    return _instance(middleware).session_identifier(request)
+
+
+def end_session(
+    request: Any,
+    session_identifier: str,
+    *,
+    middleware: _Middleware = SessionSecurityMiddleware,
+) -> bool:
+    """End one of the signed-in user's sessions. Returns whether it existed.
+
+    An identifier of another user's session ends nothing and returns False.
+    """
+
+    return _instance(middleware).end_session(request.user, session_identifier)
+
+
+def end_other_sessions(
+    request: Any, *, middleware: _Middleware = SessionSecurityMiddleware
+) -> int:
+    """End every session of the signed-in user except this one. Returns how many."""
+
+    return _instance(middleware).end_other_sessions(request)
+
+
+def end_all_sessions(user: Any, *, middleware: _Middleware = SessionSecurityMiddleware) -> int:
+    """End every session of ``user``: for an administrator, or after a password
+    change. Follow it with ``establish()`` to keep the session that made the change."""
+
+    return _instance(middleware).end_all_sessions(user)

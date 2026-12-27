@@ -28,19 +28,34 @@ from ._primitives import (
     _secret_bytes,
     _stored_timestamp,
     _subkey,
+    binding_address,
     forwarded_client_ip,
     keyed_hash,
     sanitize_for_log,
+    validate_binding_prefixes,
 )
 from .assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
 from .audit_integrity import AuditSealer
 from .exceptions import SessionConfigurationError
+from .registry import (
+    LIMIT_EVICT_OLDEST,
+    SessionLedger,
+    SessionLimitExceeded,
+    SessionRecord,
+    SessionRegistry,
+    validate_limit,
+)
 
 logger = logging.getLogger("session_armor.session")
 
 _STATE_VERSION = 1
 _PREFIX = "_sa_"
 _TIMEOUT_REASONS = frozenset({"absolute_timeout", "idle_timeout"})
+# Violations found after the state's integrity was verified. The session is
+# over for every copy of it, so its registry record is removed too.
+_RECORD_ENDING_REASONS = frozenset(
+    {"session_revoked", "absolute_timeout", "idle_timeout", "fingerprint_mismatch", "claim_drift"}
+)
 # Bound in place of an absent or empty User-Agent. A valid header value cannot
 # contain NUL, so a session started with a User-Agent never matches one without.
 _NO_USER_AGENT = "\x00absent"
@@ -77,6 +92,15 @@ class SessionArmorConfig:
     accepted to verify existing state and never used to sign. The other
     options have the meaning and defaults of the ``SESSION_ARMOR_*`` Django
     settings of the same name.
+
+    ``bind_ipv4_prefix`` and ``bind_ipv6_prefix`` bind a session to the
+    client's network instead of its exact address; ``64`` for IPv6 keeps a
+    session when a device changes its address inside its network. The
+    defaults bind to the exact address.
+
+    ``max_sessions``, ``session_limit_action`` (``"evict_oldest"`` or
+    ``"refuse"``) and ``registry_touch_interval`` apply when the guard has a
+    session registry.
     """
 
     state_key: bytes | str
@@ -88,6 +112,8 @@ class SessionArmorConfig:
     require_establish: bool = False
     bind_ip: bool = True
     bind_user_agent: bool = True
+    bind_ipv4_prefix: int = 32
+    bind_ipv6_prefix: int = 128
     require_binding: bool = True
     detect_claim_drift: bool = True
     trusted_proxy_depth: int = 0
@@ -95,6 +121,9 @@ class SessionArmorConfig:
     audit_pepper: bytes | str | None = None
     audit_signing_key: bytes | str | None = None
     audit_logger_name: str = "security.audit"
+    max_sessions: int | None = None
+    session_limit_action: str = LIMIT_EVICT_OLDEST
+    registry_touch_interval: int = 60
 
     def __post_init__(self) -> None:
         _secret_bytes(self.state_key, "state_key")
@@ -149,6 +178,11 @@ class SessionArmorConfig:
             AuditSealer(self.audit_signing_key)
         if not isinstance(self.audit_logger_name, str) or not self.audit_logger_name:
             raise SessionConfigurationError("audit_logger_name must be a non-empty string.")
+        try:
+            validate_binding_prefixes(self.bind_ipv4_prefix, self.bind_ipv6_prefix)
+        except ValueError as error:
+            raise SessionConfigurationError(str(error)) from None
+        validate_limit(self.max_sessions, self.session_limit_action, self.registry_touch_interval)
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,11 +253,17 @@ class SessionGuard:
         config: SessionArmorConfig,
         *,
         sessions_valid_after: RevocationLookup | None = None,
+        registry: SessionRegistry | None = None,
+        client_label: Callable[[ClientContext], str] | None = None,
     ) -> None:
         if not isinstance(config, SessionArmorConfig):
             raise TypeError("config must be a SessionArmorConfig.")
         if sessions_valid_after is not None and not callable(sessions_valid_after):
             raise TypeError("sessions_valid_after must be callable.")
+        if client_label is not None and not callable(client_label):
+            raise TypeError("client_label must be callable.")
+        if registry is None and config.max_sessions is not None:
+            raise SessionConfigurationError("max_sessions requires a session registry.")
         self.config = config
         self._key = _secret_bytes(config.state_key, "state_key")
         self._fallbacks = tuple(
@@ -240,6 +280,22 @@ class SessionGuard:
             None if config.audit_signing_key is None else AuditSealer(config.audit_signing_key)
         )
         self._sessions_valid_after = sessions_valid_after
+        self._client_label = client_label
+        self._network_binding = config.bind_ip and (
+            config.bind_ipv4_prefix != 32 or config.bind_ipv6_prefix != 128
+        )
+        self._ledger = (
+            None
+            if registry is None
+            else SessionLedger(
+                registry,
+                absolute_timeout=config.absolute_timeout,
+                idle_timeout=config.idle_timeout,
+                max_sessions=config.max_sessions,
+                limit_action=config.session_limit_action,
+                touch_interval=config.registry_touch_interval,
+            )
+        )
 
     # -- public API ---------------------------------------------------------
 
@@ -285,10 +341,71 @@ class SessionGuard:
         Without it, the first request that presents the session sets the
         baseline, from whichever client sends it. ``require_establish`` refuses
         such a session instead.
+
+        With a registry and ``session_limit_action="refuse"``, raises
+        :class:`~session_armor.registry.SessionLimitExceeded` when the user
+        already has ``max_sessions`` sessions. The session is then not bound.
         """
 
         self._check_identity(identity)
         self._init(session, identity, client, time.time() if now is None else now)
+
+    def session_identifier(
+        self, session: Mapping[str, object], identity: SessionIdentity
+    ) -> str | None:
+        """The identifier of this session, as evidence and the registry name it.
+
+        ``None`` when the session holds no usable state. The value is not
+        verified here: use it to mark "this session" in a list, not to trust.
+        """
+
+        self._check_identity(identity)
+        nonce = session.get("_sa_nonce")
+        if not isinstance(nonce, str) or len(nonce) != 64:
+            return None
+        return self._identifier(nonce, identity.subject)
+
+    def sessions(self, subject: str, *, now: float | None = None) -> tuple[SessionRecord, ...]:
+        """The subject's live sessions, most recently seen first. Needs a registry."""
+
+        return self._registry_ledger().live(subject, time.time() if now is None else now)
+
+    def end_session(self, subject: str, session_identifier: str) -> bool:
+        """End one session by its identifier. Returns whether it existed.
+
+        The session's next request is refused with ``session_ended``. Pass the
+        subject of the signed-in user, never one read from the request, so a
+        user can only end their own sessions.
+        """
+
+        ended = self._registry_ledger().end(subject, session_identifier)
+        if ended:
+            self._audit_ended(subject, session_identifier, "ended_on_request")
+        return ended
+
+    def end_other_sessions(self, subject: str, keep: str) -> int:
+        """End every session of the subject except ``keep``. Returns how many ended."""
+
+        if not isinstance(keep, str) or not keep:
+            raise ValueError("keep must be the identifier of the session to keep.")
+        return self._end_all(subject, keep)
+
+    def end_all_sessions(self, subject: str) -> int:
+        """End every session of the subject, the current one included."""
+
+        return self._end_all(subject, None)
+
+    def sign_out(self, session: MutableMapping[str, object], identity: SessionIdentity) -> None:
+        """Remove this session's record and its state. Call it at logout.
+
+        Without a registry it only discards the state. The rest of the session
+        mapping is the application's to clear.
+        """
+
+        self._check_identity(identity)
+        if self._ledger is not None:
+            self._forget(session, identity)
+        self.discard_state(session)
 
     def evaluate(
         self,
@@ -324,7 +441,10 @@ class SessionGuard:
                     # No trust on first use: only establish() binds a session.
                     violation = "session_not_established"
                 else:
-                    self._init(session, identity, client, current)
+                    try:
+                        self._init(session, identity, client, current)
+                    except SessionLimitExceeded:
+                        violation = "session_limit_exceeded"
             if violation is None:
                 violation = self._validate(session, identity, client, current)
             if violation is None:
@@ -343,6 +463,8 @@ class SessionGuard:
         if violation is None and assurance is not None:
             return SessionVerdict(assurance)
         reason = violation or "session_evaluation_error"
+        if self._ledger is not None and reason in _RECORD_ENDING_REASONS:
+            self._forget(session, identity)
         try:
             session.clear()
         except Exception as error:
@@ -372,10 +494,65 @@ class SessionGuard:
                 return False
         return None
 
-    def _factor_items(self, client: ClientContext) -> tuple[tuple[str, str], ...]:
+    def _registry_ledger(self) -> SessionLedger:
+        if self._ledger is None:
+            raise SessionConfigurationError("This SessionGuard has no session registry.")
+        return self._ledger
+
+    def _identifier(self, nonce: str, subject: str) -> str:
+        return self._mac("session-armor:identifier:v1", (nonce, subject))
+
+    def _end_all(self, subject: str, keep: str | None) -> int:
+        ended = self._registry_ledger().end_all(subject, keep=keep)
+        if ended:
+            self._audit_ended(subject, None, "ended_on_request", count=ended)
+        return ended
+
+    def _forget(self, session: Mapping[str, object], identity: SessionIdentity) -> None:
+        """Remove the record of a session that is being terminated.
+
+        The mapping is cleared whatever happens here, so a registry failure is
+        logged, not raised: the record then lingers until it expires.
+        """
+
+        try:
+            identifier = self.session_identifier(session, identity)
+            if identifier is not None and self._ledger is not None:
+                self._ledger.end(identity.subject, identifier)
+        except Exception:
+            logger.warning("SessionArmor could not remove a session record", exc_info=True)
+
+    def _record(
+        self,
+        session: Mapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        now: float,
+    ) -> SessionRecord:
+        ip = self.client_ip(client)
+        label = client.user_agent if self._client_label is None else self._client_label(client)
+        return SessionRecord(
+            subject=identity.subject,
+            session_identifier=self._identifier(str(session["_sa_nonce"]), identity.subject),
+            established_at=now,
+            last_seen_at=now,
+            ip_hash=self.hash_ip(ip, length=32) if ip else None,
+            client_label=label if isinstance(label, str) else "",
+        )
+
+    def _factor_items(
+        self, client: ClientContext, *, exact: bool = False
+    ) -> tuple[tuple[str, str], ...]:
         factors: dict[str, str] = {}
         if self.config.bind_ip:
-            factors["ip"] = self.client_ip(client)
+            ip = self.client_ip(client)
+            factors["ip"] = (
+                ip
+                if exact
+                else binding_address(
+                    ip, self.config.bind_ipv4_prefix, self.config.bind_ipv6_prefix
+                )
+            )
         if self.config.bind_user_agent:
             factors["user_agent"] = client.user_agent or _NO_USER_AGENT
         if client.factors is not None:
@@ -402,8 +579,11 @@ class SessionGuard:
             )
         return tuple(items)
 
-    def _binding_mac(self, client: ClientContext, key: bytes | None = None) -> str:
-        flattened = tuple(part for pair in self._factor_items(client) for part in pair)
+    def _binding_mac(
+        self, client: ClientContext, key: bytes | None = None, *, exact: bool = False
+    ) -> str:
+        items = self._factor_items(client, exact=exact)
+        flattened = tuple(part for pair in items for part in pair)
         return self._mac("session-armor:binding:v1", flattened, key)
 
     def _claims_mac(self, identity: SessionIdentity, key: bytes | None = None) -> str:
@@ -435,6 +615,10 @@ class SessionGuard:
     ) -> None:
         binding = self._binding_mac(client)
         claims = self._claims_mac(identity)
+        if self._ledger is not None:
+            # Establishing again replaces the session: its old record goes too,
+            # so the same session is never counted twice against the limit.
+            self._forget(session, identity)
         self.discard_state(session)
         session.update(
             {
@@ -447,6 +631,17 @@ class SessionGuard:
             }
         )
         session["_sa_state_mac"] = self._state_mac(session, identity)
+        if self._ledger is not None:
+            try:
+                evicted = self._ledger.register(
+                    self._record(session, identity, client, now), now
+                )
+            except BaseException:
+                # A session that is not registered must not stay bound.
+                self.discard_state(session)
+                raise
+            for record in evicted:
+                self._audit_ended(record.subject, record.session_identifier, "session_limit")
 
     def _validate(
         self,
@@ -499,6 +694,14 @@ class SessionGuard:
         if now - seen > self.config.idle_timeout:
             return "idle_timeout"
         binding = self._verified_with(lambda key: self._binding_mac(client, key), stored_binding)
+        if binding is None and self._network_binding:
+            # State bound before the prefix was shortened names the exact
+            # address. That is the stricter match, so accept it and re-sign
+            # below with the network.
+            exact = self._verified_with(
+                lambda key: self._binding_mac(client, key, exact=True), stored_binding
+            )
+            binding = None if exact is None else False
         if binding is None:
             return "fingerprint_mismatch"
         claims: bool | None = True
@@ -514,6 +717,11 @@ class SessionGuard:
             if not claims:
                 session["_sa_claims_mac"] = self._claims_mac(identity)
             session["_sa_state_mac"] = self._state_mac(session, identity)
+        if self._ledger is not None and not self._ledger.check(
+            identity.subject, self._identifier(nonce, identity.subject), now
+        ):
+            # Ended from another session, by an administrator, or by the limit.
+            return "session_ended"
         return None
 
     def _assurance(
@@ -524,9 +732,7 @@ class SessionGuard:
         now: float,
     ) -> SessionAssurance:
         factors = tuple(name for name, _value in self._factor_items(client))
-        session_identifier = self._mac(
-            "session-armor:identifier:v1", (str(session["_sa_nonce"]), identity.subject)
-        )
+        session_identifier = self._identifier(str(session["_sa_nonce"]), identity.subject)
         # Stored times may lead this clock by up to clock_skew (another instance
         # wrote them); evidence never reports activity after its verification.
         return SessionAssurance(
@@ -548,25 +754,50 @@ class SessionGuard:
         address hash, never a path, User-Agent or raw address. A failure to
         record it is logged at CRITICAL and never undoes the termination."""
 
-        audit = logging.getLogger(self.config.audit_logger_name)
         timeout = reason in _TIMEOUT_REASONS
-        try:
+
+        def entry() -> Mapping[str, object]:
             ip = self.client_ip(client)
-            entry: Mapping[str, object] = {
+            return {
                 "event": "session.terminated",
                 "reason": reason,
                 "uid": sanitize_for_log(identity.subject, max_length=500) or None,
                 "ip_hash": self.hash_ip(ip, length=32) if ip else None,
             }
-            level = logging.INFO if timeout else logging.WARNING
+
+        self._audit(entry, routine=timeout, what="a session termination")
+
+    def _audit_ended(
+        self, subject: str, session_identifier: str | None, reason: str, *, count: int = 1
+    ) -> None:
+        """Record sessions ended through the registry: by the user, an
+        administrator or the session limit. ``sid`` is a prefix of the session
+        identifier, enough to match evidence without being the whole value."""
+
+        def entry() -> Mapping[str, object]:
+            return {
+                "event": "session.ended",
+                "reason": reason,
+                "uid": sanitize_for_log(subject, max_length=500) or None,
+                "sid": None if session_identifier is None else session_identifier[:16],
+                "count": count,
+            }
+
+        self._audit(entry, routine=True, what="an ended session")
+
+    def _audit(
+        self, build: Callable[[], Mapping[str, object]], *, routine: bool, what: str
+    ) -> None:
+        audit = logging.getLogger(self.config.audit_logger_name)
+        try:
+            entry = build()
+            level = logging.INFO if routine else logging.WARNING
             if self._sealer is not None:
                 if not audit.isEnabledFor(level):
                     # A dropped line must not use an event number.
                     return
                 entry = self._sealer.seal(entry)
             message = json.dumps(entry, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-            audit.log(level, "%s %s", "AUDIT" if timeout else "AUDIT_DENIED", message)
+            audit.log(level, "%s %s", "AUDIT" if routine else "AUDIT_DENIED", message)
         except Exception:
-            audit.critical(
-                "Security audit failed while recording a session termination", exc_info=True
-            )
+            audit.critical("Security audit failed while recording %s", what, exc_info=True)

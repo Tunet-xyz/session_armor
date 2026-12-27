@@ -127,6 +127,15 @@ class FlaskSessionArmor:
 
         self.guard.establish(session, identity, self.context(), now=time.time())
 
+    def sign_out(self, identity: SessionIdentity) -> None:
+        """Forget this session's binding and its registry record. Call it at logout.
+
+        Call it before clearing the session: it needs the state to find the
+        record. Clearing the rest of the session is the application's job.
+        """
+
+        self.guard.sign_out(session, identity)
+
     def require_trusted_session(
         self,
         *,

@@ -19,8 +19,18 @@ from django.core.checks import CheckMessage, Error, Tags, Warning, register
 from django.utils.module_loading import import_string
 
 from ...exceptions import SessionConfigurationError
+from ...registry import InMemorySessionRegistry
 from .gate import GateMiddleware
-from .session import SessionSecurityMiddleware, _boolean, _fallback_keys, _key, _seconds
+from .session import (
+    SessionSecurityMiddleware,
+    _binding_prefixes,
+    _boolean,
+    _fallback_keys,
+    _key,
+    _registry_settings,
+    _seconds,
+    _session_ledger,
+)
 from .utils import _audit_pepper, _audit_sealer, _proxy_depth, _proxy_networks
 
 _SESSION_MIDDLEWARE = "django.contrib.sessions.middleware.SessionMiddleware"
@@ -95,6 +105,9 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
         _audit_sealer,
         _proxy_depth,
         lambda: _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ())),
+        _binding_prefixes,
+        # Validates the settings and then imports the registry, as a request does.
+        _session_ledger,
     ]
     readers.extend(
         (lambda name=name, default=default: _boolean(name, default))
@@ -269,6 +282,7 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
         binding_required = _boolean("SESSION_ARMOR_REQUIRE_BINDING", True)
         bind_ip = _boolean("SESSION_ARMOR_BIND_IP", True)
         proxy_depth = _proxy_depth()
+        registry = _registry_settings()[0]
     except SessionConfigurationError:
         # check_configuration() reports the invalid setting itself.
         return messages
@@ -288,14 +302,32 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
         middleware.get_sessions_valid_after
         is not SessionSecurityMiddleware.get_sessions_valid_after
     )
-    if getattr(settings, "SESSION_ENGINE", "") == _SIGNED_COOKIES and not overrides_revocation:
+    if (
+        getattr(settings, "SESSION_ENGINE", "") == _SIGNED_COOKIES
+        and not overrides_revocation
+        and registry is None
+    ):
         messages.append(
             Warning(
                 "Sessions are stored in signed cookies, which no server can delete: a "
                 "copied cookie keeps working after sign-out until it times out.",
-                hint="Use a server-side session backend, or override "
+                hint="Use a server-side session backend, set SESSION_ARMOR_REGISTRY and "
+                "connect forget_on_logout so a signed-out session is refused, or override "
                 "get_sessions_valid_after() so sessions can be revoked.",
                 id="session_armor.W014",
+            )
+        )
+    if isinstance(registry, InMemorySessionRegistry) or (
+        isinstance(registry, str) and registry.endswith(".InMemorySessionRegistry")
+    ):
+        messages.append(
+            Warning(
+                "SESSION_ARMOR_REGISTRY is an in-memory registry: its records are not "
+                "shared between worker processes and are lost on restart, which ends "
+                "every session.",
+                hint="Use session_armor.adapters.django.registry.store."
+                "DatabaseSessionRegistry, or a registry over a store every process shares.",
+                id="session_armor.W018",
             )
         )
     if not establish_required:

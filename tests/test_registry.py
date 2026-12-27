@@ -1,0 +1,656 @@
+"""Session records: listing, ending one session, and the concurrent-session limit."""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+
+import pytest
+
+from session_armor import (
+    ClientContext,
+    SessionArmorConfig,
+    SessionConfigurationError,
+    SessionGuard,
+    SessionIdentity,
+    verify_audit_log,
+)
+from session_armor.registry import (
+    MAX_CLIENT_LABEL,
+    InMemorySessionRegistry,
+    SessionLedger,
+    SessionLimitExceeded,
+    SessionRecord,
+    SessionRegistry,
+)
+
+KEY = "k" * 32
+NOW = 1_000_000.0
+ALICE = SessionIdentity("alice", ("alice",))
+BOB = SessionIdentity("bob", ("bob",))
+LAPTOP = ClientContext(remote_addr="10.0.0.1", user_agent="Laptop/1.0")
+PHONE = ClientContext(remote_addr="10.0.0.2", user_agent="Phone/1.0")
+TABLET = ClientContext(remote_addr="10.0.0.3", user_agent="Tablet/1.0")
+
+
+def guard(registry: SessionRegistry | None = None, **options: object) -> SessionGuard:
+    label = options.pop("client_label", None)
+    return SessionGuard(
+        SessionArmorConfig(state_key=KEY, **options),  # type: ignore[arg-type]
+        registry=InMemorySessionRegistry() if registry is None else registry,
+        client_label=label,  # type: ignore[arg-type]
+    )
+
+
+def sign_in(
+    engine: SessionGuard,
+    client: ClientContext = LAPTOP,
+    identity: SessionIdentity = ALICE,
+    now: float = NOW,
+) -> dict[str, object]:
+    session: dict[str, object] = {}
+    engine.establish(session, identity, client, now=now)
+    return session
+
+
+def record(identifier: str = "s1", subject: str = "alice", **changes: object) -> SessionRecord:
+    values: dict[str, object] = {
+        "subject": subject,
+        "session_identifier": identifier,
+        "established_at": NOW,
+        "last_seen_at": NOW,
+    }
+    values.update(changes)
+    return SessionRecord(**values)  # type: ignore[arg-type]
+
+
+# -- records ------------------------------------------------------------------
+
+
+def test_a_record_validates_its_fields_and_sanitises_the_label() -> None:
+    label = "Mozilla\x1b[31m/5.0\r\n" + "x" * 500
+    made = record(client_label=label, ip_hash="ab12")
+
+    assert "\x1b" not in made.client_label and "\n" not in made.client_label
+    assert len(made.client_label) == MAX_CLIENT_LABEL
+    assert made.established_at == NOW and isinstance(made.established_at, float)
+
+    for changes in (
+        {"subject": ""},
+        {"subject": "s" * 513},
+        {"session_identifier": ""},
+        {"established_at": float("nan")},
+        {"last_seen_at": -1},
+        {"last_seen_at": NOW - 1},
+        {"ip_hash": ""},
+    ):
+        with pytest.raises(ValueError):
+            record(**changes)
+    for changes in ({"established_at": True}, {"last_seen_at": "now"}, {"client_label": None}):
+        with pytest.raises(TypeError):
+            record(**changes)
+
+
+def test_the_in_memory_registry_stores_touches_and_removes() -> None:
+    registry = InMemorySessionRegistry()
+    assert isinstance(registry, SessionRegistry)
+    registry.add(record("s1"))
+    registry.add(record("s2"))
+    registry.add(record("s9", subject="bob"))
+
+    assert registry.get("alice", "s1") == record("s1")
+    assert registry.get("alice", "missing") is None
+    assert registry.get("nobody", "s1") is None
+    assert {item.session_identifier for item in registry.records("alice")} == {"s1", "s2"}
+
+    registry.touch("alice", "s1", NOW + 30)
+    registry.touch("alice", "s1", NOW + 10)  # never moves backwards
+    registry.touch("alice", "missing", NOW + 30)  # never creates
+    assert registry.get("alice", "s1").last_seen_at == NOW + 30  # type: ignore[union-attr]
+    assert registry.get("alice", "missing") is None
+
+    assert registry.remove("alice", "s1") is True
+    assert registry.remove("alice", "s1") is False
+    assert registry.remove("nobody", "s1") is False
+    assert registry.remove("alice", "s2") is True
+    assert registry.records("alice") == ()
+    with pytest.raises(TypeError):
+        registry.add("not a record")  # type: ignore[arg-type]
+
+
+def test_the_in_memory_registry_is_safe_under_concurrent_writers() -> None:
+    registry = InMemorySessionRegistry()
+
+    def work(worker: int) -> None:
+        for index in range(200):
+            identifier = f"{worker}-{index}"
+            registry.add(record(identifier))
+            registry.touch("alice", identifier, NOW + index)
+            if index % 2:
+                registry.remove("alice", identifier)
+
+    threads = [threading.Thread(target=work, args=(worker,)) for worker in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert len(registry.records("alice")) == 8 * 100
+
+
+# -- the ledger ---------------------------------------------------------------
+
+
+def ledger(registry: SessionRegistry | None = None, **options: object) -> SessionLedger:
+    settings: dict[str, object] = {"absolute_timeout": 3_600, "idle_timeout": 600}
+    settings.update(options)
+    return SessionLedger(
+        InMemorySessionRegistry() if registry is None else registry,
+        **settings,  # type: ignore[arg-type]
+    )
+
+
+def test_the_ledger_refuses_an_object_that_is_not_a_registry_and_bad_options() -> None:
+    with pytest.raises(SessionConfigurationError, match="add, get, touch, remove and records"):
+        ledger(object())  # type: ignore[arg-type]
+    for options in (
+        {"max_sessions": 0},
+        {"max_sessions": True},
+        {"max_sessions": 1_001},
+        {"max_sessions": "3"},
+        {"limit_action": "ignore"},
+        {"touch_interval": -1},
+        {"touch_interval": 86_401},
+        {"touch_interval": True},
+    ):
+        with pytest.raises(SessionConfigurationError):
+            ledger(**options)
+
+
+def test_live_lists_newest_first_and_removes_dead_records() -> None:
+    registry = InMemorySessionRegistry()
+    book = ledger(registry, touch_interval=60)
+    registry.add(record("fresh", last_seen_at=NOW + 500))
+    registry.add(record("older", last_seen_at=NOW + 100))
+    registry.add(record("idle", established_at=NOW - 100, last_seen_at=NOW - 100))
+    registry.add(record("ancient", established_at=NOW - 4_000, last_seen_at=NOW + 500))
+
+    live = book.live("alice", NOW + 600)
+
+    assert [item.session_identifier for item in live] == ["fresh", "older"]
+    assert registry.get("alice", "idle") is None
+    assert registry.get("alice", "ancient") is None
+
+
+def test_a_record_is_dead_only_after_the_idle_timeout_plus_the_touch_interval() -> None:
+    registry = InMemorySessionRegistry()
+    book = ledger(registry, touch_interval=60)
+    registry.add(record("s1"))
+
+    # last_seen_at may trail real activity by the touch interval.
+    assert len(book.live("alice", NOW + 600 + 60)) == 1
+    assert book.live("alice", NOW + 600 + 61) == ()
+
+
+def test_check_reports_a_missing_record_and_touches_only_when_stale() -> None:
+    registry = InMemorySessionRegistry()
+    book = ledger(registry, touch_interval=60)
+    registry.add(record("s1"))
+
+    assert book.check("alice", "missing", NOW) is False
+    assert book.check("alice", "s1", NOW + 59) is True
+    assert registry.get("alice", "s1").last_seen_at == NOW  # type: ignore[union-attr]
+    assert book.check("alice", "s1", NOW + 60) is True
+    assert registry.get("alice", "s1").last_seen_at == NOW + 60  # type: ignore[union-attr]
+
+
+def test_check_with_no_touch_interval_never_moves_a_record_backwards() -> None:
+    registry = InMemorySessionRegistry()
+    book = ledger(registry, touch_interval=0)
+    registry.add(record("s1", last_seen_at=NOW + 10))
+
+    assert book.check("alice", "s1", NOW + 5) is True
+    assert registry.get("alice", "s1").last_seen_at == NOW + 10  # type: ignore[union-attr]
+
+
+class LyingRegistry(InMemorySessionRegistry):
+    """Returns another subject's record, as a store with a broken query would."""
+
+    def get(self, subject: str, session_identifier: str) -> SessionRecord | None:
+        return record("s1", subject="mallory")
+
+    def records(self, subject: str):  # type: ignore[no-untyped-def]
+        return (record("s1", subject="mallory"),)
+
+
+def test_a_record_for_another_subject_or_session_is_never_accepted() -> None:
+    book = ledger(LyingRegistry())
+
+    with pytest.raises(TypeError, match="invalid record"):
+        book.check("alice", "s1", NOW)
+    with pytest.raises(TypeError, match="invalid records"):
+        book.live("alice", NOW)
+    with pytest.raises(TypeError, match="invalid records"):
+        book.end_all("alice")
+
+
+def test_end_all_can_keep_one_session() -> None:
+    registry = InMemorySessionRegistry()
+    book = ledger(registry)
+    for name in ("s1", "s2", "s3"):
+        registry.add(record(name))
+
+    assert book.end("alice", "s3") is True
+    assert book.end("alice", "s3") is False
+    assert book.end_all("alice", keep="s1") == 1
+    assert [item.session_identifier for item in registry.records("alice")] == ["s1"]
+    assert book.end_all("alice") == 1
+
+
+# -- the engine with a registry -----------------------------------------------
+
+
+def test_an_established_session_is_recorded_without_the_address_or_any_secret() -> None:
+    registry = InMemorySessionRegistry()
+    engine = guard(registry)
+    session = sign_in(engine)
+
+    (stored,) = registry.records("alice")
+    verdict = engine.evaluate(session, ALICE, LAPTOP, now=NOW + 1)
+
+    assert verdict.ok
+    assert stored.session_identifier == verdict.assurance.session_identifier
+    assert stored.session_identifier == engine.session_identifier(session, ALICE)
+    assert stored.client_label == "Laptop/1.0"
+    assert stored.ip_hash == engine.hash_ip("10.0.0.1", length=32)
+    text = repr(stored)
+    assert "10.0.0.1" not in text
+    assert str(session["_sa_nonce"]) not in text
+    assert str(session["_sa_state_mac"]) not in text
+
+
+def test_a_custom_client_label_is_used_and_a_bad_one_becomes_empty() -> None:
+    registry = InMemorySessionRegistry()
+    sign_in(guard(registry, client_label=lambda client: "Work laptop"))
+    sign_in(guard(registry, client_label=lambda client: 42), PHONE)
+
+    assert sorted(item.client_label for item in registry.records("alice")) == ["", "Work laptop"]
+    with pytest.raises(TypeError, match="client_label must be callable"):
+        guard(client_label="label")
+
+
+def test_ending_one_session_leaves_the_users_other_sessions_alone() -> None:
+    engine = guard()
+    laptop, phone = sign_in(engine, LAPTOP), sign_in(engine, PHONE)
+    phone_id = engine.session_identifier(phone, ALICE)
+    assert phone_id is not None
+
+    assert engine.end_session("alice", phone_id) is True
+    assert engine.end_session("alice", phone_id) is False
+
+    ended = engine.evaluate(phone, ALICE, PHONE, now=NOW + 1)
+    assert ended.violation == "session_ended" and phone == {}
+    assert engine.evaluate(laptop, ALICE, LAPTOP, now=NOW + 1).ok
+
+
+def test_a_user_cannot_end_another_users_session() -> None:
+    engine = guard()
+    bobs = sign_in(engine, PHONE, BOB)
+    bobs_id = engine.session_identifier(bobs, BOB)
+    assert bobs_id is not None
+
+    assert engine.end_session("alice", bobs_id) is False
+    assert engine.end_all_sessions("alice") == 0
+    assert engine.evaluate(bobs, BOB, PHONE, now=NOW + 1).ok
+
+
+def test_end_other_sessions_keeps_the_current_one() -> None:
+    engine = guard()
+    laptop, phone, tablet = sign_in(engine, LAPTOP), sign_in(engine, PHONE), sign_in(engine, TABLET)
+    current = engine.session_identifier(laptop, ALICE)
+    assert current is not None
+
+    assert engine.end_other_sessions("alice", current) == 2
+
+    assert engine.evaluate(laptop, ALICE, LAPTOP, now=NOW + 1).ok
+    assert engine.evaluate(phone, ALICE, PHONE, now=NOW + 1).violation == "session_ended"
+    assert engine.evaluate(tablet, ALICE, TABLET, now=NOW + 1).violation == "session_ended"
+    for keep in ("", None):
+        with pytest.raises(ValueError, match="keep"):
+            engine.end_other_sessions("alice", keep)  # type: ignore[arg-type]
+
+
+def test_end_all_sessions_ends_the_current_one_too() -> None:
+    engine = guard()
+    laptop, phone = sign_in(engine, LAPTOP), sign_in(engine, PHONE)
+
+    assert engine.end_all_sessions("alice") == 2
+    assert engine.evaluate(laptop, ALICE, LAPTOP, now=NOW + 1).violation == "session_ended"
+    assert engine.evaluate(phone, ALICE, PHONE, now=NOW + 1).violation == "session_ended"
+
+
+def test_sessions_lists_live_sessions_newest_first() -> None:
+    engine = guard(registry_touch_interval=0)
+    laptop = sign_in(engine, LAPTOP)
+    sign_in(engine, PHONE, now=NOW + 10)
+    engine.evaluate(laptop, ALICE, LAPTOP, now=NOW + 50)
+
+    listed = engine.sessions("alice", now=NOW + 60)
+
+    assert [item.client_label for item in listed] == ["Laptop/1.0", "Phone/1.0"]
+    assert listed[0].last_seen_at == NOW + 50
+    assert engine.sessions("bob", now=NOW + 60) == ()
+
+
+def test_a_copied_session_that_fails_its_binding_is_ended_for_every_copy() -> None:
+    engine = guard()
+    session = sign_in(engine)
+    stolen = dict(session)
+
+    theft = engine.evaluate(stolen, ALICE, PHONE, now=NOW + 1)
+    assert theft.violation == "fingerprint_mismatch"
+
+    # The owner's copy is refused too: with cookie sessions this is the only
+    # way a stolen session stops working for the thief's next attempt.
+    assert engine.evaluate(session, ALICE, LAPTOP, now=NOW + 2).violation == "session_ended"
+
+
+def test_a_timed_out_session_loses_its_record() -> None:
+    registry = InMemorySessionRegistry()
+    engine = guard(registry, idle_timeout=600)
+    session = sign_in(engine)
+
+    assert engine.evaluate(session, ALICE, LAPTOP, now=NOW + 601).violation == "idle_timeout"
+    assert registry.records("alice") == ()
+
+
+def test_tampered_state_does_not_remove_anyones_record() -> None:
+    registry = InMemorySessionRegistry()
+    engine = guard(registry)
+    session = sign_in(engine)
+    forged = dict(session, _sa_started_at=NOW - 5)
+
+    assert engine.evaluate(forged, ALICE, LAPTOP, now=NOW + 1).violation == (
+        "state_integrity_failure"
+    )
+    assert len(registry.records("alice")) == 1
+    assert engine.evaluate(session, ALICE, LAPTOP, now=NOW + 1).ok
+
+
+def test_sign_out_removes_the_record_and_the_state_but_not_application_data() -> None:
+    registry = InMemorySessionRegistry()
+    engine = guard(registry)
+    session = sign_in(engine)
+    session["cart"] = ["a"]
+
+    engine.sign_out(session, ALICE)
+
+    assert session == {"cart": ["a"]}
+    assert registry.records("alice") == ()
+    engine.sign_out(session, ALICE)  # a second sign-out is harmless
+
+
+def test_sign_out_without_a_registry_only_discards_the_state() -> None:
+    engine = SessionGuard(SessionArmorConfig(state_key=KEY))
+    session: dict[str, object] = {}
+    engine.establish(session, ALICE, LAPTOP, now=NOW)
+
+    engine.sign_out(session, ALICE)
+
+    assert session == {}
+    with pytest.raises(TypeError, match="SessionIdentity"):
+        engine.sign_out(session, "alice")  # type: ignore[arg-type]
+
+
+def test_a_session_from_before_the_registry_was_added_is_ended() -> None:
+    without = SessionGuard(SessionArmorConfig(state_key=KEY))
+    session: dict[str, object] = {}
+    without.establish(session, ALICE, LAPTOP, now=NOW)
+
+    assert guard().evaluate(session, ALICE, LAPTOP, now=NOW + 1).violation == "session_ended"
+
+
+def test_trust_on_first_use_also_registers_the_session() -> None:
+    registry = InMemorySessionRegistry()
+    engine = guard(registry)
+    session: dict[str, object] = {}
+
+    assert engine.evaluate(session, ALICE, LAPTOP, now=NOW).ok
+    assert len(registry.records("alice")) == 1
+    assert engine.evaluate(session, ALICE, LAPTOP, now=NOW + 1).ok
+
+
+def test_registry_methods_need_a_registry() -> None:
+    engine = SessionGuard(SessionArmorConfig(state_key=KEY))
+
+    for call in (
+        lambda: engine.sessions("alice"),
+        lambda: engine.end_session("alice", "s1"),
+        lambda: engine.end_other_sessions("alice", "s1"),
+        lambda: engine.end_all_sessions("alice"),
+    ):
+        with pytest.raises(SessionConfigurationError, match="no session registry"):
+            call()
+    with pytest.raises(SessionConfigurationError, match="max_sessions requires"):
+        SessionGuard(SessionArmorConfig(state_key=KEY, max_sessions=2))
+
+
+def test_session_identifier_is_none_without_usable_state() -> None:
+    engine = guard()
+
+    assert engine.session_identifier({}, ALICE) is None
+    assert engine.session_identifier({"_sa_nonce": 5}, ALICE) is None
+    assert engine.session_identifier({"_sa_nonce": "short"}, ALICE) is None
+
+
+# -- the limit ----------------------------------------------------------------
+
+
+def test_the_limit_ends_the_stalest_session_to_make_room() -> None:
+    engine = guard(max_sessions=2, registry_touch_interval=0)
+    laptop = sign_in(engine, LAPTOP, now=NOW)
+    phone = sign_in(engine, PHONE, now=NOW + 10)
+    # The laptop is used again, so the phone is now the stalest.
+    assert engine.evaluate(laptop, ALICE, LAPTOP, now=NOW + 20).ok
+
+    tablet = sign_in(engine, TABLET, now=NOW + 30)
+
+    assert engine.evaluate(phone, ALICE, PHONE, now=NOW + 31).violation == "session_ended"
+    assert engine.evaluate(laptop, ALICE, LAPTOP, now=NOW + 31).ok
+    assert engine.evaluate(tablet, ALICE, TABLET, now=NOW + 31).ok
+    assert len(engine.sessions("alice", now=NOW + 31)) == 2
+
+
+def test_the_limit_is_per_subject_and_ignores_dead_sessions() -> None:
+    engine = guard(max_sessions=1, idle_timeout=600)
+    sign_in(engine, LAPTOP, ALICE)
+    bobs = sign_in(engine, PHONE, BOB)
+    assert engine.evaluate(bobs, BOB, PHONE, now=NOW + 1).ok
+
+    # Alice's first session idled out long ago: it does not count.
+    later = NOW + 5_000
+    second = sign_in(engine, PHONE, ALICE, now=later)
+    assert engine.evaluate(second, ALICE, PHONE, now=later + 1).ok
+    assert len(engine.sessions("alice", now=later + 1)) == 1
+
+
+def test_the_refuse_action_rejects_the_new_sign_in_and_binds_nothing() -> None:
+    registry = InMemorySessionRegistry()
+    engine = guard(registry, max_sessions=1, session_limit_action="refuse")
+    first = sign_in(engine, LAPTOP)
+    second: dict[str, object] = {"cart": ["a"]}
+
+    with pytest.raises(SessionLimitExceeded):
+        engine.establish(second, ALICE, PHONE, now=NOW + 1)
+
+    assert second == {"cart": ["a"]}
+    assert len(registry.records("alice")) == 1
+    assert engine.evaluate(first, ALICE, LAPTOP, now=NOW + 2).ok
+
+
+def test_the_refuse_action_on_first_use_is_a_violation() -> None:
+    engine = guard(max_sessions=1, session_limit_action="refuse")
+    sign_in(engine, LAPTOP)
+    unbound: dict[str, object] = {}
+
+    verdict = engine.evaluate(unbound, ALICE, PHONE, now=NOW + 1)
+
+    assert verdict.violation == "session_limit_exceeded" and unbound == {}
+
+
+def test_establishing_the_same_session_again_does_not_count_twice() -> None:
+    registry = InMemorySessionRegistry()
+    engine = guard(registry, max_sessions=1, session_limit_action="refuse")
+    session = sign_in(engine, LAPTOP)
+    first = engine.session_identifier(session, ALICE)
+
+    # A sign-in on top of an existing session replaces it and its record.
+    engine.establish(session, ALICE, LAPTOP, now=NOW + 1)
+
+    (stored,) = registry.records("alice")
+    assert stored.session_identifier == engine.session_identifier(session, ALICE) != first
+    assert engine.evaluate(session, ALICE, LAPTOP, now=NOW + 2).ok
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"max_sessions": 0},
+        {"max_sessions": 1.5},
+        {"session_limit_action": "block"},
+        {"registry_touch_interval": -5},
+    ],
+)
+def test_limit_options_are_validated_by_the_config(options: dict[str, object]) -> None:
+    with pytest.raises(SessionConfigurationError):
+        SessionArmorConfig(state_key=KEY, **options)  # type: ignore[arg-type]
+
+
+# -- failures -----------------------------------------------------------------
+
+
+class BrokenRegistry(InMemorySessionRegistry):
+    def __init__(self, *broken: str) -> None:
+        super().__init__()
+        self.broken = set(broken)
+
+    def add(self, record: SessionRecord) -> None:
+        if "add" in self.broken:
+            raise OSError("store down")
+        super().add(record)
+
+    def get(self, subject: str, session_identifier: str) -> SessionRecord | None:
+        if "get" in self.broken:
+            raise OSError("store down")
+        return super().get(subject, session_identifier)
+
+    def remove(self, subject: str, session_identifier: str) -> bool:
+        if "remove" in self.broken:
+            raise OSError("store down")
+        return super().remove(subject, session_identifier)
+
+
+def test_a_sign_in_that_cannot_be_recorded_fails_and_binds_nothing() -> None:
+    engine = guard(BrokenRegistry("add"))
+    session: dict[str, object] = {"cart": ["a"]}
+
+    with pytest.raises(OSError):
+        engine.establish(session, ALICE, LAPTOP, now=NOW)
+
+    assert session == {"cart": ["a"]}
+
+
+def test_a_registry_that_cannot_be_read_fails_the_request_closed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    registry = BrokenRegistry()
+    engine = guard(registry)
+    session = sign_in(engine)
+    registry.broken.add("get")
+
+    with caplog.at_level(logging.WARNING, logger="session_armor.session"):
+        verdict = engine.evaluate(session, ALICE, LAPTOP, now=NOW + 1)
+
+    assert verdict.violation == "session_evaluation_error" and session == {}
+
+
+def test_a_record_that_cannot_be_removed_does_not_keep_the_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    registry = BrokenRegistry()
+    engine = guard(registry, idle_timeout=600)
+    session = sign_in(engine)
+    registry.broken.add("remove")
+
+    with caplog.at_level(logging.WARNING, logger="session_armor.session"):
+        verdict = engine.evaluate(session, ALICE, LAPTOP, now=NOW + 601)
+        engine.sign_out(dict(sign_in(guard(registry))), ALICE)
+
+    assert verdict.violation == "idle_timeout" and session == {}
+    assert "could not remove a session record" in caplog.text
+
+
+# -- audit --------------------------------------------------------------------
+
+
+def audit_lines(caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:
+    return [
+        json.loads(item.getMessage().split(" ", 1)[1])
+        for item in caplog.records
+        if item.name == "security.audit"
+    ]
+
+
+def test_ending_sessions_is_audited_with_a_prefix_of_the_identifier(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = guard(max_sessions=2)
+    laptop = sign_in(engine, LAPTOP, now=NOW)
+    sign_in(engine, PHONE, now=NOW + 1)
+    laptop_id = engine.session_identifier(laptop, ALICE)
+    assert laptop_id is not None
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        sign_in(engine, TABLET, now=NOW + 2)  # evicts the laptop
+        engine.end_all_sessions("alice")
+        engine.end_all_sessions("alice")  # nothing left: no event
+
+    limit, requested = audit_lines(caplog)
+    assert limit == {
+        "event": "session.ended",
+        "reason": "session_limit",
+        "uid": "alice",
+        "sid": laptop_id[:16],
+        "count": 1,
+    }
+    assert requested == {
+        "event": "session.ended",
+        "reason": "ended_on_request",
+        "uid": "alice",
+        "sid": None,
+        "count": 2,
+    }
+    assert all(item.levelno == logging.INFO for item in caplog.records)
+    assert laptop_id not in caplog.text
+
+
+def test_ended_session_events_are_sealed_with_the_rest_of_the_audit_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    engine = guard(audit_signing_key="a" * 32, idle_timeout=600)
+    session = sign_in(engine)
+    identifier = engine.session_identifier(session, ALICE)
+    assert identifier is not None
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        engine.end_session("alice", identifier)
+        engine.evaluate(session, ALICE, LAPTOP, now=NOW + 1)
+
+    lines = [item.getMessage() for item in caplog.records if item.name == "security.audit"]
+    report = verify_audit_log(lines, "a" * 32)
+    assert report.ok and report.verified == 2
+    assert [json.loads(line.split(" ", 1)[1])["event"] for line in lines] == [
+        "session.ended",
+        "session.terminated",
+    ]
