@@ -32,6 +32,7 @@ MAX_CLIENT_LABEL = 200
 #: The most sessions ``max_sessions`` may allow, and the most a registry is
 #: asked to return for one subject.
 MAX_SESSIONS_PER_SUBJECT = 1_000
+_MAX_END_ALL_PASSES = 1_000
 
 LIMIT_EVICT_OLDEST = "evict_oldest"
 LIMIT_REFUSE = "refuse"
@@ -189,7 +190,13 @@ class SessionLedger:
 
     ``absolute_timeout`` and ``idle_timeout`` are the session's own limits: a
     record past either describes a session that can no longer be used, so it
-    is not counted, not listed, and removed when it is met.
+    is not counted, not listed, and removed when it is met. ``clock_skew`` is
+    how far another server's clock may differ: a record is only dead once it is
+    past a limit by more than that.
+
+    A subject never keeps more than ``MAX_SESSIONS_PER_SUBJECT`` records, limit
+    or not: beyond that the least recently seen sessions are ended, so that
+    repeated sign-ins cannot grow the store without bound.
     """
 
     def __init__(
@@ -201,8 +208,9 @@ class SessionLedger:
         max_sessions: int | None = None,
         limit_action: str = LIMIT_EVICT_OLDEST,
         touch_interval: int = 60,
+        clock_skew: int = 0,
     ) -> None:
-        if not isinstance(registry, SessionRegistry):
+        if isinstance(registry, type) or not isinstance(registry, SessionRegistry):
             raise SessionConfigurationError(
                 "The session registry must provide add, get, touch, remove and records."
             )
@@ -213,18 +221,30 @@ class SessionLedger:
         self._max_sessions = max_sessions
         self._limit_action = limit_action
         self._touch_interval = touch_interval
+        if isinstance(clock_skew, bool) or not isinstance(clock_skew, int) or clock_skew < 0:
+            raise SessionConfigurationError("clock_skew must be a non-negative integer.")
+        self._clock_skew = clock_skew
 
     def _expired(self, record: SessionRecord, now: float) -> bool:
         # last_seen_at trails real activity by up to touch_interval, so only a
         # record idle for longer than both together is certainly dead.
+        established_before, last_seen_before = self.dead_before(now)
+        return record.established_at < established_before or (
+            record.last_seen_at < last_seen_before
+        )
+
+    def dead_before(self, now: float) -> tuple[float, float]:
+        """``(established_before, last_seen_before)``: a record older than
+        either describes a session that can no longer be used."""
+
         return (
-            now - record.established_at > self._absolute_timeout
-            or now - record.last_seen_at > self._idle_timeout + self._touch_interval
+            now - self._absolute_timeout - self._clock_skew,
+            now - self._idle_timeout - self._touch_interval - self._clock_skew,
         )
 
     def _records(self, subject: str) -> list[SessionRecord]:
         records = list(self.registry.records(subject))
-        if len(records) > MAX_SESSIONS_PER_SUBJECT * 2 or not all(
+        if not all(
             isinstance(record, SessionRecord) and record.subject == subject for record in records
         ):
             raise TypeError("The session registry returned invalid records.")
@@ -252,23 +272,56 @@ class SessionLedger:
         registry that needs an exact limit must enforce it in its store.
         """
 
+        others = [
+            other
+            for other in self.live(record.subject, now)
+            if other.session_identifier != record.session_identifier
+        ]
         evicted: list[SessionRecord] = []
-        if self._max_sessions is not None:
-            others = [
-                other
-                for other in self.live(record.subject, now)
-                if other.session_identifier != record.session_identifier
-            ]
-            excess = len(others) + 1 - self._max_sessions
-            if excess > 0:
-                if self._limit_action == LIMIT_REFUSE:
-                    raise SessionLimitExceeded("The subject has too many sessions.")
-                # ``others`` is most recently seen first: end the stalest.
-                evicted = others[-excess:]
-        self.registry.add(record)
+        if self._max_sessions is not None and len(others) >= self._max_sessions:
+            if self._limit_action == LIMIT_REFUSE:
+                raise SessionLimitExceeded("The subject has too many sessions.")
+            # ``others`` is most recently seen first: end the stalest.
+            evicted = others[self._max_sessions - 1 :]
+        elif len(others) >= MAX_SESSIONS_PER_SUBJECT:
+            evicted = others[MAX_SESSIONS_PER_SUBJECT - 1 :]
+        # Make room first: if a record cannot be removed, nothing is added and
+        # no record is left without a session.
         for old in evicted:
             self.registry.remove(old.subject, old.session_identifier)
+        self.registry.add(record)
         return tuple(evicted)
+
+    def migrate(self, subject: str, old_identifier: str, new_identifier: str) -> bool:
+        """Move a record to a new identifier, as after a state-key rotation.
+
+        Returns whether a record was moved. The old record is removed before
+        the new one is added: a failure in between ends the session, and never
+        leaves the old record to bring an ended session back.
+        """
+
+        record = self.registry.get(subject, old_identifier)
+        if record is None:
+            return False
+        if (
+            not isinstance(record, SessionRecord)
+            or record.subject != subject
+            or record.session_identifier != old_identifier
+        ):
+            raise TypeError("The session registry returned an invalid record.")
+        if not self.registry.remove(subject, old_identifier):
+            return False
+        self.registry.add(
+            SessionRecord(
+                subject=subject,
+                session_identifier=new_identifier,
+                established_at=record.established_at,
+                last_seen_at=record.last_seen_at,
+                ip_hash=record.ip_hash,
+                client_label=record.client_label,
+            )
+        )
+        return True
 
     def check(self, subject: str, session_identifier: str, now: float) -> bool:
         """Whether the session is still registered. Refreshes ``last_seen_at`` when stale."""
@@ -289,15 +342,32 @@ class SessionLedger:
     def end(self, subject: str, session_identifier: str) -> bool:
         """End one session. Its next request is refused with ``session_ended``."""
 
+        if not isinstance(subject, str) or not isinstance(session_identifier, str):
+            raise TypeError("The subject and the session identifier must be strings.")
         return bool(self.registry.remove(subject, session_identifier))
 
-    def end_all(self, subject: str, *, keep: str | None = None) -> int:
-        """End every session of the subject except ``keep``. Returns how many ended."""
+    def end_all(
+        self, subject: str, *, keep: str | None = None, ended: list[str] | None = None
+    ) -> int:
+        """End every session of the subject except ``keep``. Returns how many ended.
 
-        ended = 0
-        for record in self._records(subject):
-            if record.session_identifier != keep and self.registry.remove(
-                subject, record.session_identifier
-            ):
-                ended += 1
-        return ended
+        A registry may return a subject's records a part at a time, so this
+        asks again until none but ``keep`` is left. ``ended`` receives each
+        identifier as it is removed, for a caller that must account for the
+        sessions already ended if the registry fails part of the way.
+        """
+
+        count = 0
+        for _ in range(_MAX_END_ALL_PASSES):
+            removed = 0
+            for record in self._records(subject):
+                if record.session_identifier != keep and self.registry.remove(
+                    subject, record.session_identifier
+                ):
+                    removed += 1
+                    if ended is not None:
+                        ended.append(record.session_identifier)
+            count += removed
+            if not removed:
+                break
+        return count

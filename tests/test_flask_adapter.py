@@ -276,15 +276,17 @@ def test_sign_out_removes_the_record() -> None:
     from session_armor import InMemorySessionRegistry
 
     registry = InMemorySessionRegistry()
-    engine = SessionGuard(SessionArmorConfig(state_key=KEY), registry=registry)
+    engine = SessionGuard(
+        SessionArmorConfig(state_key=KEY, require_establish=True), registry=registry
+    )
     app = build(guard=engine)
     armor = FlaskSessionArmor(engine, identity_resolver=identity)
 
     @app.post("/logout")
     def logout():
-        armor.sign_out(SessionIdentity("alice", ("alice", "alice@example.com")))
+        removed = armor.sign_out(SessionIdentity("alice", ("alice", "alice@example.com")))
         session.clear()
-        return jsonify(ok=True)
+        return jsonify(ok=removed)
 
     client = app.test_client()
     client.post("/login/alice", headers=UA)

@@ -12,8 +12,10 @@ Importing this module registers the checks. The optional app
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 
+from django.apps import apps
 from django.conf import settings
 from django.core.checks import CheckMessage, Error, Tags, Warning, register
 from django.utils.module_loading import import_string
@@ -36,6 +38,31 @@ from .utils import _audit_pepper, _audit_sealer, _proxy_depth, _proxy_networks
 _SESSION_MIDDLEWARE = "django.contrib.sessions.middleware.SessionMiddleware"
 _AUTH_MIDDLEWARE = "django.contrib.auth.middleware.AuthenticationMiddleware"
 _SIGNED_COOKIES = "django.contrib.sessions.backends.signed_cookies"
+_DATABASE_REGISTRY_MODULE = "session_armor.adapters.django.registry.store"
+_DATABASE_REGISTRY = _DATABASE_REGISTRY_MODULE + ".DatabaseSessionRegistry"
+
+
+def _forgets_on_logout() -> bool:
+    """Whether a ``forget_on_logout`` receiver is connected to ``user_logged_out``."""
+
+    try:
+        from django.contrib.auth.signals import user_logged_out
+
+        for entry in user_logged_out.receivers:
+            for part in entry:
+                # Receivers are held weakly; a bound classmethod is a WeakMethod.
+                receiver = part() if isinstance(part, weakref.ReferenceType) else part
+                owner = getattr(receiver, "__self__", None)
+                if (
+                    getattr(receiver, "__name__", "") == "forget_on_logout"
+                    and isinstance(owner, type)
+                    and issubclass(owner, SessionSecurityMiddleware)
+                ):
+                    return True
+    except Exception:
+        # Not knowable on this Django version: say so by warning.
+        return False
+    return False
 _BOOLEAN_SETTINGS = (
     ("SESSION_ARMOR_BIND_IP", True),
     ("SESSION_ARMOR_BIND_USER_AGENT", True),
@@ -305,7 +332,8 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
     if (
         getattr(settings, "SESSION_ENGINE", "") == _SIGNED_COOKIES
         and not overrides_revocation
-        and registry is None
+        # A registry ends a signed-out session only if sign-out removes its record.
+        and (registry is None or not _forgets_on_logout())
     ):
         messages.append(
             Warning(
@@ -315,6 +343,17 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
                 "connect forget_on_logout so a signed-out session is refused, or override "
                 "get_sessions_valid_after() so sessions can be revoked.",
                 id="session_armor.W014",
+            )
+        )
+    if (
+        registry == _DATABASE_REGISTRY or type(registry).__module__ == _DATABASE_REGISTRY_MODULE
+    ) and not apps.is_installed("session_armor.adapters.django.registry"):
+        messages.append(
+            Error(
+                "SESSION_ARMOR_REGISTRY is the database registry, but its app is not installed.",
+                hint='Add "session_armor.adapters.django.registry" to INSTALLED_APPS and run '
+                "migrate.",
+                id="session_armor.E006",
             )
         )
     if isinstance(registry, InMemorySessionRegistry) or (

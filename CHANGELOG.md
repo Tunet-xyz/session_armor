@@ -45,7 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `end_all_sessions()` and `sign_out()`); the ended session's next request is
   refused with the new reason `session_ended`, on any session backend. A
   record holds no cookie, session key, nonce or raw address. Turning the
-  registry on signs every user out once.
+  registry on signs every user out once; rotating the state key does not. A
+  registry requires sessions to be bound at login (`require_establish`).
 - `session_armor.adapters.django.registry`: an optional app with a database
   registry (`DatabaseSessionRegistry`, table `session_armor_session`), a
   read-only admin in which deleting a record ends the session, and the
@@ -54,7 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tests and single-process applications.
 - A limit on concurrent sessions: `SESSION_ARMOR_MAX_SESSIONS` with
   `SESSION_ARMOR_SESSION_LIMIT_ACTION` `"evict_oldest"` (the default) or
-  `"refuse"` (`SessionLimitExceeded`; reason `session_limit_exceeded`).
+  `"refuse"` (`establish()` raises `SessionLimitExceeded`). With or without a
+  limit, a user never keeps more than 1,000 session records.
 - A `session.ended` audit event for each session ended on request or by the
   limit, sealed when an audit signing key is set.
 - Network binding: `SESSION_ARMOR_BIND_IPV6_PREFIX` and
@@ -66,12 +68,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SessionSecurityMiddleware.forget_on_logout`, a receiver for
   `user_logged_out`; `sign_out_session()` for FastAPI and Starlette and
   `FlaskSessionArmor.sign_out()`.
-- System check `session_armor.W018` for an in-memory registry in a deployment.
+- System checks `session_armor.W018` for an in-memory registry in a deployment
+  and `session_armor.E006` for the database registry without its app.
   `session_armor.W014` (cookie-held sessions cannot be recalled) is not
-  raised when a registry is configured.
+  raised when a registry is configured and `forget_on_logout` is connected.
 - MCP reference recipes `list_and_end_sessions`,
   `session_records_any_framework` and `ipv6_network_binding`, the six new
-  settings, and the two new termination reasons. A settings review never
+  settings, and the new termination reason. A settings review never
   imports a registry class named in the settings it is given.
 - Guides: [Session records, session limits and network binding](docs/sessions.md),
   [FastAPI, Starlette, Flask and other frameworks](docs/frameworks.md)

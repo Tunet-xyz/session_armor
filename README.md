@@ -196,10 +196,12 @@ arrives.
 | `session_armor.W011` | `SESSION_COOKIE_HTTPONLY` is not `True` |
 | `session_armor.W012` | `SESSION_COOKIE_SAMESITE` is not `'Lax'` or `'Strict'` |
 | `session_armor.W013` | The state key or audit pepper is shorter than 32 bytes |
-| `session_armor.W014` | Signed-cookie sessions with no `get_sessions_valid_after()` cannot be revoked |
+| `session_armor.W014` | Signed-cookie sessions cannot be ended at sign-out: no `get_sessions_valid_after()`, and no session registry with `forget_on_logout` connected |
 | `session_armor.W015` | `SESSION_ARMOR_REQUIRE_ESTABLISH` is `False` (first use binds the session) |
 | `session_armor.W016` | Django is behind a proxy but `SESSION_ARMOR_TRUSTED_PROXY_DEPTH` is `0` |
 | `session_armor.W017` | `SESSION_ARMOR_REQUIRE_BINDING` is `False` |
+| `session_armor.W018` | `SESSION_ARMOR_REGISTRY` is the in-memory registry, which worker processes do not share |
+| `session_armor.E006` | `SESSION_ARMOR_REGISTRY` is the database registry, but its app is not in `INSTALLED_APPS` |
 
 Silence one you have decided to accept with Django's `SILENCED_SYSTEM_CHECKS`.
 Order checks need the middleware to be importable and compare against Django's
@@ -478,8 +480,8 @@ reason is logged at `WARNING` with the `AUDIT_DENIED` prefix:
 `fingerprint_mismatch`, `claim_drift`, `state_integrity_failure`,
 `session_evaluation_error`, `session_not_established` (only with
 `SESSION_ARMOR_REQUIRE_ESTABLISH`), `session_revoked` (only with
-`get_sessions_valid_after()`), `session_ended` and `session_limit_exceeded`
-(only with `SESSION_ARMOR_REGISTRY`), and the four reasons for incomplete,
+`get_sessions_valid_after()`), `session_ended` (only with
+`SESSION_ARMOR_REGISTRY`), and the four reasons for incomplete,
 unsupported, malformed, or future-dated session state (`partial_security_state`,
 `unsupported_security_state`, `invalid_security_state`, and
 `future_security_state`). State is verified before its timestamps are read, so

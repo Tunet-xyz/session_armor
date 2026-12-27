@@ -8,6 +8,7 @@ import hmac
 import json
 import logging
 import secrets
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 
@@ -29,7 +30,6 @@ from ...exceptions import SessionConfigurationError
 from ...registry import (
     LIMIT_EVICT_OLDEST,
     SessionLedger,
-    SessionLimitExceeded,
     SessionRecord,
     SessionRegistry,
     validate_limit,
@@ -49,10 +49,13 @@ _STATE_VERSION = 1
 logger = logging.getLogger("session_armor.session")
 _PREFIX = "_sa_"
 _TIMEOUT_REASONS = frozenset({"absolute_timeout", "idle_timeout"})
-# Violations found after the state's integrity was verified. The session is
-# over for every copy of it, so its registry record is removed too.
+# Violations, found after the state's integrity was verified, that end the
+# session for every copy of its state: the registry record is removed too.
+# An idle timeout is not among them. Client-held state can be an old copy that
+# has idled out while the session is in use elsewhere, so that record is left
+# to expire by its own last-seen time.
 _RECORD_ENDING_REASONS = frozenset(
-    {"session_revoked", "absolute_timeout", "idle_timeout", "fingerprint_mismatch", "claim_drift"}
+    {"session_revoked", "absolute_timeout", "fingerprint_mismatch", "claim_drift"}
 )
 # Bound in place of an absent or empty User-Agent. A valid header value cannot
 # contain NUL, so a session started with a User-Agent never matches one without.
@@ -100,15 +103,27 @@ def _binding_prefixes() -> tuple[int, int]:
     return ipv4, ipv6
 
 
+_registry_lock = threading.Lock()
+
+
+def _shared_registry(path: str) -> SessionRegistry:
+    # One instance per dotted path for the life of the process: an in-memory
+    # registry must not be rebuilt for every request, nor built twice by two
+    # first requests that arrive together.
+    with _registry_lock:
+        return _registry_from_path(path)
+
+
 @functools.lru_cache(maxsize=8)
 def _registry_from_path(path: str) -> SessionRegistry:
-    # One instance per dotted path for the life of the process: an in-memory
-    # registry must not be rebuilt for every request.
     try:
         target = import_string(path)
-    except ImportError as error:
+    except Exception as error:
+        # Also a module that fails while it loads: the database registry's
+        # does when its app is not in INSTALLED_APPS.
         raise SessionConfigurationError(
-            "SESSION_ARMOR_REGISTRY could not be imported."
+            "SESSION_ARMOR_REGISTRY could not be imported. For the database registry, "
+            'add "session_armor.adapters.django.registry" to INSTALLED_APPS.'
         ) from error
     try:
         registry = target() if isinstance(target, type) else target
@@ -116,7 +131,7 @@ def _registry_from_path(path: str) -> SessionRegistry:
         raise SessionConfigurationError(
             "SESSION_ARMOR_REGISTRY names a class that could not be created without arguments."
         ) from error
-    if not isinstance(registry, SessionRegistry):
+    if isinstance(registry, type) or not isinstance(registry, SessionRegistry):
         raise SessionConfigurationError(
             "SESSION_ARMOR_REGISTRY must name a session registry or a class of one."
         )
@@ -143,9 +158,18 @@ def _registry_settings() -> tuple[object, int | None, str, int]:
         )
     if isinstance(configured, str) and not configured:
         raise SessionConfigurationError("SESSION_ARMOR_REGISTRY must not be an empty string.")
-    if configured is not None and not isinstance(configured, str | SessionRegistry):
+    if configured is not None and (
+        isinstance(configured, type) or not isinstance(configured, str | SessionRegistry)
+    ):
         raise SessionConfigurationError(
-            "SESSION_ARMOR_REGISTRY must be a dotted path or a session registry."
+            "SESSION_ARMOR_REGISTRY must be a dotted path or a session registry object."
+        )
+    if configured is not None and not _boolean("SESSION_ARMOR_REQUIRE_ESTABLISH", False):
+        # A session its first request may bind could be bound again from the
+        # same cookie after its record was removed.
+        raise SessionConfigurationError(
+            "SESSION_ARMOR_REGISTRY requires SESSION_ARMOR_REQUIRE_ESTABLISH = True: bind "
+            "sessions at login with establish() or the establish_on_login receiver."
         )
     return configured, max_sessions, action, touch_interval
 
@@ -156,7 +180,7 @@ def _session_ledger() -> SessionLedger | None:
     configured, max_sessions, action, touch_interval = _registry_settings()
     if configured is None:
         return None
-    registry = _registry_from_path(configured) if isinstance(configured, str) else configured
+    registry = _shared_registry(configured) if isinstance(configured, str) else configured
     if not isinstance(registry, SessionRegistry):  # pragma: no cover - validated above
         raise SessionConfigurationError("SESSION_ARMOR_REGISTRY is not a session registry.")
     return SessionLedger(
@@ -166,6 +190,7 @@ def _session_ledger() -> SessionLedger | None:
         max_sessions=max_sessions,
         limit_action=action,
         touch_interval=touch_interval,
+        clock_skew=_seconds("SESSION_ARMOR_CLOCK_SKEW", 60, allow_zero=True),
     )
 
 
@@ -286,10 +311,7 @@ class SessionSecurityMiddleware:
                     # instead of being bound to whichever client presents it.
                     violation = "session_not_established"
                 else:
-                    try:
-                        self._init_session(request, now)
-                    except SessionLimitExceeded:
-                        violation = "session_limit_exceeded"
+                    self._init_session(request, now)
 
             if violation is None:
                 violation = self._validate_state(
@@ -460,7 +482,9 @@ class SessionSecurityMiddleware:
             user_logged_out.connect(MySessionSecurity.forget_on_logout)
 
         Without it the record of a signed-out session stays listed until it
-        idles out. It never fails a logout: a problem is logged.
+        idles out, and a copy of a client-held session (signed cookies) stays
+        valid until then. It never fails a logout: a problem is logged as an
+        error, and the same holds when the registry cannot be reached.
         """
 
         del sender, kwargs
@@ -469,11 +493,9 @@ class SessionSecurityMiddleware:
         try:
             self = cls(lambda _request: HttpResponseBase())
             if _session_ledger() is not None:
-                self._forget(request, user)
-        except SessionConfigurationError:
-            raise
+                self._forget(request, user, level=logging.ERROR)
         except Exception:
-            logger.warning("SessionArmor could not remove a session record", exc_info=True)
+            logger.error("SessionArmor could not remove a session record", exc_info=True)
 
     def _ledger(self) -> SessionLedger:
         ledger = _session_ledger()
@@ -488,43 +510,69 @@ class SessionSecurityMiddleware:
         return subject
 
     def _end_all(self, subject: str, keep: str | None) -> int:
-        ended = self._ledger().end_all(subject, keep=keep)
-        if ended:
-            self._audit_ended(subject, None, "ended_on_request", count=ended)
-        return ended
+        ended: list[str] = []
+        try:
+            return self._ledger().end_all(subject, keep=keep, ended=ended)
+        finally:
+            # Also when the registry failed part of the way: those are ended.
+            if ended:
+                self._audit_ended(subject, None, "ended_on_request", count=len(ended))
 
-    def _forget(self, request, user) -> None:
+    def _forget(self, request, user, *, level: int = logging.WARNING) -> bool:
         """Remove the record of a session that is ending. A registry failure
-        is logged, not raised: the record then lingers until it expires."""
+        is logged, not raised: the record then lingers until it expires.
+        Returns whether the registry answered."""
 
         try:
             ledger = _session_ledger()
-            identifier = self.session_identifier(request, user)
-            if ledger is not None and identifier is not None:
-                ledger.end(self.get_subject_identifier(user), identifier)
+            subject = self.get_subject_identifier(user)
+            nonce = request.session.get("_sa_nonce")
+            if ledger is not None and subject and isinstance(nonce, str) and len(nonce) == 64:
+                # A record stored before a key rotation is named with a retired key.
+                for key in (None, *_fallback_keys()):
+                    ledger.end(
+                        subject, _mac("session-armor:identifier:v1", (nonce, subject), key=key)
+                    )
         except SessionConfigurationError:
             raise
         except Exception:
-            logger.warning("SessionArmor could not remove a session record", exc_info=True)
+            logger.log(level, "SessionArmor could not remove a session record", exc_info=True)
+            return False
+        return True
+
+    def _registered(self, ledger: SessionLedger, nonce: str, subject: str, now: float) -> bool:
+        """Whether the session still has its record. A record named with a
+        retired key is moved to the current key's identifier, so a key rotation
+        does not end sessions."""
+
+        identifier = _mac("session-armor:identifier:v1", (nonce, subject))
+        if ledger.check(subject, identifier, now):
+            return True
+        return any(
+            ledger.migrate(
+                subject, _mac("session-armor:identifier:v1", (nonce, subject), key=key), identifier
+            )
+            for key in _fallback_keys()
+        )
 
     def _register(self, request, user, now: float) -> None:
         ledger = _session_ledger()
         if ledger is None:
             return
-        subject = self.get_subject_identifier(user)
-        ip = get_client_ip(request)
-        label = self.get_client_label(request)
-        record = SessionRecord(
-            subject=subject,
-            session_identifier=_mac(
-                "session-armor:identifier:v1", (request.session["_sa_nonce"], subject)
-            ),
-            established_at=now,
-            last_seen_at=now,
-            ip_hash=hash_ip(ip, length=32) if ip else None,
-            client_label=label if isinstance(label, str) else "",
-        )
         try:
+            subject = self.get_subject_identifier(user)
+            ip = get_client_ip(request)
+            label = self.get_client_label(request)
+            record = SessionRecord(
+                subject=subject,
+                session_identifier=_mac(
+                    "session-armor:identifier:v1", (request.session["_sa_nonce"], subject)
+                ),
+                established_at=now,
+                last_seen_at=now,
+                ip_hash=hash_ip(ip, length=32) if ip else None,
+                client_label=label if isinstance(label, str) else "",
+            )
             evicted = ledger.register(record, now)
         except BaseException:
             # A session that is not registered must not stay bound.
@@ -812,8 +860,7 @@ class SessionSecurityMiddleware:
         ledger = _session_ledger()
         if ledger is not None:
             subject = self.get_subject_identifier(claims_user)
-            identifier = _mac("session-armor:identifier:v1", (nonce, subject))
-            if not ledger.check(subject, identifier, now):
+            if not self._registered(ledger, nonce, subject, now):
                 # Ended from another session, by an administrator, or by the limit.
                 return "session_ended"
         return None

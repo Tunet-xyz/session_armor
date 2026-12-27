@@ -7,7 +7,7 @@ from typing import Any
 
 from django.core.management.base import BaseCommand, CommandError
 
-from ....session import _seconds, _session_ledger
+from ....session import _session_ledger
 from ...store import DatabaseSessionRegistry
 
 
@@ -15,19 +15,17 @@ class Command(BaseCommand):
     help = (
         "Delete session records older than SESSION_ARMOR_ABSOLUTE_TIMEOUT or idle for "
         "longer than SESSION_ARMOR_IDLE_TIMEOUT. Such sessions can no longer be used; "
-        "their records are otherwise removed only when the same user signs in again."
+        "their records are otherwise removed only when the same user's sessions are "
+        "next listed or counted."
     )
 
     def handle(self, *args: Any, **options: Any) -> None:
         ledger = _session_ledger()
         registry = None if ledger is None else ledger.registry
-        if not isinstance(registry, DatabaseSessionRegistry):
+        if ledger is None or not isinstance(registry, DatabaseSessionRegistry):
             raise CommandError("SESSION_ARMOR_REGISTRY is not a DatabaseSessionRegistry.")
-        now = time.time()
-        absolute = _seconds("SESSION_ARMOR_ABSOLUTE_TIMEOUT", 28_800)
-        idle = _seconds("SESSION_ARMOR_IDLE_TIMEOUT", 1_800)
-        touch = getattr(ledger, "_touch_interval", 60)
+        established_before, last_seen_before = ledger.dead_before(time.time())
         deleted = registry.prune(
-            established_before=now - absolute, last_seen_before=now - idle - touch
+            established_before=established_before, last_seen_before=last_seen_before
         )
         self.stdout.write(f"Deleted {deleted} session record(s).")

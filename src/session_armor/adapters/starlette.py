@@ -246,17 +246,19 @@ def establish_session(connection: HTTPConnection, identity: SessionIdentity) -> 
     )
 
 
-def sign_out_session(connection: HTTPConnection, identity: SessionIdentity) -> None:
+def sign_out_session(connection: HTTPConnection, identity: SessionIdentity) -> bool:
     """Forget this session's binding and its registry record. Call it at logout.
 
     Call it before clearing the session: it needs the state to find the
     record. Clearing the rest of the session is the application's job.
+    Returns False when the registry failed and the record could not be
+    removed: a copy of a cookie-held session then stays valid until it expires.
     """
 
     middleware = _middleware(connection)
     if "session" not in connection.scope:
         raise SessionConfigurationError("sign_out_session needs a session middleware.")
-    middleware.guard.sign_out(connection.scope["session"], identity)
+    return middleware.guard.sign_out(connection.scope["session"], identity)
 
 
 def require_trusted_session(

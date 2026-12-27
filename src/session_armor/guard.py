@@ -40,7 +40,6 @@ from .exceptions import SessionConfigurationError
 from .registry import (
     LIMIT_EVICT_OLDEST,
     SessionLedger,
-    SessionLimitExceeded,
     SessionRecord,
     SessionRegistry,
     validate_limit,
@@ -51,10 +50,13 @@ logger = logging.getLogger("session_armor.session")
 _STATE_VERSION = 1
 _PREFIX = "_sa_"
 _TIMEOUT_REASONS = frozenset({"absolute_timeout", "idle_timeout"})
-# Violations found after the state's integrity was verified. The session is
-# over for every copy of it, so its registry record is removed too.
+# Violations, found after the state's integrity was verified, that end the
+# session for every copy of its state: the registry record is removed too.
+# An idle timeout is not among them. Client-held state can be an old copy that
+# has idled out while the session is in use elsewhere, so that record is left
+# to expire by its own last-seen time.
 _RECORD_ENDING_REASONS = frozenset(
-    {"session_revoked", "absolute_timeout", "idle_timeout", "fingerprint_mismatch", "claim_drift"}
+    {"session_revoked", "absolute_timeout", "fingerprint_mismatch", "claim_drift"}
 )
 # Bound in place of an absent or empty User-Agent. A valid header value cannot
 # contain NUL, so a session started with a User-Agent never matches one without.
@@ -264,6 +266,13 @@ class SessionGuard:
             raise TypeError("client_label must be callable.")
         if registry is None and config.max_sessions is not None:
             raise SessionConfigurationError("max_sessions requires a session registry.")
+        if registry is not None and not config.require_establish:
+            # A session its first request may bind could be bound again from
+            # the same cookie after its record was removed.
+            raise SessionConfigurationError(
+                "A session registry requires require_establish=True: bind sessions "
+                "with establish() at login."
+            )
         self.config = config
         self._key = _secret_bytes(config.state_key, "state_key")
         self._fallbacks = tuple(
@@ -281,9 +290,7 @@ class SessionGuard:
         )
         self._sessions_valid_after = sessions_valid_after
         self._client_label = client_label
-        self._network_binding = config.bind_ip and (
-            config.bind_ipv4_prefix != 32 or config.bind_ipv6_prefix != 128
-        )
+        self._network_binding = config.bind_ipv4_prefix != 32 or config.bind_ipv6_prefix != 128
         self._ledger = (
             None
             if registry is None
@@ -294,6 +301,7 @@ class SessionGuard:
                 max_sessions=config.max_sessions,
                 limit_action=config.session_limit_action,
                 touch_interval=config.registry_touch_interval,
+                clock_skew=config.clock_skew,
             )
         )
 
@@ -395,17 +403,24 @@ class SessionGuard:
 
         return self._end_all(subject, None)
 
-    def sign_out(self, session: MutableMapping[str, object], identity: SessionIdentity) -> None:
+    def sign_out(self, session: MutableMapping[str, object], identity: SessionIdentity) -> bool:
         """Remove this session's record and its state. Call it at logout.
 
         Without a registry it only discards the state. The rest of the session
         mapping is the application's to clear.
+
+        Returns False when the record could not be removed because the
+        registry failed. The state is discarded all the same, but a copy of a
+        client-held session (a signed cookie) then stays valid until the record
+        expires: retry, or tell the user.
         """
 
         self._check_identity(identity)
+        removed = True
         if self._ledger is not None:
-            self._forget(session, identity)
+            removed = self._forget(session, identity, level=logging.ERROR)
         self.discard_state(session)
+        return removed
 
     def evaluate(
         self,
@@ -441,10 +456,7 @@ class SessionGuard:
                     # No trust on first use: only establish() binds a session.
                     violation = "session_not_established"
                 else:
-                    try:
-                        self._init(session, identity, client, current)
-                    except SessionLimitExceeded:
-                        violation = "session_limit_exceeded"
+                    self._init(session, identity, client, current)
             if violation is None:
                 violation = self._validate(session, identity, client, current)
             if violation is None:
@@ -499,28 +511,60 @@ class SessionGuard:
             raise SessionConfigurationError("This SessionGuard has no session registry.")
         return self._ledger
 
-    def _identifier(self, nonce: str, subject: str) -> str:
-        return self._mac("session-armor:identifier:v1", (nonce, subject))
+    def _identifier(self, nonce: str, subject: str, key: bytes | None = None) -> str:
+        return self._mac("session-armor:identifier:v1", (nonce, subject), key)
+
+    def _registered(self, nonce: str, subject: str, now: float) -> bool:
+        """Whether the session still has its record.
+
+        A record stored before the state key was rotated is named with a
+        retired key. It is moved to the current key's identifier here, so a
+        rotation does not end sessions.
+        """
+
+        ledger = self._registry_ledger()
+        identifier = self._identifier(nonce, subject)
+        if ledger.check(subject, identifier, now):
+            return True
+        return any(
+            ledger.migrate(subject, self._identifier(nonce, subject, key), identifier)
+            for key in self._fallbacks
+        )
 
     def _end_all(self, subject: str, keep: str | None) -> int:
-        ended = self._registry_ledger().end_all(subject, keep=keep)
-        if ended:
-            self._audit_ended(subject, None, "ended_on_request", count=ended)
-        return ended
+        ended: list[str] = []
+        try:
+            return self._registry_ledger().end_all(subject, keep=keep, ended=ended)
+        finally:
+            # Also when the registry failed part of the way: those are ended.
+            if ended:
+                self._audit_ended(subject, None, "ended_on_request", count=len(ended))
 
-    def _forget(self, session: Mapping[str, object], identity: SessionIdentity) -> None:
+    def _forget(
+        self,
+        session: Mapping[str, object],
+        identity: SessionIdentity,
+        *,
+        level: int = logging.WARNING,
+    ) -> bool:
         """Remove the record of a session that is being terminated.
 
         The mapping is cleared whatever happens here, so a registry failure is
-        logged, not raised: the record then lingers until it expires.
+        logged, not raised: the record then lingers until it expires. Returns
+        whether the registry answered.
         """
 
         try:
-            identifier = self.session_identifier(session, identity)
-            if identifier is not None and self._ledger is not None:
-                self._ledger.end(identity.subject, identifier)
+            nonce = session.get("_sa_nonce")
+            if self._ledger is not None and isinstance(nonce, str) and len(nonce) == 64:
+                for key in (None, *self._fallbacks):
+                    self._ledger.end(
+                        identity.subject, self._identifier(nonce, identity.subject, key)
+                    )
         except Exception:
-            logger.warning("SessionArmor could not remove a session record", exc_info=True)
+            logger.log(level, "SessionArmor could not remove a session record", exc_info=True)
+            return False
+        return True
 
     def _record(
         self,
@@ -545,20 +589,19 @@ class SessionGuard:
     ) -> tuple[tuple[str, str], ...]:
         factors: dict[str, str] = {}
         if self.config.bind_ip:
-            ip = self.client_ip(client)
-            factors["ip"] = (
-                ip
-                if exact
-                else binding_address(
-                    ip, self.config.bind_ipv4_prefix, self.config.bind_ipv6_prefix
-                )
-            )
+            factors["ip"] = self.client_ip(client)
         if self.config.bind_user_agent:
             factors["user_agent"] = client.user_agent or _NO_USER_AGENT
         if client.factors is not None:
             if not isinstance(client.factors, Mapping):
                 raise TypeError("ClientContext.factors must be a mapping.")
             factors.update(client.factors)
+        if not exact and self._network_binding and isinstance(factors.get("ip"), str):
+            # Bind to the client's network instead of its exact address. As in
+            # the Django adapter, this covers an "ip" factor the caller supplied.
+            factors["ip"] = binding_address(
+                factors["ip"], self.config.bind_ipv4_prefix, self.config.bind_ipv6_prefix
+            )
         if len(factors) > MAX_BINDING_FACTORS:
             raise ValueError("too many fingerprint factors.")
         items: list[tuple[str, str]] = []
@@ -717,9 +760,7 @@ class SessionGuard:
             if not claims:
                 session["_sa_claims_mac"] = self._claims_mac(identity)
             session["_sa_state_mac"] = self._state_mac(session, identity)
-        if self._ledger is not None and not self._ledger.check(
-            identity.subject, self._identifier(nonce, identity.subject), now
-        ):
+        if self._ledger is not None and not self._registered(nonce, identity.subject, now):
             # Ended from another session, by an administrator, or by the limit.
             return "session_ended"
         return None

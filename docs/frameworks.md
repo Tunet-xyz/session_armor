@@ -55,7 +55,8 @@ changes or a device is reported lost.
 
 `SessionGuard(config, registry=store)` keeps a record of each session, so a
 user can list their sessions and end one, and the cookie of an ended session
-is refused. See [session records](sessions.md).
+is refused. It needs `require_establish=True`. See
+[session records](sessions.md).
 
 Three more objects carry the inputs:
 

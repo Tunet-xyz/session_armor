@@ -48,6 +48,13 @@ class FakeSession(dict):
         self.clear()
 
 
+@pytest.fixture(autouse=True)
+def _sessions_are_bound_at_login():
+    # A registry requires it; a test of the refusal turns it off again.
+    with override_settings(SESSION_ARMOR_REQUIRE_ESTABLISH=True):
+        yield
+
+
 def ok(_request):
     return HttpResponse("OK")
 
@@ -203,14 +210,42 @@ def test_signing_in_again_on_the_same_session_keeps_one_record(registry) -> None
     assert visit(alice, session, now=NOW + 6)[1].status_code == 200
 
 
-def test_a_timed_out_session_loses_its_record(registry) -> None:
+def test_an_idle_session_is_no_longer_listed(registry) -> None:
     alice = FakeUser()
     session = sign_in(alice)
 
     _, response = visit(alice, session, now=NOW + 1_801)
 
     assert response.status_code == 302
+    # Left to expire by its own last-seen time (idle + touch interval + skew).
+    with at(NOW + 1_801):
+        assert len(SessionSecurityMiddleware(ok).list_sessions(alice)) == 1
+    with at(NOW + 1_800 + 60 + 60 + 1):
+        assert SessionSecurityMiddleware(ok).list_sessions(alice) == ()
     assert registry.records("alice") == ()
+
+
+def test_a_session_past_its_absolute_timeout_loses_its_record(registry) -> None:
+    alice = FakeUser()
+    with override_settings(SESSION_ARMOR_ABSOLUTE_TIMEOUT=3_600, SESSION_ARMOR_IDLE_TIMEOUT=3_000):
+        session = sign_in(alice)
+        _, response = visit(alice, session, now=NOW + 3_601)
+
+    assert response.status_code == 302
+    assert registry.records("alice") == ()
+
+
+def test_a_stale_copy_of_a_cookie_session_cannot_end_the_live_session(registry) -> None:
+    alice = FakeUser()
+    session = sign_in(alice)
+    stale = FakeSession(session)
+    for step in range(1, 4):
+        assert visit(alice, session, now=NOW + step * 900)[1].status_code == 200
+
+    replayed, _ = visit(alice, stale, now=NOW + 2_701)
+
+    assert replayed.session_assurance.reason == "idle_timeout"
+    assert visit(alice, session, now=NOW + 2_702)[1].status_code == 200
 
 
 def test_a_copied_session_that_fails_its_binding_is_ended_for_every_copy(registry) -> None:
@@ -268,7 +303,9 @@ def test_refresh_assurance_withdraws_trust_from_an_ended_session(registry) -> No
 def test_the_engine_and_the_middleware_share_one_registry(registry) -> None:
     alice = FakeUser()
     session = sign_in(alice)
-    engine = SessionGuard(SessionArmorConfig(state_key=KEY), registry=registry)
+    engine = SessionGuard(
+        SessionArmorConfig(state_key=KEY, require_establish=True), registry=registry
+    )
     identity = SessionIdentity("alice", ("alice", "alice@example.com"))
     client = ClientContext(remote_addr="10.0.0.1", user_agent="Laptop/1.0")
 
@@ -309,9 +346,9 @@ def test_the_refuse_action_rejects_the_new_sign_in(registry) -> None:
             SessionSecurityMiddleware(ok).establish(second)
         assert "_sa_nonce" not in second.session
 
-        # Without establish, the first request tries to bind and is refused.
+        # A session that was never bound at login is refused, never bound.
         unbound, response = visit(alice, FakeSession(), ip="10.0.0.2", agent="Phone/1.0")
-        assert unbound.session_assurance.reason == "session_limit_exceeded"
+        assert unbound.session_assurance.reason == "session_not_established"
         assert response.status_code == 302
         assert visit(alice, laptop)[1].status_code == 200
 
@@ -414,7 +451,18 @@ def test_signed_cookie_sessions_with_a_registry_are_not_flagged_as_unrevocable()
             return {message.id for message in checks.check_deployment()}
 
     assert "session_armor.W014" in ids()
-    assert "session_armor.W014" not in ids(SESSION_ARMOR_REGISTRY=DB_REGISTRY)
+    # A registry ends a signed-out cookie session only if sign-out removes its record.
+    assert "session_armor.W014" in ids(SESSION_ARMOR_REGISTRY=DB_REGISTRY)
+
+    class Mine(SessionSecurityMiddleware):
+        pass
+
+    user_logged_out.connect(Mine.forget_on_logout)
+    try:
+        assert "session_armor.W014" not in ids(SESSION_ARMOR_REGISTRY=DB_REGISTRY)
+    finally:
+        user_logged_out.disconnect(Mine.forget_on_logout)
+    assert "session_armor.W014" in ids(SESSION_ARMOR_REGISTRY=DB_REGISTRY)
 
 
 # -- network binding ----------------------------------------------------------
@@ -553,7 +601,11 @@ def test_prune_deletes_only_records_of_sessions_that_are_over() -> None:
     store = DatabaseSessionRegistry()
     now = 2_000_000.0
     store.add(record("live", established_at=now - 100, last_seen_at=now - 10))
-    store.add(record("idle", established_at=now - 5_000, last_seen_at=now - 1_900))
+    # Idle for longer than the idle timeout, the touch interval and the clock
+    # skew together (1800 + 60 + 60): certainly over.
+    store.add(record("idle", established_at=now - 5_000, last_seen_at=now - 1_921))
+    # Inside that margin: another server may still be serving it.
+    store.add(record("maybe", established_at=now - 5_000, last_seen_at=now - 1_900))
     store.add(record("ancient", established_at=now - 30_000, last_seen_at=now - 10))
     out = io.StringIO()
 
@@ -566,7 +618,10 @@ def test_prune_deletes_only_records_of_sessions_that_are_over() -> None:
             call_command("prune_session_records", stdout=out)
 
     assert out.getvalue() == "Deleted 2 session record(s).\n"
-    assert [entry.session_identifier for entry in SessionEntry.objects.all()] == ["live"]
+    assert sorted(entry.session_identifier for entry in SessionEntry.objects.all()) == [
+        "live",
+        "maybe",
+    ]
     _registry_from_path.cache_clear()
 
 
@@ -605,6 +660,219 @@ def test_the_admin_is_read_only_and_can_delete() -> None:
         assert model_admin.last_seen(entry).timestamp() == NOW
 
 
+@pytest.mark.django_db
+def test_deleting_records_in_the_admin_is_audited(caplog) -> None:
+    from django.conf import settings
+
+    installed = [*settings.INSTALLED_APPS, "django.contrib.messages", "django.contrib.admin"]
+    with override_settings(INSTALLED_APPS=installed, SESSION_ARMOR_STATE_KEY=KEY):
+        from django.contrib import admin
+
+        store = DatabaseSessionRegistry()
+        for name in ("a", "b", "c"):
+            store.add(record(name * 64))
+        model_admin = admin.site.get_model_admin(SessionEntry)
+        request = RequestFactory().post("/")
+
+        with caplog.at_level(logging.INFO, logger="security.audit"):
+            model_admin.delete_model(request, SessionEntry.objects.get(session_identifier="a" * 64))
+            model_admin.delete_queryset(request, SessionEntry.objects.all())
+
+    assert SessionEntry.objects.count() == 0
+    events = [json.loads(item.getMessage().split(" ", 1)[1]) for item in caplog.records]
+    assert [event["event"] for event in events] == ["session.ended"] * 3
+    assert sorted(event["sid"] for event in events) == ["a" * 16, "b" * 16, "c" * 16]
+    assert {event["reason"] for event in events} == {"ended_on_request"}
+
+
+# -- key rotation -------------------------------------------------------------
+
+OLD_KEY = "o" * 32
+
+
+def test_rotating_the_state_key_keeps_sessions_and_their_records() -> None:
+    store = InMemorySessionRegistry()
+    alice = FakeUser()
+    with override_settings(SESSION_ARMOR_REGISTRY=store, SESSION_ARMOR_STATE_KEY=OLD_KEY):
+        session = sign_in(alice)
+        (before,) = store.records("alice")
+
+    with override_settings(
+        SESSION_ARMOR_REGISTRY=store,
+        SESSION_ARMOR_STATE_KEY=KEY,
+        SESSION_ARMOR_STATE_KEY_FALLBACKS=[OLD_KEY],
+        SESSION_ARMOR_MAX_SESSIONS=1,
+        SESSION_ARMOR_SESSION_LIMIT_ACTION="refuse",
+    ):
+        request, response = visit(alice, session, now=NOW + 120)
+        assert response.status_code == 200 and request.session_assurance.trusted
+        (after,) = store.records("alice")
+        assert after.session_identifier == request.session_assurance.session_identifier
+        assert after.session_identifier != before.session_identifier
+        assert after.established_at == before.established_at
+        # Still one session against the limit, and it can still be ended.
+        assert visit(alice, session, now=NOW + 121)[1].status_code == 200
+        assert sessions.end_session(request, after.session_identifier) is True
+        assert visit(alice, session, now=NOW + 122)[0].session_assurance.reason == "session_ended"
+
+
+def test_a_django_secret_key_rotation_keeps_sessions_too() -> None:
+    store = InMemorySessionRegistry()
+    alice = FakeUser()
+    with override_settings(SESSION_ARMOR_REGISTRY=store, SECRET_KEY=OLD_KEY):
+        session = sign_in(alice)
+
+    with override_settings(
+        SESSION_ARMOR_REGISTRY=store, SECRET_KEY=KEY, SECRET_KEY_FALLBACKS=[OLD_KEY]
+    ):
+        assert visit(alice, session, now=NOW + 5)[1].status_code == 200
+        assert len(store.records("alice")) == 1
+
+
+def test_logout_after_a_rotation_removes_the_record_under_the_retired_key() -> None:
+    store = InMemorySessionRegistry()
+    alice = FakeUser()
+    with override_settings(SESSION_ARMOR_REGISTRY=store, SESSION_ARMOR_STATE_KEY=OLD_KEY):
+        session = sign_in(alice)
+
+    with override_settings(
+        SESSION_ARMOR_REGISTRY=store,
+        SESSION_ARMOR_STATE_KEY=KEY,
+        SESSION_ARMOR_STATE_KEY_FALLBACKS=[OLD_KEY],
+    ):
+        SessionSecurityMiddleware.forget_on_logout(
+            request=request_for(alice, session=session), user=alice
+        )
+
+    assert store.records("alice") == ()
+
+
+# -- rules a registry brings --------------------------------------------------
+
+
+def test_a_registry_requires_sessions_to_be_bound_at_login() -> None:
+    alice = FakeUser()
+    with override_settings(
+        SESSION_ARMOR_REGISTRY=InMemorySessionRegistry(),
+        SESSION_ARMOR_STATE_KEY=KEY,
+        SESSION_ARMOR_REQUIRE_ESTABLISH=False,
+        MIDDLEWARE=MIDDLEWARE,
+    ):
+        with pytest.raises(SessionConfigurationError, match="REQUIRE_ESTABLISH = True"):
+            visit(alice, FakeSession())
+        assert "session_armor.E001" in {item.id for item in checks.check_configuration()}
+
+
+def test_an_ended_sessions_cookie_is_never_bound_again(registry) -> None:
+    alice = FakeUser()
+    session = sign_in(alice)
+    request, _ = visit(alice, session)
+    sessions.end_all_sessions(alice)
+
+    assert visit(alice, session, now=NOW + 2)[0].session_assurance.reason == "session_ended"
+    again, response = visit(alice, session, now=NOW + 3)
+
+    assert again.session_assurance.reason == "session_not_established"
+    assert response.status_code == 302 and registry.records("alice") == ()
+    del request
+
+
+def test_a_registry_class_as_the_setting_is_refused() -> None:
+    alice = FakeUser()
+    with override_settings(
+        SESSION_ARMOR_REGISTRY=InMemorySessionRegistry, SESSION_ARMOR_STATE_KEY=KEY
+    ):
+        with pytest.raises(SessionConfigurationError, match="registry object"):
+            visit(alice, FakeSession())
+
+
+def test_a_label_hook_that_fails_leaves_the_session_unbound(registry) -> None:
+    class Broken(SessionSecurityMiddleware):
+        def get_client_label(self, request) -> str:
+            raise RuntimeError("no label")
+
+    alice = FakeUser()
+    request = request_for(alice)
+
+    with at(NOW), pytest.raises(RuntimeError, match="no label"):
+        Broken(ok).establish(request)
+
+    assert "_sa_nonce" not in request.session and registry.records("alice") == ()
+
+
+@pytest.mark.django_db
+def test_end_all_reaches_more_records_than_the_store_returns_at_once() -> None:
+    _registry_from_path.cache_clear()
+    SessionEntry.objects.bulk_create(
+        SessionEntry(
+            subject="alice",
+            session_identifier=f"{index:064d}",
+            established_at=NOW,
+            last_seen_at=NOW + index,
+        )
+        for index in range(2_500)
+    )
+    DatabaseSessionRegistry().add(record("b" * 64, subject="bob"))
+
+    with override_settings(SESSION_ARMOR_REGISTRY=DB_REGISTRY, SESSION_ARMOR_STATE_KEY=KEY):
+        assert len(DatabaseSessionRegistry().records("alice")) == 2_000
+        assert sessions.end_all_sessions(FakeUser()) == 2_500
+
+    assert list(SessionEntry.objects.values_list("subject", flat=True)) == ["bob"]
+    _registry_from_path.cache_clear()
+
+
+@pytest.mark.django_db
+def test_a_sign_in_trims_a_subject_with_too_many_records() -> None:
+    _registry_from_path.cache_clear()
+    SessionEntry.objects.bulk_create(
+        SessionEntry(
+            subject="alice",
+            session_identifier=f"{index:064d}",
+            established_at=NOW,
+            last_seen_at=NOW,
+        )
+        for index in range(1_200)
+    )
+
+    with override_settings(SESSION_ARMOR_REGISTRY=DB_REGISTRY, SESSION_ARMOR_STATE_KEY=KEY):
+        session = sign_in(FakeUser())
+        assert visit(FakeUser(), session)[1].status_code == 200
+
+    assert SessionEntry.objects.filter(subject="alice").count() == 1_000
+    _registry_from_path.cache_clear()
+
+
+def test_the_database_registry_needs_its_app() -> None:
+    cookies = "django.contrib.sessions.backends.db"
+
+    def ids(installed) -> set[str]:
+        with override_settings(
+            SESSION_ARMOR_STATE_KEY=KEY,
+            SESSION_ENGINE=cookies,
+            MIDDLEWARE=MIDDLEWARE,
+            SESSION_ARMOR_REGISTRY=DB_REGISTRY,
+        ):
+            with patch.object(checks.apps, "is_installed", return_value=installed):
+                return {message.id for message in checks.check_deployment()}
+
+    assert "session_armor.E006" in ids(False)
+    assert "session_armor.E006" not in ids(True)
+
+
+def test_a_registry_whose_module_fails_to_load_is_a_configuration_error() -> None:
+    _registry_from_path.cache_clear()
+    alice = FakeUser()
+    with override_settings(SESSION_ARMOR_REGISTRY=DB_REGISTRY, SESSION_ARMOR_STATE_KEY=KEY):
+        with patch(
+            "session_armor.adapters.django.session.import_string",
+            side_effect=RuntimeError("Model class doesn't declare an explicit app_label"),
+        ):
+            with pytest.raises(SessionConfigurationError, match="INSTALLED_APPS"):
+                visit(alice, FakeSession())
+    _registry_from_path.cache_clear()
+
+
 # -- failures and sealed events -----------------------------------------------
 
 
@@ -618,13 +886,16 @@ def test_a_record_that_cannot_be_removed_never_keeps_the_session(caplog) -> None
     with override_settings(SESSION_ARMOR_REGISTRY=FailingRemoval(), SESSION_ARMOR_STATE_KEY=KEY):
         session = sign_in(alice)
         with caplog.at_level(logging.WARNING, logger="session_armor.session"):
-            _, response = visit(alice, session, now=NOW + 1_801)
+            _, response = visit(alice, session, ip="203.0.113.9", agent="Other/9")
             SessionSecurityMiddleware.forget_on_logout(
                 request=request_for(alice, session=sign_in(alice)), user=alice
             )
 
     assert response.status_code == 302 and "_sa_nonce" not in session
     assert caplog.text.count("could not remove a session record") == 2
+    # A record left behind at sign-out matters to the operator: it is an error.
+    levels = [item.levelname for item in caplog.records if item.name == "session_armor.session"]
+    assert levels == ["WARNING", "ERROR"]
 
 
 def test_a_registry_that_cannot_be_read_fails_the_request_closed(caplog) -> None:
@@ -660,16 +931,16 @@ def test_a_misconfigured_registry_is_reported_at_logout_and_does_not_block_termi
 ) -> None:
     alice = FakeUser()
     with override_settings(SESSION_ARMOR_STATE_KEY=KEY, SESSION_ARMOR_REGISTRY=5):
-        with pytest.raises(SessionConfigurationError):
+        with caplog.at_level(logging.WARNING, logger="session_armor.session"):
+            # A logout is never failed, whatever is wrong with the settings.
             SessionSecurityMiddleware.forget_on_logout(
                 request=request_for(alice, session=FakeSession()), user=alice
             )
-        request = request_for(alice, session=FakeSession())
-        with caplog.at_level(logging.WARNING, logger="session_armor.session"):
-            response = SessionSecurityMiddleware(ok)._terminate(request, "idle_timeout")
+            request = request_for(alice, session=FakeSession())
+            response = SessionSecurityMiddleware(ok)._terminate(request, "absolute_timeout")
 
     assert response.status_code == 302
-    assert "could not remove a session record" in caplog.text
+    assert caplog.text.count("could not remove a session record") == 2
 
 
 def test_ended_session_events_are_sealed_and_survive_a_broken_audit_logger(

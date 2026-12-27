@@ -427,14 +427,18 @@ def test_sign_out_removes_the_record_and_listing_shows_live_sessions() -> None:
     from session_armor.adapters.starlette import sign_out_session
 
     registry = InMemorySessionRegistry()
-    engine = SessionGuard(SessionArmorConfig(state_key=KEY), registry=registry)
+    engine = SessionGuard(
+        SessionArmorConfig(state_key=KEY, require_establish=True), registry=registry
+    )
     app = build(guard=engine)
 
     @app.post("/logout")
     async def logout(request: Request) -> dict[str, bool]:
-        sign_out_session(request, SessionIdentity("alice", ("alice", "alice@example.com")))
+        removed = sign_out_session(
+            request, SessionIdentity("alice", ("alice", "alice@example.com"))
+        )
         request.session.clear()
-        return {"ok": True}
+        return {"ok": removed}
 
     @app.get("/sessions")
     async def my_sessions(request: Request) -> list[str]:

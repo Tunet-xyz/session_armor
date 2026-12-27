@@ -58,7 +58,7 @@ class DatabaseSessionRegistry:
             .filter(subject=subject, session_identifier=session_identifier)
             .first()
         )
-        return None if entry is None else _record(entry)
+        return None if entry is None or entry.subject != subject else _record(entry)
 
     def touch(self, subject: str, session_identifier: str, seen_at: float) -> None:
         self._entries().filter(
@@ -74,9 +74,15 @@ class DatabaseSessionRegistry:
         return int(deleted) > 0
 
     def records(self, subject: str) -> Sequence[SessionRecord]:
-        # Bounded: a subject can never have more live sessions than this.
+        # The most recently seen, at most this many at a time; the engine asks
+        # again when it must reach every record. A database that compares text
+        # without regard to case also returns other subjects' rows: drop them.
         entries = self._entries().filter(subject=subject).order_by("-last_seen_at")
-        return tuple(_record(entry) for entry in entries[: MAX_SESSIONS_PER_SUBJECT * 2])
+        return tuple(
+            _record(entry)
+            for entry in entries[: MAX_SESSIONS_PER_SUBJECT * 2]
+            if entry.subject == subject
+        )
 
     def prune(self, *, established_before: float, last_seen_before: float) -> int:
         """Delete records of sessions that are over. Returns how many.

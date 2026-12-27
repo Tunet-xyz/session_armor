@@ -36,6 +36,10 @@ ASSUMED_MIDDLEWARE = (
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "session_armor.adapters.django.SessionSecurityMiddleware",
 )
+_IN_MEMORY_REGISTRIES = (
+    "session_armor.registry.InMemorySessionRegistry",
+    "session_armor.InMemorySessionRegistry",
+)
 PLACEHOLDER_KEY = "placeholder-key-of-thirty-2-bytes"[:32]
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 JSON_TYPES: dict[str, tuple[type, ...]] = {
@@ -375,7 +379,12 @@ def _review_result(contract: Mapping[str, Any], arguments: dict[str, Any]) -> di
         else:
             values["MIDDLEWARE"] = list(ASSUMED_MIDDLEWARE)
             notes.append("MIDDLEWARE was not given, so middleware order was not reviewed.")
-        if isinstance(values.get("SESSION_ARMOR_REGISTRY"), str) and values[
+        if values.get("SESSION_ARMOR_REGISTRY") in _IN_MEMORY_REGISTRIES:
+            # SessionArmor's own class: nothing of the caller's is imported.
+            from ..registry import InMemorySessionRegistry
+
+            values["SESSION_ARMOR_REGISTRY"] = InMemorySessionRegistry()
+        elif isinstance(values.get("SESSION_ARMOR_REGISTRY"), str) and values[
             "SESSION_ARMOR_REGISTRY"
         ]:
             # A dotted path would be imported by the checks. Review the other

@@ -153,3 +153,22 @@ def test_prefixes_have_no_effect_when_the_address_is_not_bound() -> None:
     verdict = engine.evaluate(session, ALICE, client("2001:db8:9:9::1"), now=NOW + 1)
 
     assert verdict.ok and verdict.assurance.binding_factors == ("user_agent",)
+
+
+def test_an_address_factor_the_caller_supplies_is_bound_by_network_too() -> None:
+    # As in the Django adapter: an "ip" factor is the client's address, however
+    # it reached the engine.
+    engine = SessionGuard(
+        SessionArmorConfig(state_key=KEY, bind_ip=False, bind_ipv6_prefix=64)
+    )
+    identity = SessionIdentity("alice", ("alice",))
+    home = ClientContext(user_agent="UA", factors={"ip": "2001:db8:1:2::10"})
+    same_network = ClientContext(user_agent="UA", factors={"ip": "2001:db8:1:2:aaaa::1"})
+    elsewhere = ClientContext(user_agent="UA", factors={"ip": "2001:db8:1:3::10"})
+    session: dict[str, object] = {}
+    engine.establish(session, identity, home, now=1_000.0)
+
+    assert engine.evaluate(dict(session), identity, same_network, now=1_001.0).ok
+    assert engine.evaluate(dict(session), identity, elsewhere, now=1_001.0).violation == (
+        "fingerprint_mismatch"
+    )

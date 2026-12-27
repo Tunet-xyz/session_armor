@@ -29,6 +29,12 @@ A session with a registry is valid only while its record exists. Removing the
 record ends the session: its next request is refused with `session_ended`,
 whatever the session backend, signed-cookie sessions included.
 
+A registry requires sessions to be bound at login (`SESSION_ARMOR_REQUIRE_ESTABLISH
+= True`, or `require_establish=True` on `SessionArmorConfig`). Without that, the
+cookie of an ended session would be bound again, as a new session, by the next
+request that presented it. SessionArmor refuses the combination as a
+configuration error.
+
 ## Django
 
 ```python
@@ -39,6 +45,7 @@ INSTALLED_APPS = [
     "session_armor.adapters.django.registry",  # the session_armor_session table
 ]
 SESSION_ARMOR_REGISTRY = "session_armor.adapters.django.registry.store.DatabaseSessionRegistry"
+SESSION_ARMOR_REQUIRE_ESTABLISH = True  # a registry requires it
 ```
 
 Run `manage.py migrate`. Then connect the two receivers, so that a record is
@@ -62,7 +69,27 @@ class AccountsConfig(AppConfig):
 
 **Turning the registry on signs every user out once.** Sessions established
 before it have no record, so each is refused with `session_ended` on its next
-request, and the user signs in again. Plan the change like a key rotation.
+request, and the user signs in again.
+
+Rotating the state key does not. A record is named with the key that was
+current when it was written; while the old key is among the fallbacks
+(`SESSION_ARMOR_STATE_KEY_FALLBACKS`, or `SECRET_KEY_FALLBACKS`), the session's
+next request moves its record to the new key's identifier. The identifier
+shown to the user changes at that request. Keep the old key as a fallback for
+one absolute timeout, as for any rotation.
+
+**Sign-out and cookie-held sessions.** With the signed-cookie session backend
+nothing on the server can delete a session, so sign-out ends it only by
+removing its record: connect `forget_on_logout`, or `check --deploy` keeps
+warning (`session_armor.W014`). If the registry cannot be reached at sign-out,
+the record stays, a copy of the cookie stays valid until it times out, and the
+failure is logged at `ERROR` on the `session_armor.session` logger. The logout
+itself is never failed.
+
+Sign a user out before another signs in on the same browser. Django replaces
+the session when a different user logs in without sending `user_logged_out`,
+so the first user's record stays listed, and counts against their limit, until
+it idles out.
 
 ### An "active sessions" page
 
@@ -117,15 +144,24 @@ class MySessionSecurity(SessionSecurityMiddleware):
 ### Administrators
 
 With `django.contrib.admin` installed, session records appear in the admin.
-They are read-only; deleting a record ends that session. Give the delete
-permission only to staff who may sign users out.
+They are read-only; deleting a record ends that session and writes a
+`session.ended` audit event. Give the delete permission only to staff who may
+sign users out. A row deleted in SQL ends the session too, without an event.
+
+Ending a session takes effect when the database transaction that removed the
+record commits. Inside a transaction that is rolled back (`ATOMIC_REQUESTS`
+and a view that then fails), `end_session()` has returned `True` and written
+its audit event, and the session lives on.
 
 ### Old records
 
 A record is removed when its session is ended, signs out, or is terminated for
-a timeout, a binding mismatch, a claim change or a revocation, and whenever its
-user's sessions are listed or counted. A session that is simply abandoned
-leaves a record until one of those happens. Delete those from a scheduled job:
+its absolute timeout, a binding mismatch, a claim change or a revocation. A
+record whose session has idled out or was abandoned is removed the next time
+its user's sessions are listed or counted, which every sign-in does. An idle
+timeout does not remove the record at once, because with cookie-held sessions
+an old copy of the cookie can idle out while the session itself is in use.
+Delete the rest from a scheduled job:
 
 ```
 python manage.py prune_session_records
@@ -133,7 +169,11 @@ python manage.py prune_session_records
 
 It deletes only records of sessions that can no longer be used: established
 longer ago than `SESSION_ARMOR_ABSOLUTE_TIMEOUT`, or idle for longer than
-`SESSION_ARMOR_IDLE_TIMEOUT` plus `SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL`.
+`SESSION_ARMOR_IDLE_TIMEOUT` plus `SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL`, each
+with `SESSION_ARMOR_CLOCK_SKEW` added so that servers whose clocks differ agree.
+The same rule decides which records are listed and counted. If you lower the
+touch interval, records written under the longer one can look idle up to that
+much early; lower it when few users are signed in, or accept those sign-outs.
 
 ## Limiting concurrent sessions
 
@@ -148,11 +188,17 @@ SESSION_ARMOR_SESSION_LIMIT_ACTION = "evict_oldest"  # the default
 | `"refuse"` | Is refused: `establish()` raises `SessionLimitExceeded` and binds nothing. Catch it in the login view, sign the user out again, and tell them to end a session elsewhere. |
 
 With `"refuse"` and the `establish_on_login` receiver, the receiver logs the
-refusal and the login view continues; the session stays unbound, and with
-`SESSION_ARMOR_REQUIRE_ESTABLISH = True` its next request is refused. Without
-that setting the next request tries to bind, and is refused with
-`session_limit_exceeded`. To show the user a message, call `establish()` in the
-login view yourself and catch the exception.
+refusal and the login view continues; the session stays unbound, and its next
+request is refused with `session_not_established`. To show the user a message,
+call `establish()` in the login view yourself and catch the exception.
+
+"Least recently seen" goes by `last_seen_at`, which trails real activity by up
+to the touch interval: two sessions used within the same minute can be ranked
+either way.
+
+Without a limit, a user still never has more than 1,000 records. A sign-in
+beyond that ends the least recently seen sessions, so that repeated sign-ins
+cannot fill the store.
 
 `"refuse"` lets anyone who holds a user's password keep that user out by
 filling their sessions. Prefer `"evict_oldest"` unless a rule you must follow
@@ -166,16 +212,18 @@ until the next sign-in. Do not rely on it as an exact licence counter.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `SESSION_ARMOR_REGISTRY` | `None` | The dotted path of a registry class that is created without arguments, or a registry object. One registry is created for each process. |
+| `SESSION_ARMOR_REGISTRY` | `None` | The dotted path of a registry class that is created without arguments, or a registry object (not a class). One registry is created for each process. Requires `SESSION_ARMOR_REQUIRE_ESTABLISH = True`. |
 | `SESSION_ARMOR_MAX_SESSIONS` | `None` | The most sessions a user may have at once, 1 to 1000. Needs a registry. |
 | `SESSION_ARMOR_SESSION_LIMIT_ACTION` | `"evict_oldest"` | Or `"refuse"`. |
 | `SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL` | `60` | Write `last_seen_at` at most this often, in seconds. `0` writes on every request. |
 | `SESSION_ARMOR_BIND_IPV4_PREFIX` | `32` | Bind to an IPv4 network of this prefix length, 24 to 32. `32` is the exact address. |
 | `SESSION_ARMOR_BIND_IPV6_PREFIX` | `128` | Bind to an IPv6 network of this prefix length, 48 to 128. `128` is the exact address. |
 
-`manage.py check` reports an invalid value as `session_armor.E001`, and
+`manage.py check` reports an invalid value as `session_armor.E001`.
 `check --deploy` warns (`session_armor.W018`) when the registry is the
-in-memory one, which every worker process would hold separately.
+in-memory one, which every worker process would hold separately, and reports
+`session_armor.E006` when the database registry is named but its app is not
+installed.
 
 ## The registry is part of the decision
 
@@ -207,13 +255,18 @@ from session_armor import SessionRecord
 class RedisSessionRegistry:
     def add(self, record: SessionRecord) -> None: ...            # insert or replace
     def get(self, subject: str, session_identifier: str) -> SessionRecord | None: ...
-    def touch(self, subject: str, session_identifier: str, last_seen_at: float) -> None: ...
+    def touch(self, subject: str, session_identifier: str, seen_at: float) -> None: ...
     def remove(self, subject: str, session_identifier: str) -> bool: ...
     def records(self, subject: str) -> tuple[SessionRecord, ...]: ...
 ```
 
 `touch` must never create a record: a record that was removed stays removed.
-`get` and `remove` must match the subject as well as the identifier.
+`get` and `remove` must match the subject as well as the identifier, exactly:
+a store that compares text without regard to case must not return `Alice`'s
+record for `alice`. `remove` returns whether this call removed a record.
+`records` may return a subject's records a part at a time, the most recently
+seen first; SessionArmor asks again when it must reach all of them. Read from
+the store you write to: a replica that lags can show an ended session as live.
 `InMemorySessionRegistry` is the reference implementation, for tests and
 single-process applications.
 
@@ -223,7 +276,7 @@ Pass the registry to the engine. The limit is part of the configuration:
 
 ```python
 guard = SessionGuard(
-    SessionArmorConfig(state_key=KEY, max_sessions=3),
+    SessionArmorConfig(state_key=KEY, max_sessions=3, require_establish=True),
     registry=RedisSessionRegistry(),
     client_label=lambda client: describe_device(client.user_agent),  # optional
 )
@@ -236,11 +289,13 @@ guard = SessionGuard(
 | `guard.end_session(subject, session_identifier)` | End one session |
 | `guard.end_other_sessions(subject, keep)` | End every session except `keep` |
 | `guard.end_all_sessions(subject)` | End every session |
-| `guard.sign_out(session, identity)` | At logout: remove the record and the state |
+| `guard.sign_out(session, identity)` | At logout: remove the record and the state. `False` when the registry failed |
 
 The adapters wrap the last one: `sign_out_session(request, identity)` in
 `session_armor.adapters.starlette` and `FlaskSessionArmor.sign_out(identity)`.
-Call it before clearing the session.
+Call it before clearing the session. These frameworks keep the session in a
+signed cookie, so a `False` result means a copy of that cookie stays valid
+until the record expires: log it, and retry or tell the user.
 
 Take `subject` from the verified session, never from the request's data:
 
@@ -266,7 +321,8 @@ when an audit signing key is set:
 | `count` | With `ended_on_request` for several sessions at once: how many |
 
 The ended session's own next request is then recorded as `session.terminated`
-with the reason `session_ended`.
+with the reason `session_ended`. When ending several sessions fails part of the
+way, the event counts the sessions that were ended before the failure.
 
 ## Network binding
 
@@ -291,10 +347,16 @@ Prefixes shorter than /24 and /48 are refused.
 
 An IPv4 address written as IPv6 (`::ffff:203.0.113.7`) follows the IPv4 prefix.
 
-Changing a prefix does not sign anyone out. A session bound to an exact address
-is accepted from that address and re-bound to the network on that request;
-from then on any address in the network is accepted. Going back from a network
-to exact addresses does sign out sessions bound to a network.
+Moving from exact addresses to a network does not sign anyone out. A session
+bound to an exact address is accepted from that address and re-bound to the
+network on that request; from then on any address in the network is accepted.
+Every other change of prefix signs out the sessions bound under the old one:
+going back from a network to exact addresses, and changing one network size
+for another (a /64 to a /56).
+
+The whole address is compared apart from the prefix: an IPv6 zone identifier
+is ignored, and clients behind a NAT64 gateway (`64:ff9b::/96`) share one
+network at any IPv6 prefix of 96 or shorter.
 
 The address in audit events (`ip_hash`) stays the pseudonym of the exact
 address, whatever the prefix.

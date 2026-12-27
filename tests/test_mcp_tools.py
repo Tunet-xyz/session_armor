@@ -481,6 +481,30 @@ def test_a_registry_named_in_a_review_is_never_imported() -> None:
     )
 
 
+def test_a_review_reports_the_in_memory_registry() -> None:
+    for path in (
+        "session_armor.registry.InMemorySessionRegistry",
+        "session_armor.InMemorySessionRegistry",
+    ):
+        result = review({**HARDENED, "SESSION_ARMOR_REGISTRY": path})
+
+        assert result["isError"] is False and finding_ids(result) == ["session_armor.W018"]
+        assert not any("was not imported" in note for note in result["structuredContent"]["notes"])
+
+
+def test_a_review_says_a_registry_needs_sessions_bound_at_login() -> None:
+    result = review(
+        {
+            **HARDENED,
+            "SESSION_ARMOR_REGISTRY": "app.Registry",
+            "SESSION_ARMOR_REQUIRE_ESTABLISH": False,
+        }
+    )
+
+    assert "session_armor.E001" in finding_ids(result)
+    assert "SESSION_ARMOR_REQUIRE_ESTABLISH = True" in str(result["structuredContent"])
+
+
 def test_a_review_still_checks_the_other_registry_settings() -> None:
     limit_without_registry = review({**HARDENED, "SESSION_ARMOR_MAX_SESSIONS": 3})
     bad_limit = review(

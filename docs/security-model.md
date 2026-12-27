@@ -28,7 +28,7 @@ SessionArmor assumes the application already uses:
 
 - A fingerprint is not device identity. A stolen cookie replayed from a sufficiently similar request context may not be detected.
 - IP binding can produce false positives on mobile networks, corporate egress pools, VPNs, and privacy relays. Override `get_fingerprint_factors()` or disable individual inputs when the deployment requires it. For IPv6 clients that change address inside their network, bind to the network (`SESSION_ARMOR_BIND_IPV6_PREFIX = 64`) before turning the binding off; see [network binding](sessions.md#network-binding).
-- A session registry puts its store on the path of every protected request, and a store that cannot be read refuses requests. A session limit is checked at sign-in and is not exact under simultaneous sign-ins. See [session records](sessions.md).
+- A session registry puts its store on the path of every protected request, and a store that cannot be read refuses requests. A session limit is checked at sign-in and is not exact under simultaneous sign-ins. Ending a session takes effect when the store's write commits, and a failed removal at sign-out leaves a cookie-held session valid until it times out. See [session records](sessions.md).
 - Trusting the wrong `X-Forwarded-For` hop can make the fingerprint attacker-controlled. Set the proxy depth from the actual deployment topology, not from a generic example.
 - Audit pseudonymization reduces direct exposure but does not make logs anonymous. Deterministic tokens and custom fields can still be personal data.
 - `GateMiddleware` is not a replacement for object-level authorization. Revocable entitlements should use normal TTL rechecks, `get_state_version()`, explicit invalidation, or a bounded `sticky_pass_max_age`.
@@ -67,7 +67,7 @@ guide.
 | Idle timeout | 30 minutes | Balance exposure against expected user workflows. |
 | IP binding | Enabled | Tune for mobile, VPN, and proxy behavior. |
 | Network binding | Exact address | Shorten `SESSION_ARMOR_BIND_IPV6_PREFIX` to 64 where IPv6 clients are signed out by address changes. Shorten the IPv4 prefix only with a reason: a /24 can be a whole office or carrier range. |
-| Session registry and limit | Off | Turn the registry on to list and end single sessions; it signs every user out once. Prefer `"evict_oldest"` to `"refuse"` for a limit. |
+| Session registry and limit | Off | Turn the registry on, with `SESSION_ARMOR_REQUIRE_ESTABLISH = True`, to list and end single sessions; it signs every user out once. Prefer `"evict_oldest"` to `"refuse"` for a limit. |
 | User-Agent binding | Enabled | Treat as a weak continuity signal, not identity proof. |
 | Establishment required | Off | Turn `SESSION_ARMOR_REQUIRE_ESTABLISH` on once every login calls `establish()` (or the `establish_on_login` receiver is connected); until then the first request binds the session. |
 | Trusted proxy depth | 0 | Forwarded headers are ignored until both an exact depth and exact trusted CIDRs are configured. |

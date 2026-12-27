@@ -6,7 +6,15 @@ from datetime import datetime, timezone
 
 from django.contrib import admin
 
+from ..session import SessionSecurityMiddleware
 from .models import SessionEntry
+
+
+def _audit(subject: str, session_identifier: str, count: int) -> None:
+    # The same session.ended event the middleware writes when a user ends one.
+    SessionSecurityMiddleware(lambda _request: None)._audit_ended(  # type: ignore[arg-type,return-value]
+        subject, session_identifier, "ended_on_request", count=count
+    )
 
 
 @admin.register(SessionEntry)
@@ -32,6 +40,17 @@ class SessionEntryAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
 
     def has_change_permission(self, request, obj=None) -> bool:  # type: ignore[no-untyped-def]
         return False
+
+    def delete_model(self, request, obj) -> None:  # type: ignore[no-untyped-def]
+        subject, identifier = obj.subject, obj.session_identifier
+        super().delete_model(request, obj)
+        _audit(subject, identifier, 1)
+
+    def delete_queryset(self, request, queryset) -> None:  # type: ignore[no-untyped-def]
+        ended = list(queryset.values_list("subject", "session_identifier"))
+        super().delete_queryset(request, queryset)
+        for subject, identifier in ended:
+            _audit(subject, identifier, 1)
 
     @admin.display(description="established", ordering="established_at")
     def established(self, entry: SessionEntry) -> datetime:
