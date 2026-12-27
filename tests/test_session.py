@@ -465,7 +465,11 @@ class TestTerminationAudit:
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         assert request.session == {"_flushed": True}
-        assert audit_events(caplog) == [(logging.WARNING, "AUDIT_DENIED", terminated(reason))]
+        # A binding mismatch also names the factor that changed, never its value.
+        named = {"factors": ["user_agent"]} if reason == "fingerprint_mismatch" else {}
+        assert audit_events(caplog) == [
+            (logging.WARNING, "AUDIT_DENIED", terminated(reason, **named))
+        ]
         for detail in ("/private/area/", "10.0.0.1", "Agent"):
             assert detail not in caplog.text
 
@@ -489,6 +493,7 @@ class TestTerminationAudit:
         (level, prefix, entry) = audit_events(caplog)[0]
         assert (level, prefix, entry["seq"]) == (logging.WARNING, "AUDIT_DENIED", 1)
         assert {name: entry[name] for name in terminated("x")} == terminated("fingerprint_mismatch")
+        assert entry["factors"] == ["user_agent"]
         report = verify_audit_log(lines, b"s" * 32, chains_start_at_one=True)
         assert report.ok and report.verified == 1
         assert not verify_audit_log([lines[0].replace("user-123", "user-999")], b"s" * 32).ok
@@ -529,7 +534,7 @@ class TestTerminationAudit:
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         assert audit_events(caplog) == [
-            (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch"))
+            (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch", factors=["user_agent"]))
         ]
 
     def test_request_and_termination_events_name_the_same_subject_and_address(self, caplog):
@@ -542,7 +547,7 @@ class TestTerminationAudit:
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         termination, completed = audit_events(caplog)
-        assert termination == (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch"))
+        assert termination == (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch", factors=["user_agent"]))
         assert completed[2]["event"] == "request.completed"
         assert completed[2]["status"] == 302
         assert completed[2]["uid"] == termination[2]["uid"] == "user-123"
@@ -604,7 +609,7 @@ class TestTerminationAudit:
         with caplog.at_level(logging.DEBUG, logger="example.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         assert audit_events(caplog, "example.audit") == [
-            (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch"))
+            (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch", factors=["user_agent"]))
         ]
         assert audit_events(caplog) == []
 
@@ -620,7 +625,7 @@ class TestTerminationAudit:
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         assert audit_events(caplog) == [
-            (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch"))
+            (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch", factors=["user_agent"]))
         ]
 
     @pytest.mark.parametrize("name", ["", None, b"security.audit"])

@@ -20,11 +20,13 @@ from django.conf import settings
 from django.core.checks import CheckMessage, Error, Tags, Warning, register
 from django.utils.module_loading import import_string
 
+from ...binding import OBSERVE
 from ...exceptions import SessionConfigurationError
 from ...registry import InMemorySessionRegistry
 from .gate import GateMiddleware
 from .session import (
     SessionSecurityMiddleware,
+    _binding_enforcement,
     _binding_prefixes,
     _boolean,
     _fallback_keys,
@@ -32,6 +34,7 @@ from .session import (
     _registry_settings,
     _seconds,
     _session_ledger,
+    _user_agent_binding,
 )
 from .utils import _audit_pepper, _audit_sealer, _proxy_depth, _proxy_networks
 
@@ -133,6 +136,8 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
         _proxy_depth,
         lambda: _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ())),
         _binding_prefixes,
+        _user_agent_binding,
+        _binding_enforcement,
         # Validates the settings and then imports the registry, as a request does.
         _session_ledger,
     ]
@@ -310,6 +315,7 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
         bind_ip = _boolean("SESSION_ARMOR_BIND_IP", True)
         proxy_depth = _proxy_depth()
         registry = _registry_settings()[0]
+        observing = _binding_enforcement() == OBSERVE
     except SessionConfigurationError:
         # check_configuration() reports the invalid setting itself.
         return messages
@@ -403,6 +409,17 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
                 hint="Set SESSION_ARMOR_REQUIRE_BINDING = True and keep at least one "
                 "binding factor.",
                 id="session_armor.W017",
+            )
+        )
+    if observing:
+        messages.append(
+            Warning(
+                'SESSION_ARMOR_BINDING_ENFORCEMENT is "observe": a session used from a '
+                "client it was not bound to is not ended. The change is only audited "
+                "(session.binding_changed), and evidence names no binding factors.",
+                hint="Observe to measure how often bindings change, then set "
+                'SESSION_ARMOR_BINDING_ENFORCEMENT = "enforce".',
+                id="session_armor.W019",
             )
         )
     return messages

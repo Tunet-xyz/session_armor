@@ -60,6 +60,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where a signed-in user is sent to prove the method.
 - A `session.authentication_recorded` audit event, sealed when an audit
   signing key is set.
+- `SESSION_ARMOR_USER_AGENT_BINDING = "stable"` (`user_agent_binding` on
+  `SessionArmorConfig`) binds a session to the User-Agent without its version
+  numbers, so a browser or operating-system update no longer ends the session;
+  another browser, platform or kind of device still does. The default stays
+  `"exact"`. Sessions bound to the exact header are accepted from it and
+  re-bound, so the change signs nobody out once every instance has it.
+- `SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"` (`binding_enforcement`)
+  keeps a session whose client changed, writes a `session.binding_changed`
+  audit event, re-binds the session and calls `on_binding_change` (a method of
+  the Django middleware, an option of the Starlette and Flask adapters;
+  `SessionVerdict.binding_changed` and `.changed_factors` with the engine).
+  Evidence names no binding factors while observing, and `check --deploy`
+  warns with the new `session_armor.W019`.
+- A `session.terminated` event for `fingerprint_mismatch` now has a `factors`
+  field naming the binding factors that changed, from keyed per-factor digests
+  stored with the session (`_sa_factors`), which hold neither a factor's name
+  nor its value. The digests decide nothing about whether a session is
+  accepted.
 - `authentication=` on `session_armor.testing.trusted_assurance()` and
   `authentication_methods=` on `established_session()` and the Django
   `force_login()` helper.

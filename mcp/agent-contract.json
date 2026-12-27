@@ -54,14 +54,14 @@
       "data": {
         "middleware": ["session_armor.adapters.django.SessionSecurityMiddleware", "session_armor.adapters.django.AuditMiddleware", "session_armor.adapters.django.GateMiddleware"],
         "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode", "AuditSealer", "AuditLogReport", "StepUpRequirement", "SessionGuard", "SessionArmorConfig", "SessionIdentity", "ClientContext", "SessionVerdict", "SessionRecord", "SessionRegistry", "InMemorySessionRegistry", "SessionLimitExceeded"],
-        "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY", "SESSION_ARMOR_BIND_IPV4_PREFIX", "SESSION_ARMOR_BIND_IPV6_PREFIX", "SESSION_ARMOR_REGISTRY", "SESSION_ARMOR_MAX_SESSIONS", "SESSION_ARMOR_SESSION_LIMIT_ACTION", "SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL"],
+        "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY", "SESSION_ARMOR_BIND_IPV4_PREFIX", "SESSION_ARMOR_BIND_IPV6_PREFIX", "SESSION_ARMOR_REGISTRY", "SESSION_ARMOR_MAX_SESSIONS", "SESSION_ARMOR_SESSION_LIMIT_ACTION", "SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL", "SESSION_ARMOR_USER_AGENT_BINDING", "SESSION_ARMOR_BINDING_ENFORCEMENT"],
         "extensionPoints": ["exempt_paths", "get_fingerprint_factors(request)", "binding_digests(request)", "get_critical_claims(user)", "rebaseline_claims(request, user=None, *, refresh_assurance=False)", "refresh_assurance(request, user=None)", "establish(request, user=None)", "SessionSecurityMiddleware.establish_on_login (user_logged_in receiver)", "get_sessions_valid_after(user)", "get_login_url(request)", "SessionSecurityMiddleware.has_state(session)", "SessionSecurityMiddleware.discard_state(session)", "get_user_identity(request)", "AuditMiddleware.get_audit_path(request)", "GateMiddleware.check(request) -> GateDecision", "GateMiddleware.on_reject(request, decision)", "GateMiddleware.get_state_version(request)", "GateMiddleware.get_cached_decision(request)", "GateMiddleware.error_cache_ttl", "GateMiddleware.follow_session_exemptions"],
         "agentAccess": {
           "canUse": ["public README", "installed package imports", "user-provided settings snippets", "redacted audit examples"],
           "cannotUse": ["private source code", "production sessions", "raw personal data", "unapproved security policy changes"]
         },
         "djangoApp": "session_armor.adapters.django (optional; registers the system checks)",
-        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018"],
+        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019"],
         "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "session_ended", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"],
         "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"],
         "viewDecorators": ["session_armor.adapters.django.require_trusted_session"],
@@ -202,6 +202,12 @@
           "goal": "Record the authentication methods a session proved (at sign-in and later) and require a method and its age for a sensitive action (recipe step_up_by_method).",
           "modes": ["mcp-tools", "python-api"],
           "approval": "user chooses the method names and which views need them; the application verifies each method and SessionArmor only records it, so recording a method that was not verified grants what it guards"
+        },
+        {
+          "id": "tune_binding",
+          "goal": "Stop legitimate users being signed out by browser updates or address changes: read the factors field of fingerprint_mismatch terminations, set SESSION_ARMOR_USER_AGENT_BINDING to stable or bind to the IPv6 network, and measure with SESSION_ARMOR_BINDING_ENFORCEMENT observe before enforcing (recipe binding_that_fits_real_users).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "required: stable and network binding accept more clients, and observe stops no copied cookie; the user decides each and how long observing lasts"
         }
       ]
     },
@@ -302,6 +308,11 @@
             "requires": "SessionArmor 1.3 or later",
             "code": "# settings.py (Django). With the engine: SessionArmorConfig(bind_ipv6_prefix=64).\nSESSION_ARMOR_BIND_IP = True\n# IPv6 devices rotate their address inside their /64 (privacy extensions).\n# Bind to that network instead of the exact address.\nSESSION_ARMOR_BIND_IPV6_PREFIX = 64\n# IPv4 stays exact. 24 would accept any client in the same /24, for example\n# everyone behind one office or carrier range, so shorten it only if you must.\nSESSION_ARMOR_BIND_IPV4_PREFIX = 32\n\n# Sessions bound to an exact address before this change keep working from that\n# address and are re-bound to the network on their next request. A copied\n# cookie replayed from the same network is no longer caught by the address:\n# keep binding the User-Agent, and add a device factor if you have one.\n"
           },
+          "binding_that_fits_real_users": {
+            "summary": "Keep sessions across browser updates with a stable User-Agent binding, and measure binding changes by factor before enforcing them.",
+            "requires": "SessionArmor[django] 1.3 or later (the same options exist on SessionArmorConfig as user_agent_binding and binding_enforcement)",
+            "code": "# settings.py\n# Bind to the User-Agent without its version numbers. A browser update no longer\n# signs the user out; another browser, platform or kind of device still does.\n# Sessions bound to the exact header keep working and are re-bound.\nSESSION_ARMOR_USER_AGENT_BINDING = \"stable\"\n# IPv6 devices change address inside their /64: bind to that network.\nSESSION_ARMOR_BIND_IPV6_PREFIX = 64\n\n# Optional, for a limited time, and only as your own decision: measure before\n# you enforce. Uncomment to audit a binding change as session.binding_changed\n# and keep the session. That stops no copied cookie, evidence then names no\n# binding factors, and check --deploy warns with session_armor.W019. Before\n# you enforce again, end the sessions that changed: each is bound to whoever\n# used it last.\n# SESSION_ARMOR_BINDING_ENFORCEMENT = \"observe\"\n\n\n# security.py\nimport logging\n\nfrom session_armor.adapters.django import SessionSecurityMiddleware\n\nlogger = logging.getLogger(__name__)\n\n\nclass ObservingSessionSecurity(SessionSecurityMiddleware):\n    def on_binding_change(self, request, factors):\n        # Called only while observing. factors names what changed, such as\n        # (\"ip\",) or (\"user_agent\",); it is empty when that cannot be told.\n        # Tell the user about a new device here, or count changes by factor.\n        logger.info(\"binding changed: %s\", \",\".join(factors) or \"unknown\")\n\n\n# What to read in the audit log (logger \"security.audit\"):\n#   observing:  {\"event\": \"session.binding_changed\", \"factors\": [\"ip\"], \"sid\": ..., \"uid\": ...}\n#               (count sessions by sid, not events: an event can repeat)\n#   enforcing:  {\"event\": \"session.terminated\", \"reason\": \"fingerprint_mismatch\",\n#                \"factors\": [\"user_agent\"], \"uid\": ...}\n# Many [\"ip\"]: shorten the IPv6 prefix. Many [\"user_agent\"]: use \"stable\".\n"
+          },
           "fastapi_sessions": {
             "summary": "Verify sessions in a FastAPI or Starlette app: bind at login, verify every request, require a recent login for a sensitive route.",
             "requires": "SessionArmor[fastapi] (or SessionArmor[starlette]) 1.3 or later",
@@ -353,7 +364,19 @@
             "default": true,
             "type": "boolean",
             "effect": "Binds the session to the User-Agent header.",
-            "guidance": "A weak signal on its own: any client can send any value. Browser updates change it and end the session."
+            "guidance": "A weak signal on its own: any client can send any value. With SESSION_ARMOR_USER_AGENT_BINDING = \"exact\" a browser update changes it and ends the session; \"stable\" does not."
+          },
+          "SESSION_ARMOR_USER_AGENT_BINDING": {
+            "default": "exact",
+            "type": "string, \"exact\" or \"stable\"",
+            "effect": "What of the User-Agent a session is bound to: the exact header, or the header with every version number removed (browser, engine and platform stay).",
+            "guidance": "Set \"stable\" so that a browser or operating-system update does not sign users out: Chrome's User-Agent changes its major version about every four weeks. Sessions bound to the exact header keep working after the change and are re-bound on their next request. A different browser or kind of device still ends the session."
+          },
+          "SESSION_ARMOR_BINDING_ENFORCEMENT": {
+            "default": "enforce",
+            "type": "string, \"enforce\" or \"observe\"",
+            "effect": "What a binding change does: \"enforce\" ends the session with fingerprint_mismatch; \"observe\" keeps it, binds it to the new client, writes a session.binding_changed audit event and calls on_binding_change().",
+            "guidance": "Use \"observe\" for a limited time to measure how often each factor changes before you enforce. While it is on, a copied cookie is not stopped, evidence names no binding factors, and check --deploy warns (session_armor.W019)."
           },
           "SESSION_ARMOR_BIND_IPV4_PREFIX": {
             "default": 32,
@@ -466,7 +489,7 @@
           "fingerprint_mismatch": {
             "logLevel": "WARNING",
             "meaning": "A bound continuity factor (IP address, User-Agent, or a custom factor) differs from the one the session was bound to.",
-            "fix": "A copied cookie, or a legitimate network or browser change. binding_digests(request) shows which factor changed without exposing its value. If addresses change legitimately, bind a steadier factor."
+            "fix": "A copied cookie, or a legitimate network or browser change. The event's factors field names the factors that changed (for sessions bound by 1.3 or later). If addresses change legitimately, bind to the network (SESSION_ARMOR_BIND_IPV6_PREFIX); if browser updates end sessions, set SESSION_ARMOR_USER_AGENT_BINDING = \"stable\"; to measure before enforcing, SESSION_ARMOR_BINDING_ENFORCEMENT = \"observe\"."
           },
           "claim_drift": {
             "logLevel": "WARNING",
@@ -604,6 +627,11 @@
             "level": "warning (deploy)",
             "meaning": "SESSION_ARMOR_REQUIRE_BINDING is False.",
             "fix": "Set it to True and keep at least one binding factor."
+          },
+          "session_armor.W019": {
+            "level": "warning (deploy)",
+            "meaning": "SESSION_ARMOR_BINDING_ENFORCEMENT is \"observe\": a binding change is audited and the session is not ended.",
+            "fix": "Observe to measure, then set it to \"enforce\"."
           },
           "session_armor.W018": {
             "level": "warning (deploy)",

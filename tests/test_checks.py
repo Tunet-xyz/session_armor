@@ -121,6 +121,10 @@ def test_missing_middleware_is_reported(middleware) -> None:
         {"SESSION_ARMOR_TRUSTED_PROXY_DEPTH": 1},
         {"SESSION_ARMOR_BIND_IP": "yes"},
         {"SESSION_ARMOR_BIND_USER_AGENT": 1},
+        {"SESSION_ARMOR_USER_AGENT_BINDING": "family"},
+        {"SESSION_ARMOR_USER_AGENT_BINDING": True},
+        {"SESSION_ARMOR_BINDING_ENFORCEMENT": "off"},
+        {"SESSION_ARMOR_BINDING_ENFORCEMENT": None},
         {"SESSION_ARMOR_DETECT_CLAIM_DRIFT": None},
         {"SESSION_ARMOR_REQUIRE_BINDING": "true"},
         {"SESSION_ARMOR_REQUIRE_ESTABLISH": 0},
@@ -131,6 +135,22 @@ def test_missing_middleware_is_reported(middleware) -> None:
 )
 def test_each_invalid_setting_is_an_error(settings) -> None:
     assert configuration(**settings) == ["session_armor.E001"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"SESSION_ARMOR_BINDING_ENFORCEMENT": "off"},
+        {"SESSION_ARMOR_USER_AGENT_BINDING": "family"},
+        {"SESSION_ARMOR_BIND_IPV6_PREFIX": 8},
+    ],
+)
+def test_the_deployment_check_leaves_an_invalid_setting_to_the_configuration_check(
+    settings,
+) -> None:
+    assert configuration(**settings) == ["session_armor.E001"]
+    assert "session_armor.W019" not in deployment(**settings)
+
 
 
 def test_every_invalid_setting_is_reported_at_once() -> None:
@@ -232,6 +252,7 @@ def test_a_trusted_session_gate_needs_the_session_middleware_before_it() -> None
         ({"SECURE_PROXY_SSL_HEADER": ("HTTP_X_FORWARDED_PROTO", "https")}, "session_armor.W016"),
         ({"USE_X_FORWARDED_HOST": True}, "session_armor.W016"),
         ({"SESSION_ARMOR_REQUIRE_BINDING": False}, "session_armor.W017"),
+        ({"SESSION_ARMOR_BINDING_ENFORCEMENT": "observe"}, "session_armor.W019"),
     ],
 )
 def test_each_deployment_weakness_is_a_warning(settings, expected) -> None:

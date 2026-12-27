@@ -174,3 +174,16 @@ def test_a_session_that_recorded_no_method_never_meets_a_method_requirement():
         == "recent_authentication_required"
     )
     assert assurance_failure(request, now=1_000.0) is None
+
+
+@pytest.mark.django_db
+def test_observed_binding_is_not_bound_evidence_for_access_gate(settings) -> None:
+    settings.SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"
+    request = evaluated(now=1_000.0)
+
+    # Nothing is enforced, so nothing is vouched for: the default policy denies.
+    assert assurance_failure(request, now=1_001.0) == "binding_required"
+    named = assurance_failure(request, now=1_001.0, required_binding_factors={"ip"})
+    assert named in {"binding_required", "binding_factor_required"}
+    # The application says so explicitly for as long as it observes.
+    assert assurance_failure(request, now=1_001.0, require_binding=False) is None

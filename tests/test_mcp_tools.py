@@ -512,6 +512,17 @@ def test_a_review_still_checks_the_other_registry_settings() -> None:
     )
     bad_prefix = review({**HARDENED, "SESSION_ARMOR_BIND_IPV6_PREFIX": 8})
     wrong_type = review({**HARDENED, "SESSION_ARMOR_REGISTRY": 5})
+    bad_enforcement = review({**HARDENED, "SESSION_ARMOR_BINDING_ENFORCEMENT": "audit"})
+    bad_agent = review({**HARDENED, "SESSION_ARMOR_USER_AGENT_BINDING": "family"})
 
-    for result in (limit_without_registry, bad_limit, bad_prefix, wrong_type):
+    for result in (
+        limit_without_registry,
+        bad_limit,
+        bad_prefix,
+        wrong_type,
+        bad_enforcement,
+        bad_agent,
+    ):
         assert finding_ids(result) == ["session_armor.E001"]
+    observing = review({**HARDENED, "SESSION_ARMOR_BINDING_ENFORCEMENT": "observe"})
+    assert finding_ids(observing) == ["session_armor.W019"]

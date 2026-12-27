@@ -307,6 +307,7 @@ def test_an_async_identity_resolver_is_awaited() -> None:
         {"identity_resolver": None},
         {"on_violation": "no"},
         {"client_factors": 1},
+        {"on_binding_change": "log"},
         {"exempt_paths": "/health"},
         {"exempt_paths": ("health",)},
         {"login_url": ""},
@@ -550,3 +551,69 @@ def test_an_authentication_is_recorded_only_for_the_verified_session() -> None:
     with pytest.raises(PermissionError, match="verified session"):
         http.post("/verify-as/bob")
     assert http.get("/methods").json() == ["pwd"]
+
+
+def test_an_observed_binding_change_is_served_and_reported_to_the_hook(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seen: list[tuple[str, tuple[str, ...]]] = []
+
+    async def changed(connection, factors: tuple[str, ...]) -> None:
+        seen.append((connection.session["user"], factors))
+
+    def failing(connection, factors: tuple[str, ...]) -> None:
+        seen.append(("failing", factors))
+        raise RuntimeError("a failing hook never stops the request")
+
+    observing = SessionArmorConfig(state_key=KEY, binding_enforcement="observe")
+    for hook in (changed, failing, None):
+        http = client(build(guard=SessionGuard(observing), on_binding_change=hook))
+        http.post("/login/alice")
+
+        with caplog.at_level(logging.INFO, logger="security.audit"):
+            moved = http.get("/me", headers={"user-agent": "Other/2.0"})
+            again = http.get("/me", headers={"user-agent": "Other/2.0"})
+
+        assert moved.json() == again.json() == {"status": "trusted", "reason": "validated"}
+    assert seen == [("alice", ("user_agent",)), ("failing", ("user_agent",))]
+    assert caplog.text.count("session.binding_changed") == 3
+    assert "session.terminated" not in caplog.text
+
+
+def test_a_stable_user_agent_binding_keeps_the_session_across_a_browser_update() -> None:
+    stable = SessionGuard(SessionArmorConfig(state_key=KEY, user_agent_binding="stable"))
+    http = client(build(guard=stable))
+    http.post("/login/alice", headers={"user-agent": "Mozilla/5.0 Chrome/124.0.0.0"})
+
+    updated = http.get("/me", headers={"user-agent": "Mozilla/5.0 Chrome/125.0.0.0"})
+    other = http.get("/me", headers={"user-agent": "Mozilla/5.0 Firefox/125.0"})
+
+    assert updated.json()["status"] == "trusted"
+    assert other.status_code == 401
+
+
+def test_an_observed_websocket_handshake_is_reported_each_time_and_changes_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A handshake cannot store the re-binding, so the change is seen again.
+    seen: list[tuple[str, ...]] = []
+    observing = SessionArmorConfig(state_key=KEY, binding_enforcement="observe")
+    http = client(
+        build(
+            guard=SessionGuard(observing),
+            on_binding_change=lambda connection, factors: seen.append(factors),
+        )
+    )
+    http.post("/login/alice")
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        for _ in range(2):
+            with http.websocket_connect("/ws", headers={"user-agent": "Other/2.0"}) as socket:
+                assert socket.receive_text() == "trusted"
+
+    assert seen == [("user_agent",), ("user_agent",)]
+    assert caplog.text.count("session.binding_changed") == 2
+    # The session is still bound to the browser that signed in.
+    enforcing = client(build())
+    enforcing.cookies = http.cookies
+    assert enforcing.get("/me").json()["status"] == "trusted"

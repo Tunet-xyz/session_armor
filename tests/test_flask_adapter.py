@@ -254,6 +254,7 @@ def test_the_extension_installs_once_and_decorates_only_views() -> None:
         {"identity_resolver": None},
         {"on_violation": "no"},
         {"client_factors": 1},
+        {"on_binding_change": "log"},
         {"exempt_paths": "/health"},
         {"exempt_paths": ("health",)},
         {"login_url": ""},
@@ -365,3 +366,40 @@ def test_an_authentication_is_recorded_only_for_the_verified_session() -> None:
     http.post("/login/alice", headers=UA)
     assert http.post("/verify-as/bob", headers=UA).status_code == 409
     assert http.get("/methods", headers=UA).get_json() == ["pwd"]
+
+
+def test_an_observed_binding_change_is_served_and_reported_to_the_hook(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    seen: list[tuple[str, ...]] = []
+
+    def failing(factors: tuple[str, ...]) -> None:
+        seen.append(factors)
+        raise RuntimeError("a failing hook never stops the request")
+
+    observing = SessionArmorConfig(state_key=KEY, binding_enforcement="observe")
+    for hook in (seen.append, failing, None):
+        http = build(guard=SessionGuard(observing), on_binding_change=hook).test_client()
+        http.post("/login/alice", headers=UA)
+
+        with caplog.at_level(logging.INFO, logger="security.audit"):
+            moved = http.get("/me", headers={"User-Agent": "Other/2.0"})
+            again = http.get("/me", headers={"User-Agent": "Other/2.0"})
+
+        assert moved.get_json() == again.get_json()
+        assert moved.get_json()["status"] == "trusted"
+    assert seen == [("user_agent",), ("user_agent",)]
+    assert caplog.text.count("session.binding_changed") == 3
+    assert "session.terminated" not in caplog.text
+
+
+def test_a_stable_user_agent_binding_keeps_the_session_across_a_browser_update() -> None:
+    stable = SessionGuard(SessionArmorConfig(state_key=KEY, user_agent_binding="stable"))
+    http = build(guard=stable).test_client()
+    http.post("/login/alice", headers={"User-Agent": "Mozilla/5.0 Chrome/124.0.0.0"})
+
+    updated = http.get("/me", headers={"User-Agent": "Mozilla/5.0 Chrome/125.0.0.0"})
+    other = http.get("/me", headers={"User-Agent": "Mozilla/5.0 Firefox/125.0"})
+
+    assert updated.get_json()["status"] == "trusted"
+    assert other.status_code == 401

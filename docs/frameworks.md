@@ -43,6 +43,8 @@ application at start-up, not on the first request.
 | `detect_claim_drift` | `True` | Terminate the session when the identity's claims change. |
 | `trusted_proxy_depth`, `trusted_proxy_cidrs` | `0`, `()` | How many reverse proxies are in front of the app, and their networks. With `0`, `X-Forwarded-For` is ignored. |
 | `bind_ipv4_prefix`, `bind_ipv6_prefix` | `32`, `128` | Bind to the client's network of this prefix length instead of its exact address. See [network binding](sessions.md#network-binding). |
+| `user_agent_binding` | `"exact"` | `"stable"` binds to the User-Agent without its version numbers, so a browser update does not end the session. See [User-Agent binding](sessions.md#user-agent-binding). |
+| `binding_enforcement` | `"enforce"` | `"observe"` audits a binding change, keeps the session and calls the adapter's `on_binding_change` hook; evidence then names no binding factors, and the guard logs a warning when it is created. See [observing before you enforce](sessions.md#observing-before-you-enforce). |
 | `max_sessions`, `session_limit_action`, `registry_touch_interval` | `None`, `"evict_oldest"`, `60` | The session limit, for a guard that has a registry. See [session records](sessions.md). |
 | `audit_pepper` | `state_key` | Keys the pseudonym of the client address in audit events. |
 | `audit_signing_key` | `None` | Seals each audit event (see "Tamper-evident audit events" in the README). At least 32 bytes. |

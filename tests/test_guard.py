@@ -440,6 +440,8 @@ def test_a_termination_is_audited_without_the_address_or_user_agent(
         "reason": "fingerprint_mismatch",
         "uid": "user-123",
         "ip_hash": engine.hash_ip("203.0.113.9", length=32),
+        # Which factors changed, by name.
+        "factors": ["ip", "user_agent"],
     }
     assert "203.0.113.9" not in caplog.text and "Thief" not in caplog.text
 

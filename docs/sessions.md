@@ -218,6 +218,8 @@ until the next sign-in. Do not rely on it as an exact licence counter.
 | `SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL` | `60` | Write `last_seen_at` at most this often, in seconds. `0` writes on every request. |
 | `SESSION_ARMOR_BIND_IPV4_PREFIX` | `32` | Bind to an IPv4 network of this prefix length, 24 to 32. `32` is the exact address. |
 | `SESSION_ARMOR_BIND_IPV6_PREFIX` | `128` | Bind to an IPv6 network of this prefix length, 48 to 128. `128` is the exact address. |
+| `SESSION_ARMOR_USER_AGENT_BINDING` | `"exact"` | `"stable"` binds to the User-Agent without its version numbers, so a browser update does not end the session. See [User-Agent binding](#user-agent-binding). |
+| `SESSION_ARMOR_BINDING_ENFORCEMENT` | `"enforce"` | `"observe"` audits a binding change and keeps the session. See [Observing before you enforce](#observing-before-you-enforce). |
 
 `manage.py check` reports an invalid value as `session_armor.E001`.
 `check --deploy` warns (`session_armor.W018`) when the registry is the
@@ -363,3 +365,147 @@ network at any IPv6 prefix of 96 or shorter.
 
 The address in audit events (`ip_hash`) stays the pseudonym of the exact
 address, whatever the prefix.
+
+## User-Agent binding
+
+By default a session is bound to the exact `User-Agent` header. A browser
+update changes that header, and Chrome and Edge raise their major version
+about every four weeks, so with the default every user of those browsers is
+signed out about once a month, on the first request after the update.
+
+```python
+SESSION_ARMOR_USER_AGENT_BINDING = "stable"
+```
+
+With the engine: `SessionArmorConfig(user_agent_binding="stable")`.
+
+`"stable"` binds the session to the header with every number replaced by `0`
+(a version such as `124.0.0.0` or `10_15_7` becomes one `0`). What is left
+names the browser, its engine and the platform:
+
+```text
+Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36
+Mozilla/0 (Windows NT 0; Win0; x0) AppleWebKit/0 (KHTML, like Gecko) Chrome/0 Safari/0
+```
+
+A session then survives an update of the browser or of the operating system,
+and still ends when the cookie is presented by another browser, another
+platform or another kind of device.
+
+What you give up: the numbers. A copied cookie replayed from the same browser
+family on the same platform at a different version is no longer refused by this
+factor, and neither is one from a device whose name differs only in a number
+(`Pixel 7` and `Pixel 8`, `Windows NT 6.1` and `Windows NT 10.0`). A header
+that is mostly numbers keeps little: an application's own client that sends
+`MyApp/3.2 build 8841 device 550e8400` is bound to `MyApp/0 build 0 device 0`
+plus whatever letters the identifier holds, so give such a client a factor of
+its own (`client_factors`) and do not rely on this one. The header was never a strong signal: anyone who holds the cookie can
+send any header, and often saw the victim's. Its use is to notice a cookie that
+turned up somewhere else by accident or by careless reuse, and the stable form
+keeps that. Keep the address binding and the timeouts.
+
+Moving from `"exact"` to `"stable"` does not sign anyone out. A session bound
+to the exact header is accepted from that exact header and re-bound in the
+stable form on that request. Going back from `"stable"` to `"exact"` signs out
+the sessions that were bound in the stable form.
+
+Change the setting on every instance at once, as for the network prefix.
+While some instances still run with `"exact"`, a session that a `"stable"`
+instance has re-bound is refused by them with `fingerprint_mismatch`.
+
+The setting applies to the factor named `user_agent`, including one that your
+own `get_fingerprint_factors()` or `client_factors` returns under that name.
+
+The default is `"exact"` so that upgrading the package never loosens a binding
+by itself. For a browser application, `"stable"` is the recommended value.
+
+## Which factor changed
+
+A `session.terminated` event with the reason `fingerprint_mismatch` carries a
+`factors` field that names the factors that differed, and never their values:
+
+```json
+{"event":"session.terminated","factors":["user_agent"],"ip_hash":"…","reason":"fingerprint_mismatch","uid":"42"}
+```
+
+Count these by factor before you tune a binding: many `["ip"]` from IPv6
+clients points at [network binding](#network-binding), many `["user_agent"]`
+at the stable form above.
+
+The names come from keyed digests that are stored with the session
+(`_sa_factors`): for each factor, 64 bits of its value under 64 bits of its
+name, both keyed with the state key and the session's nonce. They are a
+diagnosis and decide nothing: whether a session is accepted depends only on
+the binding MAC, so changing or removing the digests can at most change which
+names the audit event gives, or leave it without any.
+
+- A session bound by an earlier release has no digests, and its event has no
+  `factors` field until the session is re-bound.
+- A factor the session was bound with that the request does not supply is
+  reported as `(missing)`: the session holds no factor names, so it cannot be
+  named.
+- A factor that matches in the form it was bound in, before a setting was
+  relaxed, is not reported.
+- Where the session is a signed cookie that the client can read (Starlette's
+  and Flask's default sessions, Django's `signed_cookies` backend), the cookie
+  shows how many factors are bound. It shows neither their names nor their
+  values, and the digests of two sessions cannot be compared.
+
+## Observing before you enforce
+
+Turning binding on for an existing population is a guess about how often
+addresses and headers change for real users. `"observe"` measures it first:
+
+```python
+SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"
+```
+
+With the engine: `SessionArmorConfig(binding_enforcement="observe")`.
+
+While observing, a request from a client the session was not bound to:
+
+- is served: the session is **not** ended;
+- writes one audit event, at `WARNING` with the `AUDIT` prefix, sealed when an
+  audit signing key is set:
+
+  ```json
+  {"event":"session.binding_changed","factors":["ip"],"ip_hash":"…","sid":"5c18b8afe84d4777","uid":"42"}
+  ```
+
+- re-binds the session to the new client, so that one change is normally one
+  event, and a session that alternates between two clients (a sign of a shared
+  cookie) shows as a run of events with the same `sid`. The event repeats
+  where the re-binding is not stored: on each WebSocket handshake (a handshake
+  cannot store session changes), for requests that arrive in parallel with the
+  old state, and in Django for a response the session middleware does not save
+  (a 500). Count sessions (`sid`), not events;
+- calls a hook: `on_binding_change(request, factors)` on the Django
+  middleware, `on_binding_change=` on the Starlette middleware
+  (`(connection, factors)`, may be `async`) and on `FlaskSessionArmor`
+  (`(factors)`). With the engine, `SessionVerdict.binding_changed` and
+  `.changed_factors` say the same. A hook that raises is logged and the request
+  continues. Use it to notify the user of a new device, or to set a flag that
+  your views read to ask for a step-up; what the hook returns is ignored.
+
+Observing is a measurement, not a protection:
+
+- A copied cookie is not stopped by the binding. Timeouts, claim binding,
+  revocation and the session registry work as before.
+- Evidence names **no** binding factors (`binding_factors == ()`), because none
+  is enforced. `require_trusted_session(binding_factors=...)` therefore
+  refuses, and so does AccessGate's `SessionAssurancePolicy` with its default
+  `require_binding=True`; set `require_binding=False` there for as long as you
+  observe, and put it back when you enforce.
+- `manage.py check --deploy` warns with `session_armor.W019`.
+
+Set it back to `"enforce"` when the counts are acceptable. Nobody is signed out
+at either change of this setting.
+
+Before you enforce again, look at the sessions that produced
+`session.binding_changed` events. Each of them is now bound to whoever used
+it last. If that was someone who copied the cookie, enforcing keeps the copy
+and signs out the owner. End those sessions (`end_session()`, or
+`get_sessions_valid_after()` for the user) unless you know the change was the
+user's own. With a session registry, a record keeps the address pseudonym and
+client label from when the session was established, not from the client it
+was last re-bound to.

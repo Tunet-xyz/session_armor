@@ -19,6 +19,7 @@ from django.utils.functional import Promise
 from django.utils.module_loading import import_string
 
 from ... import authentication as _authentication
+from ... import binding as _binding
 from ..._primitives import (
     _frame,
     _stored_timestamp,
@@ -90,6 +91,28 @@ def _boolean(name: str, default: bool) -> bool:
     if not isinstance(value, bool):
         raise SessionConfigurationError(f"{name} must be a boolean.")
     return value
+
+
+def _user_agent_binding() -> str:
+    value = getattr(settings, "SESSION_ARMOR_USER_AGENT_BINDING", _binding.USER_AGENT_EXACT)
+    try:
+        _binding.validate_user_agent_binding(value)
+    except ValueError:
+        raise SessionConfigurationError(
+            'SESSION_ARMOR_USER_AGENT_BINDING must be "exact" or "stable".'
+        ) from None
+    return str(value)
+
+
+def _binding_enforcement() -> str:
+    value = getattr(settings, "SESSION_ARMOR_BINDING_ENFORCEMENT", _binding.ENFORCE)
+    try:
+        _binding.validate_binding_enforcement(value)
+    except ValueError:
+        raise SessionConfigurationError(
+            'SESSION_ARMOR_BINDING_ENFORCEMENT must be "enforce" or "observe".'
+        ) from None
+    return str(value)
 
 
 def _binding_prefixes() -> tuple[int, int]:
@@ -277,6 +300,7 @@ class SessionSecurityMiddleware:
             )
 
         violation = None
+        notes: dict[str, object] = {}
         try:
             now = time.time()
             absolute_timeout = _seconds("SESSION_ARMOR_ABSOLUTE_TIMEOUT", 28_800)
@@ -287,6 +311,8 @@ class SessionSecurityMiddleware:
             # configuration error. Validate them with the other settings.
             _fallback_keys()
             _binding_prefixes()
+            _user_agent_binding()
+            _binding_enforcement()
             _session_ledger()
             resolution = (
                 _seconds("SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", 0, allow_zero=True)
@@ -321,6 +347,7 @@ class SessionSecurityMiddleware:
                     absolute_timeout=absolute_timeout,
                     idle_timeout=idle_timeout,
                     clock_skew=clock_skew,
+                    notes=notes,
                 )
             if violation is None:
                 previous = float(request.session["_sa_seen_at"])
@@ -345,7 +372,19 @@ class SessionSecurityMiddleware:
                     self.on_timeout(request, violation.removesuffix("_timeout"))
                 except Exception:
                     logger.exception("SessionArmor timeout hook failed")
-            return self._terminate(request, violation)
+            return self._terminate(
+                request,
+                violation,
+                notes.get("changed") if violation == "fingerprint_mismatch" else None,
+            )
+        if notes.get("observed"):
+            noted = notes.get("changed")
+            changed: tuple[str, ...] = noted if isinstance(noted, tuple) else ()
+            self._audit_binding_change(request, changed)
+            try:
+                self.on_binding_change(request, changed)
+            except Exception:
+                logger.exception("SessionArmor binding-change hook failed")
 
         # Application exceptions retain their normal Django behavior. Only the
         # security evaluation above is contained as a session violation.
@@ -423,6 +462,18 @@ class SessionSecurityMiddleware:
         return None
 
     def on_timeout(self, request, kind: str) -> None:
+        return None
+
+    def on_binding_change(self, request, factors: Sequence[str]) -> None:
+        """Called when a binding change was observed and the session was kept.
+
+        Only with ``SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"``. ``factors``
+        names what changed (``("ip",)``), or is empty when that cannot be told.
+        Use it to tell the user about a new device or to count changes; the
+        ``session.binding_changed`` audit event is written either way. The
+        request continues whatever this returns or raises.
+        """
+
         return None
 
     def on_session_init(self, request) -> None:
@@ -858,14 +909,26 @@ class SessionSecurityMiddleware:
             # The record adds no request path, header or claim value of its own.
             logger.warning("SessionArmor could not establish the session at login", exc_info=True)
 
-    def _factor_items(self, request, *, exact: bool = False) -> tuple[tuple[str, str], ...]:
+    def _factor_items(
+        self, request, *, exact_ip: bool = False, exact_user_agent: bool = False
+    ) -> tuple[tuple[str, str], ...]:
         factors = self.get_fingerprint_factors(request)
         if not isinstance(factors, Mapping):
             raise TypeError("get_fingerprint_factors() must return a mapping.")
         ipv4, ipv6 = _binding_prefixes()
-        if not exact and (ipv4, ipv6) != (32, 128) and isinstance(factors.get("ip"), str):
+        if not exact_ip and (ipv4, ipv6) != (32, 128) and isinstance(factors.get("ip"), str):
             # Bind to the client's network instead of its exact address.
             factors = {**factors, "ip": binding_address(factors["ip"], ipv4, ipv6)}
+        if (
+            not exact_user_agent
+            and _user_agent_binding() == _binding.USER_AGENT_STABLE
+            and isinstance(factors.get("user_agent"), str)
+        ):
+            # Bind to the browser and platform, not to their version numbers.
+            factors = {
+                **factors,
+                "user_agent": _binding.stable_user_agent(factors["user_agent"]),
+            }
         if len(factors) > MAX_BINDING_FACTORS:
             raise ValueError("too many fingerprint factors.")
         items: list[tuple[str, str]] = []
@@ -885,10 +948,61 @@ class SessionSecurityMiddleware:
             )
         return tuple(items)
 
-    def _binding_mac(self, request, *, key: bytes | None = None, exact: bool = False) -> str:
-        items = self._factor_items(request, exact=exact)
+    def _binding_mac(
+        self,
+        request,
+        *,
+        key: bytes | None = None,
+        exact_ip: bool = False,
+        exact_user_agent: bool = False,
+    ) -> str:
+        items = self._factor_items(request, exact_ip=exact_ip, exact_user_agent=exact_user_agent)
         flattened = tuple(part for pair in items for part in pair)
         return _mac("session-armor:binding:v1", flattened, key=key)
+
+    @staticmethod
+    def _stricter_bindings() -> tuple[tuple[bool, bool], ...]:
+        """``(exact_ip, exact_user_agent)`` for each stricter form a session may
+        still be bound in, from before a binding setting was relaxed."""
+
+        network = _binding_prefixes() != (32, 128)
+        stable = _user_agent_binding() == _binding.USER_AGENT_STABLE
+        forms: list[tuple[bool, bool]] = []
+        if network:
+            forms.append((True, False))
+        if stable:
+            forms.append((False, True))
+        if network and stable:
+            forms.append((True, True))
+        return tuple(forms)
+
+    def _factor_digests(self, request) -> dict[str, str]:
+        return _binding.factor_digests(
+            request.session["_sa_nonce"],
+            self._factor_items(request),
+            lambda purpose, values: _mac(purpose, values),
+        )
+
+    def _changed_factors(self, request, nonce: str) -> tuple[str, ...] | None:
+        """Which factors differ from the session's binding, for the audit event."""
+
+        try:
+            macs = [
+                (lambda purpose, values, key=key: _mac(purpose, values, key=key))
+                for key in (None, *_fallback_keys())
+            ]
+            # A factor that matches in the form the session was bound in,
+            # before a setting was relaxed, did not change.
+            forms = [self._factor_items(request)] + [
+                self._factor_items(request, exact_ip=exact_ip, exact_user_agent=exact_user_agent)
+                for exact_ip, exact_user_agent in self._stricter_bindings()
+            ]
+            return _binding.changed_factors(
+                request.session.get(_binding.FACTORS_KEY), nonce, forms, macs
+            )
+        except Exception:
+            # A diagnosis for the audit log: it never ends or keeps a session.
+            return None
 
     def _claims_mac(self, user, *, key: bytes | None = None) -> str:
         claims = self.get_critical_claims(user)
@@ -930,6 +1044,7 @@ class SessionSecurityMiddleware:
             }
         )
         request.session["_sa_state_mac"] = self._state_mac(request, user=subject)
+        request.session[_binding.FACTORS_KEY] = self._factor_digests(request)
         if methods:
             self._store_authentication(
                 request,
@@ -949,6 +1064,7 @@ class SessionSecurityMiddleware:
         idle_timeout: int,
         clock_skew: int,
         user=None,
+        notes: dict[str, object] | None = None,
     ) -> str | None:
         if request.session.get("_sa_version") != _STATE_VERSION:
             return "unsupported_security_state"
@@ -1003,16 +1119,38 @@ class SessionSecurityMiddleware:
         if now - seen > idle_timeout:
             return "idle_timeout"
         binding = _verified_with(lambda key: self._binding_mac(request, key=key), stored_binding)
-        if binding is None and _binding_prefixes() != (32, 128):
-            # State bound before the prefix was shortened names the exact
-            # address. That is the stricter match, so accept it and re-sign
-            # below with the network.
-            exact = _verified_with(
-                lambda key: self._binding_mac(request, key=key, exact=True), stored_binding
-            )
-            binding = None if exact is None else False
         if binding is None:
-            return "fingerprint_mismatch"
+            # State bound before a binding setting was relaxed (a network in
+            # place of the address, the User-Agent without its versions) names
+            # the exact value. That is the stricter match, so accept it and
+            # re-sign below in the configured form.
+            for exact_ip, exact_user_agent in self._stricter_bindings():
+
+                def stricter(
+                    key: bytes | None, ip: bool = exact_ip, agent: bool = exact_user_agent
+                ) -> str:
+                    return self._binding_mac(
+                        request, key=key, exact_ip=ip, exact_user_agent=agent
+                    )
+
+                if _verified_with(stricter, stored_binding) is not None:
+                    binding = False
+                    break
+        observed = False
+        if binding is None:
+            if notes is not None:
+                notes["changed"] = self._changed_factors(request, nonce)
+            if _binding_enforcement() != _binding.OBSERVE:
+                return "fingerprint_mismatch"
+            if notes is None:
+                # A re-verification inside the request: nothing is written, and
+                # the next request reports the change.
+                binding = True
+            else:
+                # Not enforced: keep the session and bind it to this client, so
+                # that one change is reported once. Reported by the caller,
+                # only if nothing else ends the session.
+                observed, binding = True, False
         claims_user = request.user if user is None else user
         claims: bool | None = True
         if _boolean("SESSION_ARMOR_DETECT_CLAIM_DRIFT", True):
@@ -1026,6 +1164,7 @@ class SessionSecurityMiddleware:
             # current key, so the fallback is needed for one request only.
             if not binding:
                 request.session["_sa_binding_mac"] = self._binding_mac(request)
+                request.session[_binding.FACTORS_KEY] = self._factor_digests(request)
             if not claims:
                 request.session["_sa_claims_mac"] = self._claims_mac(claims_user)
             request.session["_sa_state_mac"] = self._state_mac(request, user=user)
@@ -1035,6 +1174,8 @@ class SessionSecurityMiddleware:
             if not self._registered(ledger, nonce, subject, now):
                 # Ended from another session, by an administrator, or by the limit.
                 return "session_ended"
+        if observed and notes is not None:
+            notes["observed"] = True
         return None
 
     def _assurance(
@@ -1043,7 +1184,12 @@ class SessionSecurityMiddleware:
         subject = self.get_subject_identifier(request.user if user is None else user)
         if not subject:
             raise ValueError("an authenticated session requires a stable subject identifier.")
-        factors = tuple(name for name, _value in self._factor_items(request))
+        # A binding that is only observed vouches for nothing.
+        factors = (
+            ()
+            if _binding_enforcement() == _binding.OBSERVE
+            else tuple(name for name, _value in self._factor_items(request))
+        )
         session_identifier = _mac(
             "session-armor:identifier:v1", (request.session["_sa_nonce"], subject)
         )
@@ -1066,7 +1212,7 @@ class SessionSecurityMiddleware:
             authentication=_authentication.as_evidence(events, established=established, now=now),
         )
 
-    def _terminate(self, request, reason: str) -> HttpResponseBase:
+    def _terminate(self, request, reason: str, factors: object = None) -> HttpResponseBase:
         request.session_assurance = SessionAssurance(
             status=AssuranceStatus.UNVERIFIED,
             reason=reason,
@@ -1098,14 +1244,14 @@ class SessionSecurityMiddleware:
             request.session.flush()
         except Exception as error:
             raise RuntimeError("SessionArmor could not invalidate the session.") from error
-        self._audit_termination(request, user, reason)
+        self._audit_termination(request, user, reason, factors)
         if custom is not None:
             if isinstance(custom, HttpResponseBase):
                 return custom
             logger.error("SessionArmor ignored an invalid violation-hook response")
         return redirect(login_url)
 
-    def _audit_termination(self, request, user, reason: str) -> None:
+    def _audit_termination(self, request, user, reason: str, factors: object = None) -> None:
         """Record an invalidated session on the audit logger, whatever the middleware order.
 
         The event names the reason, the subject and the keyed IP hash that
@@ -1126,6 +1272,12 @@ class SessionSecurityMiddleware:
                 "uid": subject or None,
                 "ip_hash": hash_ip(ip, length=32) if ip else None,
             }
+            if isinstance(factors, tuple) and factors:
+                # Which binding factors changed: names only, never a value.
+                entry = {
+                    **entry,
+                    "factors": [sanitize_for_log(name, max_length=64) for name in factors],
+                }
             level = logging.INFO if timeout else logging.WARNING
             sealer = _audit_sealer()
             if sealer is not None:
@@ -1144,6 +1296,38 @@ class SessionSecurityMiddleware:
             audit.critical(
                 "Security audit failed while recording a session termination", exc_info=True
             )
+
+    def _audit_binding_change(self, request, factors: Sequence[str]) -> None:
+        """Record a binding change that was observed and not enforced."""
+
+        audit = logging.getLogger(self.audit_logger_name)
+        try:
+            ip = get_client_ip(request)
+            subject = self.get_subject_identifier(request.user)
+            identifier = _mac(
+                "session-armor:identifier:v1", (request.session["_sa_nonce"], subject)
+            )
+            entry: Mapping[str, object] = {
+                "event": "session.binding_changed",
+                "uid": sanitize_for_log(subject, max_length=500) or None,
+                "sid": identifier[:16],
+                "ip_hash": hash_ip(ip, length=32) if ip else None,
+            }
+            if factors:
+                entry = {
+                    **entry,
+                    "factors": [sanitize_for_log(name, max_length=64) for name in factors],
+                }
+            sealer = _audit_sealer()
+            if sealer is not None:
+                if not audit.isEnabledFor(logging.WARNING):
+                    # A dropped line must not use an event number.
+                    return
+                entry = sealer.seal(entry)
+            message = json.dumps(entry, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+            audit.warning("%s %s", "AUDIT", message)
+        except Exception:
+            audit.critical("Security audit failed while recording a binding change", exc_info=True)
 
     def _audit_authentication(self, request, user, methods: Sequence[str]) -> None:
         """Record that methods were proven: who, which session, which methods."""

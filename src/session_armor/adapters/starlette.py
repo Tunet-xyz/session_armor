@@ -54,6 +54,7 @@ IdentityResolver = Callable[
 ]
 FactorsResolver = Callable[[HTTPConnection], "Mapping[str, str] | None"]
 ViolationHandler = Callable[[HTTPConnection, str], "Response | None | Awaitable[Response | None]"]
+BindingChangeHandler = Callable[[HTTPConnection, "tuple[str, ...]"], "Awaitable[None] | None"]
 
 
 def client_context(
@@ -91,6 +92,12 @@ class SessionArmorMiddleware:
     response is a redirect to ``login_url`` when one is set, otherwise ``401``.
     ``on_violation(connection, reason)`` may return a response to use instead.
 
+    With ``binding_enforcement="observe"`` on the guard, a request from a
+    client the session was not bound to is served, and
+    ``on_binding_change(connection, factors)`` is called with the names of the
+    factors that changed (empty when they cannot be told). It may be ``async``;
+    the request continues whatever it returns or raises.
+
     A WebSocket handshake cannot store session changes (there is no response
     to carry a cookie), so it is accepted only for a session that an HTTP
     request or :func:`establish_session` already bound, and a refused
@@ -110,12 +117,17 @@ class SessionArmorMiddleware:
         client_factors: FactorsResolver | None = None,
         no_store: bool = True,
         evaluate_in_thread: bool = False,
+        on_binding_change: BindingChangeHandler | None = None,
     ) -> None:
         if not isinstance(guard, SessionGuard):
             raise SessionConfigurationError("guard must be a SessionGuard.")
         if not callable(identity_resolver):
             raise SessionConfigurationError("identity_resolver must be callable.")
-        for name, hook in (("on_violation", on_violation), ("client_factors", client_factors)):
+        for name, hook in (
+            ("on_violation", on_violation),
+            ("client_factors", client_factors),
+            ("on_binding_change", on_binding_change),
+        ):
             if hook is not None and not callable(hook):
                 raise SessionConfigurationError(f"{name} must be callable.")
         if isinstance(exempt_paths, str):
@@ -133,6 +145,7 @@ class SessionArmorMiddleware:
         path_is_exempt("/", self.exempt_paths)
         self.login_url = login_url
         self.on_violation = on_violation
+        self.on_binding_change = on_binding_change
         self.client_factors = client_factors
         self.no_store = no_store
         self.evaluate_in_thread = evaluate_in_thread
@@ -187,6 +200,13 @@ class SessionArmorMiddleware:
             response = await self._violation_response(connection, verdict.violation)
             await response(scope, receive, send)
             return
+        if verdict.binding_changed and self.on_binding_change is not None:
+            try:
+                told = self.on_binding_change(connection, verdict.changed_factors)
+                if isawaitable(told):
+                    await told
+            except Exception:
+                logger.exception("SessionArmor binding-change hook failed")
         if websocket or not self.no_store:
             await self.app(scope, receive, send)
             return

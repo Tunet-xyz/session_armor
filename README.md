@@ -131,6 +131,8 @@ SESSION_ARMOR_TRUSTED_PROXY_CIDRS = ()
 # 1.3 or later (docs/sessions.md)
 SESSION_ARMOR_BIND_IPV4_PREFIX = 32   # 24 to 32; 32 binds the exact address
 SESSION_ARMOR_BIND_IPV6_PREFIX = 128  # 48 to 128; 64 binds the client's /64
+SESSION_ARMOR_USER_AGENT_BINDING = "exact"   # "stable": survives browser updates
+SESSION_ARMOR_BINDING_ENFORCEMENT = "enforce"  # "observe": audit a change, keep the session
 SESSION_ARMOR_REGISTRY = None         # a session registry: list and end sessions
 SESSION_ARMOR_MAX_SESSIONS = None     # sessions a user may have at once
 SESSION_ARMOR_SESSION_LIMIT_ACTION = "evict_oldest"  # or "refuse"
@@ -201,6 +203,7 @@ arrives.
 | `session_armor.W016` | Django is behind a proxy but `SESSION_ARMOR_TRUSTED_PROXY_DEPTH` is `0` |
 | `session_armor.W017` | `SESSION_ARMOR_REQUIRE_BINDING` is `False` |
 | `session_armor.W018` | `SESSION_ARMOR_REGISTRY` is the in-memory registry, which worker processes do not share |
+| `session_armor.W019` | `SESSION_ARMOR_BINDING_ENFORCEMENT` is `"observe"`: a binding change is audited and the session is not ended |
 | `session_armor.E006` | `SESSION_ARMOR_REGISTRY` is the database registry, but its app is not in `INSTALLED_APPS` |
 
 Silence one you have decided to accept with Django's `SILENCED_SYSTEM_CHECKS`.
@@ -378,6 +381,23 @@ To diagnose a `fingerprint_mismatch`, `binding_digests(request)` returns keyed
 digests of each binding factor (`hash_ip(value, length=12)` with the audit
 pepper), so logs can show which factor changed without holding a raw IP or
 User-Agent.
+
+New after 1.2: the `session.terminated` event for a `fingerprint_mismatch`
+names the factors that changed (`"factors": ["user_agent"]`), so you do not
+need to log digests yourself. Two settings make binding fit real users:
+
+```python
+# A browser update no longer signs the user out (Chrome changes its
+# User-Agent about every four weeks). Another browser or platform still does.
+SESSION_ARMOR_USER_AGENT_BINDING = "stable"
+
+# Measure before you enforce: a binding change is audited as
+# session.binding_changed and the session is kept. Not a protection.
+SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"
+```
+
+See [User-Agent binding](docs/sessions.md#user-agent-binding) and
+[Observing before you enforce](docs/sessions.md#observing-before-you-enforce).
 
 ## Requiring a recent login for sensitive views
 

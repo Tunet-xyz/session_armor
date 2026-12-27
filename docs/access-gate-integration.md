@@ -156,6 +156,22 @@ requirement, and neither does evidence from SessionArmor 1.2 or earlier, which
 does not list methods: deploy the new SessionArmor before you add the
 requirement to a policy.
 
+## While binding is only observed
+
+With `SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"` (new after 1.2), evidence
+names no binding factors, because none is enforced. AccessGate's
+`SessionAssurancePolicy` requires a bound session by default, so it then denies
+every request. For as long as you observe, say so in the policy, and put it
+back when you enforce:
+
+```python
+SessionAssurancePolicy(require_binding=False)  # only while observing
+```
+
+A policy with `required_binding_factors` denies while you observe; there is no
+honest way to satisfy it. See
+[Observing before you enforce](sessions.md#observing-before-you-enforce).
+
 ## Long requests
 
 Evidence is verified when `SessionSecurityMiddleware` runs. When slow
