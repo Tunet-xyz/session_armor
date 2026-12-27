@@ -1,0 +1,180 @@
+# OWASP ASVS 5.0, session management (V7)
+
+This page lines up chapter V7 of the
+[OWASP Application Security Verification Standard 5.0.0](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x16-V7-Session-Management.md)
+with what SessionArmor does and what stays with your application. Use it to
+prepare a verification, not as its result: a requirement is met by a deployed
+application, never by a library, and nobody has assessed SessionArmor against
+the ASVS on your behalf.
+
+The requirement column is a summary in our words. Read the standard for the
+exact text. "Level" is the lowest ASVS level that includes the requirement.
+Features marked *1.3* are new after SessionArmor 1.2.
+
+## Summary
+
+| Requirement | Level | SessionArmor |
+| --- | --- | --- |
+| 7.1.1 Document the timeouts | 2 | Gives you the two values to document |
+| 7.1.2 Document the session limit | 2 | Gives you the value and behavior to document (*1.3*) |
+| 7.1.3 Document federated session handling | 2 | Not covered |
+| 7.2.1 Verify sessions on a trusted backend | 1 | Covered |
+| 7.2.2 Dynamically generated tokens | 1 | Your framework's session, not SessionArmor |
+| 7.2.3 Unique, random reference tokens | 1 | Your framework's session, not SessionArmor |
+| 7.2.4 New token at authentication | 1 | Covered with Django; partly with cookie-held sessions |
+| 7.3.1 Inactivity timeout | 2 | Covered |
+| 7.3.2 Absolute lifetime | 2 | Covered |
+| 7.4.1 A terminated session cannot be used | 1 | Covered for server-side sessions; needs a registry or a cut-off for cookie-held sessions |
+| 7.4.2 End sessions of a disabled account | 1 | Provides the call; your code makes it |
+| 7.4.3 Offer to end other sessions after a factor change | 2 | Provides the call (*1.3*); your page offers it |
+| 7.4.4 Visible logout | 2 | Not covered |
+| 7.4.5 Administrators can end sessions | 2 | Covered with a registry (*1.3*) |
+| 7.5.1 Re-authenticate before changing sensitive account attributes | 2 | Enforces it; your view performs it |
+| 7.5.2 Users can see and end their sessions | 2 | Covered with a registry (*1.3*) |
+| 7.5.3 Further authentication before highly sensitive operations | 3 | Enforces it (*1.3*); your view performs it |
+| 7.6.1 Session lifetime between relying party and identity provider | 2 | Not covered |
+| 7.6.2 A session needs user interaction | 2 | Not covered |
+
+## V7.1 Documentation
+
+**7.1.1 (level 2): document the inactivity timeout and the absolute lifetime.**
+The values are `SESSION_ARMOR_IDLE_TIMEOUT` (default 1,800 seconds) and
+`SESSION_ARMOR_ABSOLUTE_TIMEOUT` (default 28,800 seconds), or `idle_timeout`
+and `absolute_timeout` on `SessionArmorConfig`. Choosing them, justifying them
+and writing them down is yours. Note `SESSION_ARMOR_LAST_ACTIVE_RESOLUTION`
+too: a value above 0 makes the idle timeout that much less exact.
+
+**7.1.2 (level 2): document how many sessions an account may have and what
+happens at the limit.** `SESSION_ARMOR_MAX_SESSIONS` and
+`SESSION_ARMOR_SESSION_LIMIT_ACTION` (`"evict_oldest"` or `"refuse"`) are the
+values, with a session registry (*1.3*). The limit is checked at sign-in and
+is not exact under simultaneous sign-ins; say so in what you document. See
+[session records](sessions.md#limiting-concurrent-sessions).
+
+**7.1.3 (level 2): document the systems that manage sessions in a federated
+setup.** Not covered. SessionArmor knows one application's session.
+
+## V7.2 Fundamental session management
+
+**7.2.1 (level 1): verify sessions on a trusted backend.** Covered. Every
+check runs in your server process, on every request that is not exempt: state
+integrity, binding, timeouts, claim binding, revocation and, with a registry,
+that the session's record still exists. The client holds nothing it can use to
+pass a check. Keep `exempt_paths` short: an exempt path is not verified.
+
+**7.2.2 (level 1): tokens are generated dynamically, not static secrets.** This
+is your framework's session cookie. SessionArmor issues no token.
+
+**7.2.3 (level 1): reference tokens are unique, random and at least 128 bits.**
+Also your framework: Django's session key, or your session store's. For
+reference, the identifier SessionArmor derives for audit and session records
+comes from a 256-bit random nonce, but it is not what the browser presents.
+
+**7.2.4 (level 1): a new token at authentication and re-authentication, and the
+old one ends.** With Django, `establish()` cycles the session key and replaces
+the security state, and `record_authentication()` cycles the key when a method
+is proven later in the session (*1.3*); connect `establish_on_login` and set
+`SESSION_ARMOR_REQUIRE_ESTABLISH = True` so that no sign-in path skips it. With
+a session held in a signed cookie (Starlette's and Flask's default sessions,
+Django's `signed_cookies` backend) the browser gets a new cookie, but the old
+one stays cryptographically valid until it times out unless a registry or
+`get_sessions_valid_after()` ends it. See 7.4.1.
+
+## V7.3 Session timeout
+
+**7.3.1 (level 2): an inactivity timeout.** Covered: `idle_timeout`. An idle
+session ends with `idle_timeout`, is audited as `session.terminated`, and the
+user must sign in again.
+
+**7.3.2 (level 2): an absolute maximum lifetime.** Covered: `absolute_timeout`,
+counted from when the session was established and not extended by activity.
+`establish()` at a new sign-in starts a new session.
+
+Both are enforced on the server from times covered by the state MAC. A session
+whose stored times were changed ends with `state_integrity_failure`.
+
+## V7.4 Session termination
+
+**7.4.1 (level 1): after logout or expiry the session cannot be used.**
+
+- Server-side sessions (Django's database, cache or file backends): the
+  framework's logout deletes the session, and SessionArmor flushes it on every
+  violation and timeout.
+- Cookie-held sessions cannot be deleted on the server. Use one of the two
+  mechanisms the standard names: a session registry, where a session is valid
+  only while its record exists (connect `forget_on_logout`; with the engine,
+  call `sign_out()`), or a per-user cut-off with `get_sessions_valid_after()`.
+  `manage.py check --deploy` reports `session_armor.W014` when a signed-cookie
+  deployment has neither.
+
+**7.4.2 (level 1): end all sessions when an account is disabled or deleted.**
+SessionArmor provides the call and your account code makes it:
+`sessions.end_all_sessions(user)` with a registry, or store a time that
+`get_sessions_valid_after(user)` returns. Nothing ends sessions by itself when
+you set `is_active = False`; Django's own authentication backend then stops
+returning the user (`ModelBackend` does this), which signs them out of Django
+but is not this package's doing, and does not happen with every backend.
+
+**7.4.3 (level 2): after a change of an authentication factor, offer to end the
+other sessions.** `sessions.end_other_sessions(request)` keeps the session
+that made the change and ends the rest (*1.3*). The offer is a control on your
+page.
+
+**7.4.4 (level 2): logout is visible on every signed-in page.** Yours.
+
+**7.4.5 (level 2): administrators can end the sessions of one user or of all
+users.** With the database registry (*1.3*): deleting a session record in the
+Django admin ends that session and writes a `session.ended` audit event, and
+`sessions.end_all_sessions(user)` ends one user's. To end every user's
+sessions, replace the state key without listing the old one in
+`SESSION_ARMOR_STATE_KEY_FALLBACKS`: every session then fails its integrity
+check on its next request.
+
+## V7.5 Defenses against session abuse
+
+**7.5.1 (level 2): full re-authentication before changing attributes that
+affect authentication or recovery.** `require_trusted_session(max_age=...)`
+refuses a view unless the sign-in is recent, and
+`require_trusted_session(authentication_methods=..., max_authentication_age=...)`
+unless the named methods were proven recently (*1.3*). The refused user is
+sent to your sign-in or step-up page; verifying the password or code there is
+yours, followed by `establish()` or `record_authentication()`. Put the
+requirement on every view that changes an email address, a phone number, a
+password or an MFA setting. See [step-up authentication](step-up.md).
+
+**7.5.2 (level 2): users can view their sessions and, after re-authenticating
+with at least one factor, end any or all of them.** `sessions.session_records()`,
+`end_session()`, `end_other_sessions()` and `end_all_sessions()` with a
+registry (*1.3*). The functions take the user from the request, so a user
+reaches only their own sessions. The re-authentication is not automatic: put
+`require_trusted_session(max_age=...)` on the views that end sessions, as
+[the example](sessions.md#an-active-sessions-page) says.
+
+**7.5.3 (level 3): further authentication before highly sensitive
+operations.** The same mechanism as 7.5.1 (*1.3*): record the method when your
+view has verified it, and require it, with a maximum age, on the operation.
+With AccessGate,
+`SessionAssurancePolicy(required_authentication_methods=..., max_authentication_age=...)`
+makes it part of the authorization decision, and the denial carries a
+challenge that tells the client to step up. SessionArmor records that your
+application says a method was proven; it does not verify codes or passkeys.
+
+## V7.6 Federated re-authentication
+
+**7.6.1 and 7.6.2 (level 2).** Not covered. SessionArmor does not talk to an
+identity provider. Two things help you meet 7.6.1 yourself: the absolute
+timeout bounds how long an application session outlives the identity
+provider's, and `get_critical_claims()` ends a session when a claim you bind
+(a tenant, an authentication time) changes.
+
+## What a verifier should also read
+
+- [Security model](security-model.md): the limits of binding. A fingerprint is
+  not device identity, and a copied cookie replayed from a similar client may
+  not be noticed.
+- [Threat model](THREAT_MODEL.md) and [security assurance](SECURITY_ASSURANCE.md):
+  each control with the code and tests behind it.
+- ASVS chapters V6 (authentication) and V3 (web frontend, including cookie
+  attributes) are outside this package. `manage.py check --deploy` reports
+  session cookies without `Secure`, `HttpOnly` or `SameSite`
+  (`session_armor.W010` to `W012`), which those chapters ask for.
