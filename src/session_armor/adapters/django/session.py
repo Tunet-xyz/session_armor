@@ -18,6 +18,7 @@ from django.shortcuts import redirect
 from django.utils.functional import Promise
 from django.utils.module_loading import import_string
 
+from ... import authentication as _authentication
 from ..._primitives import (
     _frame,
     _stored_timestamp,
@@ -403,6 +404,18 @@ class SessionSecurityMiddleware:
 
         return None
 
+    def get_authentication_methods(self, request, user) -> Sequence[str]:
+        """How ``user`` just signed in, for a session being established.
+
+        Override it to return method names such as ``["pwd"]`` or
+        ``["pwd", "otp"]`` when your login knows them; :meth:`establish` and
+        ``establish_on_login`` record what it returns with the time of the
+        login. Return only what the login verified. The default records
+        nothing, and a session bound on first use never records any.
+        """
+
+        return ()
+
     def get_login_url(self, request) -> str:
         return getattr(settings, "LOGIN_URL", "/")
 
@@ -608,6 +621,7 @@ class SessionSecurityMiddleware:
         subject = request.user if user is None else user
         request.session["_sa_claims_mac"] = self._claims_mac(subject)
         request.session["_sa_state_mac"] = self._state_mac(request, user=subject)
+        self._keep_authentication_for(request, subject)
         if refresh_assurance:
             self._reissue_assurance(request, subject, "claims_rebaselined")
 
@@ -657,7 +671,136 @@ class SessionSecurityMiddleware:
         request.session_assurance = evidence
         return evidence
 
-    def establish(self, request, user=None) -> None:
+    def record_authentication(self, request, methods, user=None) -> SessionAssurance:
+        """Record that the user has just proven ``methods`` in this session.
+
+        Call it in the view that verified them, for example after checking a
+        one-time code before a sensitive action. Each method gets the time of
+        this call; one recorded earlier is renewed. The session is verified
+        again first, its key is cycled (a session gains privileges here), and
+        the request's evidence is re-issued with the record, so an
+        authorization check later in the same request already sees it.
+
+        SessionArmor verifies nothing about the method itself: pass only what
+        your code verified. ``user`` defaults to ``request.user``.
+
+        Raises ``PermissionError`` when this request's session is not one the
+        middleware trusts, or no longer verifies. Nothing is recorded then: if
+        the session stops verifying while the record is being written, the
+        record is put back as it was.
+        """
+
+        names = _authentication.method_names(methods, allow_empty=False)
+        current = getattr(request, "session_assurance", None)
+        if not isinstance(current, SessionAssurance) or not current.trusted:
+            raise PermissionError("record_authentication() requires a verified session.")
+        subject = request.user if user is None else user
+        # Re-verifies the state and the existing record before adding to them.
+        if self._reissue_assurance(request, subject, "reverified") is None or not (
+            request.session_assurance.trusted
+        ):
+            raise PermissionError("record_authentication() requires a verified session.")
+        now = time.time()
+        nonce = request.session["_sa_nonce"]
+        found = _authentication.stored(request.session)
+        events = () if isinstance(found, str) else found[0]
+        before = {
+            key: request.session[key]
+            for key in (_authentication.EVENTS_KEY, _authentication.MAC_KEY)
+            if key in request.session
+        }
+        self._store_authentication(
+            request, subject, nonce, _authentication.recorded(events, names, now)
+        )
+        evidence = self._reissue_assurance(request, subject, "authentication_recorded")
+        if evidence is None or not evidence.trusted:
+            # The session stopped verifying in between (revoked, ended): leave
+            # the record as it was. The next request terminates the session.
+            for key in (_authentication.EVENTS_KEY, _authentication.MAC_KEY):
+                request.session.pop(key, None)
+            request.session.update(before)
+            raise PermissionError("record_authentication() requires a verified session.")
+        request.session.cycle_key()
+        self._audit_authentication(request, subject, names)
+        return evidence
+
+    def _authentication_events(
+        self, request, subject_user, nonce: str, *, started: float, now: float, clock_skew: int
+    ) -> tuple[_authentication.AuthenticationEvents, str | None]:
+        """The session's verified authentication record, or a violation.
+
+        Call it only after the state MAC verified. A record that verifies with
+        a retired key is re-signed with the current one.
+        """
+
+        found = _authentication.stored(request.session)
+        if isinstance(found, str):
+            return (), found
+        events, mac = found
+        if mac is None:
+            return (), None
+        subject = self.get_subject_identifier(subject_user)
+        verified = _verified_with(
+            lambda key: _mac(
+                _authentication.MAC_PURPOSE,
+                _authentication.mac_values(nonce, subject, events),
+                key=key,
+            ),
+            mac,
+        )
+        if verified is None:
+            return (), "state_integrity_failure"
+        violation = _authentication.timeline_violation(
+            events, started=started, now=now, clock_skew=clock_skew
+        )
+        if violation is not None:
+            return (), violation
+        if not verified:
+            self._store_authentication(request, subject_user, nonce, events)
+        return events, None
+
+    def _keep_authentication_for(self, request, subject_user) -> None:
+        """After a rebaseline: keep the record only if it is this subject's.
+
+        The record names the subject it was made for. When the rebaseline
+        changed the subject identifier, the record cannot be verified for the
+        new one, so it is dropped and the user proves the methods again;
+        signing an unverified record for the new subject would forge it.
+        """
+
+        found = _authentication.stored(request.session)
+        keep = False
+        if not isinstance(found, str) and isinstance(found[1], str):
+            events, mac = found[0], found[1]
+            subject = self.get_subject_identifier(subject_user)
+            nonce = request.session.get("_sa_nonce")
+            keep = isinstance(nonce, str) and bool(
+                _verified_with(
+                    lambda key: _mac(
+                        _authentication.MAC_PURPOSE,
+                        _authentication.mac_values(nonce, subject, events),
+                        key=key,
+                    ),
+                    mac,
+                )
+                is not None
+            )
+        if not keep:
+            request.session.pop(_authentication.EVENTS_KEY, None)
+            request.session.pop(_authentication.MAC_KEY, None)
+
+    def _store_authentication(
+        self, request, subject_user, nonce: str, events: _authentication.AuthenticationEvents
+    ) -> None:
+        request.session[_authentication.EVENTS_KEY] = _authentication.to_state(events)
+        request.session[_authentication.MAC_KEY] = _mac(
+            _authentication.MAC_PURPOSE,
+            _authentication.mac_values(
+                nonce, self.get_subject_identifier(subject_user), events
+            ),
+        )
+
+    def establish(self, request, user=None, *, authentication_methods=None) -> None:
         """Bind the session while the login request is still being answered.
 
         Call it from the login view once the session holds the new identity
@@ -667,6 +810,11 @@ class SessionSecurityMiddleware:
         that cookie, from any client, sets the baseline, and with a stateless
         backend such as signed cookies the unbound cookie stays usable until
         it expires. Assurance evidence is published from the next request.
+
+        ``authentication_methods`` names how the user just signed in
+        (``["pwd"]``, ``["pwd", "otp"]``); without it,
+        :meth:`get_authentication_methods` is asked. The methods reach
+        evidence with the time of this call.
         """
 
         if not hasattr(request, "session"):
@@ -674,7 +822,12 @@ class SessionSecurityMiddleware:
         subject = request.user if user is None else user
         if not self.get_subject_identifier(subject):
             raise ValueError("establish() requires a subject identifier.")
-        self._init_session(request, time.time(), user=subject)
+        methods = _authentication.method_names(
+            self.get_authentication_methods(request, subject)
+            if authentication_methods is None
+            else authentication_methods
+        )
+        self._init_session(request, time.time(), user=subject, methods=methods)
 
     @classmethod
     def establish_on_login(cls, sender=None, *, request=None, user=None, **kwargs) -> None:
@@ -756,7 +909,9 @@ class SessionSecurityMiddleware:
         )
         return _mac("session-armor:state:v1", values, key=key)
 
-    def _init_session(self, request, now: float, *, user=None) -> None:
+    def _init_session(
+        self, request, now: float, *, user=None, methods: Sequence[str] = ()
+    ) -> None:
         subject = request.user if user is None else user
         if _session_ledger() is not None:
             # Establishing again replaces the session: its old record goes too,
@@ -775,6 +930,13 @@ class SessionSecurityMiddleware:
             }
         )
         request.session["_sa_state_mac"] = self._state_mac(request, user=subject)
+        if methods:
+            self._store_authentication(
+                request,
+                subject,
+                request.session["_sa_nonce"],
+                _authentication.recorded((), methods, now),
+            )
         self._register(request, subject, now)
         self.on_session_init(request)
 
@@ -819,6 +981,16 @@ class SessionSecurityMiddleware:
             return "state_integrity_failure"
         if started > now + clock_skew or seen > now + clock_skew:
             return "future_security_state"
+        _events, violation = self._authentication_events(
+            request,
+            request.user if user is None else user,
+            nonce,
+            started=started,
+            now=now,
+            clock_skew=clock_skew,
+        )
+        if violation is not None:
+            return violation
         valid_after = self.get_sessions_valid_after(request.user if user is None else user)
         if valid_after is not None:
             if _stored_timestamp(valid_after) is None:
@@ -877,16 +1049,21 @@ class SessionSecurityMiddleware:
         )
         # Stored times may lead this clock by up to SESSION_ARMOR_CLOCK_SKEW (another
         # instance wrote them); evidence never reports activity after its verification.
+        established = min(float(request.session["_sa_started_at"]), now)
+        # _validate_state verified this record before this evidence is built.
+        found = _authentication.stored(request.session)
+        events = () if isinstance(found, str) else found[0]
         return SessionAssurance(
             status=AssuranceStatus.TRUSTED,
             reason=reason,
             subject_identifier=subject,
             session_identifier=session_identifier,
-            established_at=min(float(request.session["_sa_started_at"]), now),
+            established_at=established,
             verified_at=now,
             last_activity_at=min(float(request.session["_sa_seen_at"]), now),
             binding_factors=factors,
             claims_bound=_boolean("SESSION_ARMOR_DETECT_CLAIM_DRIFT", True),
+            authentication=_authentication.as_evidence(events, established=established, now=now),
         )
 
     def _terminate(self, request, reason: str) -> HttpResponseBase:
@@ -966,6 +1143,34 @@ class SessionSecurityMiddleware:
         except Exception:
             audit.critical(
                 "Security audit failed while recording a session termination", exc_info=True
+            )
+
+    def _audit_authentication(self, request, user, methods: Sequence[str]) -> None:
+        """Record that methods were proven: who, which session, which methods."""
+
+        audit = logging.getLogger(self.audit_logger_name)
+        try:
+            subject = self.get_subject_identifier(user)
+            identifier = _mac(
+                "session-armor:identifier:v1", (request.session["_sa_nonce"], subject)
+            )
+            entry: Mapping[str, object] = {
+                "event": "session.authentication_recorded",
+                "uid": sanitize_for_log(subject, max_length=500) or None,
+                "sid": identifier[:16],
+                "methods": list(methods),
+            }
+            sealer = _audit_sealer()
+            if sealer is not None:
+                if not audit.isEnabledFor(logging.INFO):
+                    # A dropped line must not use an event number.
+                    return
+                entry = sealer.seal(entry)
+            message = json.dumps(entry, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+            audit.info("%s %s", "AUDIT", message)
+        except Exception:
+            audit.critical(
+                "Security audit failed while recording an authentication", exc_info=True
             )
 
     def _audit_ended(

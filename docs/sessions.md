@@ -324,6 +324,9 @@ The ended session's own next request is then recorded as `session.terminated`
 with the reason `session_ended`. When ending several sessions fails part of the
 way, the event counts the sessions that were ended before the failure.
 
+Recording an authentication method writes `session.authentication_recorded`;
+see [Step-up authentication](step-up.md#state-and-audit).
+
 ## Network binding
 
 By default a session is bound to the client's exact address. That suits IPv4.

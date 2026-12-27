@@ -140,6 +140,14 @@ is a dependency for sensitive routes. A request with no trusted session gets
 is the requirement that failed (`recent_login_required`, for example), so a
 client can ask the user to sign in again.
 
+To require a method, such as a one-time code, pass
+`authentication_methods=[...]` to `establish_session()` at login, call
+`record_authentication(request, identity, ["otp"])` after your code verified a
+method later, and use
+`require_trusted_session(authentication_methods=["otp"], max_authentication_age=300)`.
+Flask has the same three under `armor`. See
+[Step-up authentication](step-up.md).
+
 Other options: `client_factors(connection)` returns extra binding factors such
 as a device identifier; `evaluate_in_thread=True` runs the check in the thread
 pool, which you want when `sessions_valid_after` queries a database.

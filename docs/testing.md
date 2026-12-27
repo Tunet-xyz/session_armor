@@ -29,6 +29,16 @@ returns the evidence the middleware would publish. `age` is the time since
 sign-in, which is what `require_trusted_session(max_age=...)` and AccessGate's
 `SessionAssurancePolicy(max_session_age=...)` measure.
 
+For a view or policy that requires an authentication method, give each method
+the number of seconds since it was proven:
+
+```python
+with_code = trusted_assurance("user-42", age=3_600, authentication={"pwd": 3_600, "otp": 20})
+payout = StepUpRequirement(authentication_methods=frozenset({"otp"}), max_authentication_age=300)
+assert payout.check(with_code).passed
+assert payout.check(stale).reason == "authentication_method_required"
+```
+
 ## A Django view without the middleware
 
 ```python

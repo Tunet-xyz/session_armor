@@ -15,9 +15,10 @@ from django.http import HttpResponseForbidden, HttpResponseRedirect, QueryDict
 from django.http.response import HttpResponseBase
 from django.shortcuts import resolve_url
 
+from ...authentication import method_names
 from ...decisions import GateDecision
 from ...exceptions import SessionConfigurationError
-from ...step_up import StepUpRequirement
+from ...step_up import STEP_UP_BY_AUTHENTICATION, StepUpRequirement
 
 logger = logging.getLogger("session_armor.step_up")
 _SAFE_METHODS = frozenset({"GET", "HEAD"})
@@ -47,6 +48,9 @@ def require_trusted_session(
     on_fail: StepUpHandler | None = None,
     login_url: str | None = None,
     redirect_field_name: str | None = REDIRECT_FIELD_NAME,
+    authentication_methods: Iterable[str] = (),
+    max_authentication_age: float | None = None,
+    step_up_url: str | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Run a view only for a session SessionArmor verified on this request.
 
@@ -60,11 +64,26 @@ def require_trusted_session(
     any other method gets ``403``, because its body cannot be replayed after a
     login. ``on_fail(request, decision)`` replaces both; ``decision.reason`` is
     one of ``session_armor.step_up.STEP_UP_REASONS``.
+
+    ``authentication_methods`` requires methods the session has proven, as
+    recorded by ``establish()`` or ``record_authentication()``, and
+    ``max_authentication_age`` that they were proven within that many seconds.
+    A user who is signed in clears these by proving the method again, so a GET
+    or HEAD that fails only them is redirected to ``step_up_url`` when one is
+    given (a view of yours that verifies the method and calls
+    ``record_authentication()``), and to the login page otherwise.
     """
 
     requirement = StepUpRequirement(
-        max_age=max_age, binding_factors=frozenset(binding_factors), claims_bound=claims_bound
+        max_age=max_age,
+        binding_factors=frozenset(binding_factors),
+        claims_bound=claims_bound,
+        # Validated here: frozenset("otp") would require the letters o, t and p.
+        authentication_methods=frozenset(method_names(authentication_methods)),
+        max_authentication_age=max_authentication_age,
     )
+    if step_up_url is not None and (not isinstance(step_up_url, str) or not step_up_url):
+        raise SessionConfigurationError("step_up_url must be a non-empty string or None.")
     if on_fail is not None and not callable(on_fail):
         raise SessionConfigurationError("on_fail must be callable.")
     if login_url is not None and (not isinstance(login_url, str) or not login_url):
@@ -89,9 +108,16 @@ def require_trusted_session(
                 # A handler that returns nothing must never let the view run.
                 raise SessionConfigurationError("on_fail must return an HttpResponse.")
             return response
+        by_authentication = decision.reason in STEP_UP_BY_AUTHENTICATION
         if getattr(request, "method", None) in _SAFE_METHODS:
-            return _login_redirect(request, login_url, redirect_field_name)
-        return HttpResponseForbidden("Recent sign-in required.", content_type="text/plain")
+            target = step_up_url if by_authentication and step_up_url else login_url
+            return _login_redirect(request, target, redirect_field_name)
+        return HttpResponseForbidden(
+            "Additional authentication required."
+            if by_authentication
+            else "Recent sign-in required.",
+            content_type="text/plain",
+        )
 
     def decorator(view: Callable[..., Any]) -> Callable[..., Any]:
         if not callable(view):

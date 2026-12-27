@@ -37,6 +37,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP reference recipes `fastapi_sessions`, `flask_sessions` and
   `test_with_real_evidence`, and the framework adapters and test helpers in
   the public API resource.
+- Step-up by authentication method. A session records which authentication
+  methods it has proven and when, as the application reports them:
+  `authentication_methods=` on `establish()` (all adapters), the Django hook
+  `SessionSecurityMiddleware.get_authentication_methods()`, and
+  `record_authentication()` after a method is proven later
+  (`SessionGuard.record_authentication()`,
+  `session_armor.adapters.django.sessions.record_authentication()`,
+  `session_armor.adapters.starlette.record_authentication()`,
+  `FlaskSessionArmor.record_authentication()`). SessionArmor verifies no
+  method; it binds the record to the session and user with the state key, and
+  a record that was altered or moved ends the session
+  (`state_integrity_failure`).
+- `SessionAssurance.authentication`, `authentication_methods`,
+  `authenticated_at` and `authenticated_with()`.
+  `to_authorization_context()` carries the record as `authentication`, a
+  mapping of method to time; the schema is still `session-armor.assurance/v1`.
+- `StepUpRequirement(authentication_methods=..., max_authentication_age=...)`
+  and the same arguments on every `require_trusted_session`, with the new
+  reasons `authentication_method_required` and
+  `recent_authentication_required`. The Django decorator takes `step_up_url`,
+  where a signed-in user is sent to prove the method.
+- A `session.authentication_recorded` audit event, sealed when an audit
+  signing key is set.
+- `authentication=` on `session_armor.testing.trusted_assurance()` and
+  `authentication_methods=` on `established_session()` and the Django
+  `force_login()` helper.
+- MCP reference recipe `step_up_by_method`, workflow `step_up_by_method` and
+  the `authenticationMethods` entry of the public API resource.
 - Session records. With a session registry (`SESSION_ARMOR_REGISTRY`, or
   `SessionGuard(config, registry=...)`), each established session has a
   record, and a session is valid only while its record exists. Users can list

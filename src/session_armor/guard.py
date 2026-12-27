@@ -18,9 +18,10 @@ import json
 import logging
 import secrets
 import time
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 
+from . import authentication as _authentication
 from ._primitives import (
     _frame,
     _ip,
@@ -343,6 +344,7 @@ class SessionGuard:
         client: ClientContext,
         *,
         now: float | None = None,
+        authentication_methods: Iterable[str] = (),
     ) -> None:
         """Bind the session to this client and identity. Call it at login.
 
@@ -350,13 +352,71 @@ class SessionGuard:
         baseline, from whichever client sends it. ``require_establish`` refuses
         such a session instead.
 
+        ``authentication_methods`` names how the user just signed in, such as
+        ``["pwd"]`` or ``["pwd", "otp"]``. SessionArmor does not verify them:
+        pass only what your login verified. They reach evidence with the time
+        of this call (see :meth:`record_authentication`).
+
         With a registry and ``session_limit_action="refuse"``, raises
         :class:`~session_armor.registry.SessionLimitExceeded` when the user
         already has ``max_sessions`` sessions. The session is then not bound.
         """
 
         self._check_identity(identity)
-        self._init(session, identity, client, time.time() if now is None else now)
+        methods = _authentication.method_names(authentication_methods)
+        self._init(session, identity, client, time.time() if now is None else now, methods)
+
+    def record_authentication(
+        self,
+        session: MutableMapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        methods: Iterable[str],
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Record that the user has just proven ``methods`` in this session.
+
+        Call it after your code verified them, for example a one-time code
+        entered before a sensitive action. Each method gets the time of this
+        call; one recorded earlier is renewed. Evidence carries the record
+        from the next ``evaluate()``.
+
+        The session is verified first, as ``evaluate()`` verifies it: its
+        integrity, its timeouts, revocation, its binding to ``client`` and to
+        the identity's claims, and its record in the registry. A session that
+        fails any of them gets nothing recorded and ``PermissionError`` is
+        raised; it is not terminated here, the next ``evaluate()`` does that.
+
+        SessionArmor verifies nothing about the method itself. What it
+        guarantees is that the record cannot be altered, extended or moved to
+        another session or user without the state key.
+        """
+
+        self._check_identity(identity)
+        if not isinstance(client, ClientContext):
+            raise TypeError("client must be a ClientContext.")
+        names = _authentication.method_names(methods, allow_empty=False)
+        current = time.time() if now is None else now
+        if _stored_timestamp(current) is None:
+            raise ValueError("now must be a finite, non-negative number.")
+        try:
+            violation = self._validate(session, identity, client, current)
+        except Exception as error:
+            # A failing hook or an unusable client never leaves a record behind.
+            raise PermissionError(
+                "record_authentication requires a session that verifies."
+            ) from error
+        if violation is not None:
+            raise PermissionError("record_authentication requires a session that verifies.")
+        nonce = str(session["_sa_nonce"])
+        # _validate verified the record this extends.
+        found = _authentication.stored(session)
+        events = () if isinstance(found, str) else found[0]
+        self._store_authentication(
+            session, identity, nonce, _authentication.recorded(events, names, current)
+        )
+        self._audit_authentication(identity, session, names)
 
     def session_identifier(
         self, session: Mapping[str, object], identity: SessionIdentity
@@ -649,12 +709,66 @@ class SessionGuard:
         )
         return self._mac("session-armor:state:v1", values, key)
 
+    def _authentication_events(
+        self,
+        session: MutableMapping[str, object],
+        identity: SessionIdentity,
+        nonce: str,
+        *,
+        started: float,
+        now: float,
+    ) -> tuple[_authentication.AuthenticationEvents, str | None]:
+        """The session's verified authentication record, or a violation.
+
+        Call it only after the state MAC verified. A record that verifies with
+        a retired key is re-signed with the current one.
+        """
+
+        found = _authentication.stored(session)
+        if isinstance(found, str):
+            return (), found
+        events, mac = found
+        if mac is None:
+            return (), None
+        verified = self._verified_with(
+            lambda key: self._mac(
+                _authentication.MAC_PURPOSE,
+                _authentication.mac_values(nonce, identity.subject, events),
+                key,
+            ),
+            mac,
+        )
+        if verified is None:
+            return (), "state_integrity_failure"
+        violation = _authentication.timeline_violation(
+            events, started=started, now=now, clock_skew=self.config.clock_skew
+        )
+        if violation is not None:
+            return (), violation
+        if not verified:
+            self._store_authentication(session, identity, nonce, events)
+        return events, None
+
+    def _store_authentication(
+        self,
+        session: MutableMapping[str, object],
+        identity: SessionIdentity,
+        nonce: str,
+        events: _authentication.AuthenticationEvents,
+    ) -> None:
+        session[_authentication.EVENTS_KEY] = _authentication.to_state(events)
+        session[_authentication.MAC_KEY] = self._mac(
+            _authentication.MAC_PURPOSE,
+            _authentication.mac_values(nonce, identity.subject, events),
+        )
+
     def _init(
         self,
         session: MutableMapping[str, object],
         identity: SessionIdentity,
         client: ClientContext,
         now: float,
+        methods: Sequence[str] = (),
     ) -> None:
         binding = self._binding_mac(client)
         claims = self._claims_mac(identity)
@@ -674,6 +788,13 @@ class SessionGuard:
             }
         )
         session["_sa_state_mac"] = self._state_mac(session, identity)
+        if methods:
+            self._store_authentication(
+                session,
+                identity,
+                str(session["_sa_nonce"]),
+                _authentication.recorded((), methods, now),
+            )
         if self._ledger is not None:
             try:
                 evicted = self._ledger.register(
@@ -724,6 +845,11 @@ class SessionGuard:
         skew = self.config.clock_skew
         if started > now + skew or seen > now + skew:
             return "future_security_state"
+        _events, violation = self._authentication_events(
+            session, identity, nonce, started=started, now=now
+        )
+        if violation is not None:
+            return violation
         if self._sessions_valid_after is not None:
             valid_after = self._sessions_valid_after(identity)
             if valid_after is not None:
@@ -773,19 +899,25 @@ class SessionGuard:
         now: float,
     ) -> SessionAssurance:
         factors = tuple(name for name, _value in self._factor_items(client))
-        session_identifier = self._identifier(str(session["_sa_nonce"]), identity.subject)
+        nonce = str(session["_sa_nonce"])
+        session_identifier = self._identifier(nonce, identity.subject)
         # Stored times may lead this clock by up to clock_skew (another instance
         # wrote them); evidence never reports activity after its verification.
+        established = min(float(session["_sa_started_at"]), now)  # type: ignore[arg-type]
+        # _validate verified this record on this request, before any timeout.
+        found = _authentication.stored(session)
+        events = () if isinstance(found, str) else found[0]
         return SessionAssurance(
             status=AssuranceStatus.TRUSTED,
             reason="validated",
             subject_identifier=identity.subject,
             session_identifier=session_identifier,
-            established_at=min(float(session["_sa_started_at"]), now),  # type: ignore[arg-type]
+            established_at=established,
             verified_at=now,
             last_activity_at=min(float(session["_sa_seen_at"]), now),  # type: ignore[arg-type]
             binding_factors=factors,
             claims_bound=self.config.detect_claim_drift,
+            authentication=_authentication.as_evidence(events, established=established, now=now),
         )
 
     def _audit_termination(
@@ -807,6 +939,21 @@ class SessionGuard:
             }
 
         self._audit(entry, routine=timeout, what="a session termination")
+
+    def _audit_authentication(
+        self, identity: SessionIdentity, session: Mapping[str, object], methods: Sequence[str]
+    ) -> None:
+        """Record that methods were proven: who, which session, which methods."""
+
+        def entry() -> Mapping[str, object]:
+            return {
+                "event": "session.authentication_recorded",
+                "uid": sanitize_for_log(identity.subject, max_length=500) or None,
+                "sid": self._identifier(str(session["_sa_nonce"]), identity.subject)[:16],
+                "methods": list(methods),
+            }
+
+        self._audit(entry, routine=True, what="a recorded authentication")
 
     def _audit_ended(
         self, subject: str, session_identifier: str | None, reason: str, *, count: int = 1

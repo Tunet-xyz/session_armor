@@ -31,6 +31,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .._primitives import path_is_exempt
 from ..assurance import SessionAssurance
+from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
 from ..guard import ClientContext, SessionGuard, SessionIdentity
 from ..step_up import TRUSTED_SESSION_REQUIRED, StepUpRequirement
@@ -229,20 +230,64 @@ def _middleware(connection: HTTPConnection) -> SessionArmorMiddleware:
     return middleware
 
 
-def establish_session(connection: HTTPConnection, identity: SessionIdentity) -> None:
+def establish_session(
+    connection: HTTPConnection,
+    identity: SessionIdentity,
+    *,
+    authentication_methods: Iterable[str] = (),
+) -> None:
     """Bind the session to this client and identity. Call it in the login view.
 
     Call it after storing the signed-in user in the session. It replaces any
     earlier binding, so it also restarts the clock that ``max_age`` measures.
     The response to this request publishes no trusted evidence yet: the next
     request is the first that is verified.
+
+    ``authentication_methods`` names how the user just signed in, such as
+    ``["pwd"]``: pass only what the login verified.
     """
 
     middleware = _middleware(connection)
     if "session" not in connection.scope:
         raise SessionConfigurationError("establish_session needs a session middleware.")
     middleware.guard.establish(
-        connection.scope["session"], identity, middleware.context(connection), now=time.time()
+        connection.scope["session"],
+        identity,
+        middleware.context(connection),
+        now=time.time(),
+        authentication_methods=authentication_methods,
+    )
+
+
+def record_authentication(
+    connection: HTTPConnection, identity: SessionIdentity, methods: Iterable[str]
+) -> None:
+    """Record that the user has just proven ``methods`` in this session.
+
+    Call it in the endpoint that verified them, for example after checking a
+    one-time code. Requirements such as
+    ``require_trusted_session(authentication_methods=["otp"])`` are met from
+    the next request. SessionArmor verifies nothing about the method itself.
+
+    Raises ``PermissionError`` when this request's session was not verified:
+    nothing is recorded then.
+    """
+
+    middleware = _middleware(connection)
+    assurance = getattr(connection.state, "session_assurance", None)
+    if (
+        not isinstance(assurance, SessionAssurance)
+        or not assurance.trusted
+        or assurance.subject_identifier != identity.subject
+        or "session" not in connection.scope
+    ):
+        raise PermissionError("record_authentication requires a verified session.")
+    middleware.guard.record_authentication(
+        connection.scope["session"],
+        identity,
+        middleware.context(connection),
+        methods,
+        now=time.time(),
     )
 
 
@@ -266,6 +311,8 @@ def require_trusted_session(
     max_age: float | None = None,
     binding_factors: Iterable[str] = (),
     claims_bound: bool = False,
+    authentication_methods: Iterable[str] = (),
+    max_authentication_age: float | None = None,
 ) -> Callable[[HTTPConnection], Awaitable[SessionAssurance]]:
     """Return a FastAPI dependency that admits only a session verified on this request.
 
@@ -276,10 +323,22 @@ def require_trusted_session(
     response's ``detail`` names which requirement failed (one of
     ``session_armor.step_up.STEP_UP_REASONS``) so a client can ask the user to
     sign in again; it carries nothing about the session itself.
+
+    ``authentication_methods`` requires methods recorded with
+    ``establish_session`` or :func:`record_authentication`, and
+    ``max_authentication_age`` that they were proven within that many seconds:
+    the detail is then ``authentication_method_required`` or
+    ``recent_authentication_required``, which the user clears by proving the
+    method again, without signing out.
     """
 
     requirement = StepUpRequirement(
-        max_age=max_age, binding_factors=frozenset(binding_factors), claims_bound=claims_bound
+        max_age=max_age,
+        binding_factors=frozenset(binding_factors),
+        claims_bound=claims_bound,
+        # Validated here: frozenset("otp") would require the letters o, t and p.
+        authentication_methods=frozenset(method_names(authentication_methods)),
+        max_authentication_age=max_authentication_age,
     )
 
     async def dependency(request: HTTPConnection) -> SessionAssurance:

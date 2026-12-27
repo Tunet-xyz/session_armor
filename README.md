@@ -406,8 +406,11 @@ be replayed after a login. The session itself is not terminated.
 | `max_age=600` | The session was established (the user logged in) at most 600 seconds ago |
 | `binding_factors={"ip"}` | The session is bound to each named factor |
 | `claims_bound=True` | The session is bound to the user's critical claims |
-| `on_fail=handler` | `handler(request, decision)` builds the response; `decision.reason` is `trusted_session_required`, `recent_login_required`, `binding_factor_required`, or `claims_binding_required` |
+| `authentication_methods={"otp"}` | The session has proven every named authentication method (new after 1.2, see below) |
+| `max_authentication_age=300` | Each named method was proven at most 300 seconds ago; with no methods named, the most recent proof of any method |
+| `on_fail=handler` | `handler(request, decision)` builds the response; `decision.reason` is one of `session_armor.step_up.STEP_UP_REASONS`: `trusted_session_required`, `recent_login_required`, `binding_factor_required`, `claims_binding_required`, `authentication_method_required` or `recent_authentication_required` |
 | `login_url`, `redirect_field_name` | Where a GET is sent, and the name of the return parameter (`None` omits it) |
+| `step_up_url="/verify/"` | Where a GET that fails only the two authentication requirements is sent instead of the login page |
 
 `max_age` counts from when the session was established, so connect
 `SessionSecurityMiddleware.establish_on_login` to `user_logged_in` (see
@@ -417,6 +420,34 @@ does not restart the clock and the view stays closed. Use
 views; async views are supported. The check itself is framework-neutral:
 `session_armor.StepUpRequirement(max_age=600).check(assurance)` returns a
 `GateDecision`.
+
+### Requiring an authentication method
+
+New after 1.2 (unreleased). A recent login says nothing about how the user
+logged in. To require a one-time code or a passkey for an action, tell
+SessionArmor what your code verified, and require it:
+
+```python
+from session_armor.adapters.django import require_trusted_session, sessions
+
+
+def verify_code(request):  # your step-up page
+    ...  # check the code yourself; SessionArmor does not verify any method
+    sessions.record_authentication(request, ["otp"])
+
+
+@require_trusted_session(
+    authentication_methods={"otp"}, max_authentication_age=300, step_up_url="/verify/"
+)
+def approve_payout(request):
+    ...
+```
+
+The record of methods and times is bound to the session and the user with the
+state key, so it cannot be altered or moved to another session, and it reaches
+AccessGate in the session's evidence. Method names are yours (`pwd`, `otp`,
+`hwk`, ...). See [Step-up authentication](docs/step-up.md) for recording the
+sign-in method, FastAPI and Flask, the state and audit event, and the limits.
 
 ## AccessGate integration
 

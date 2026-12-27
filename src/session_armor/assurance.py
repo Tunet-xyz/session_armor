@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -12,6 +13,9 @@ ASSURANCE_SCHEMA = "session-armor.assurance/v1"
 ASSURANCE_CONTEXT_KEY = "session_assurance"
 # AccessGate's SessionAssurancePolicy refuses evidence that names more factors.
 MAX_BINDING_FACTORS = 32
+# The same bounds session_armor.authentication applies when a method is recorded.
+MAX_AUTHENTICATION_METHODS = 16
+_METHOD_NAME = re.compile(r"[a-z0-9][a-z0-9_.:+-]{0,63}")
 
 
 class AssuranceStatus(str, Enum):
@@ -39,6 +43,12 @@ class SessionAssurance:
     The object contains signals, never raw fingerprint inputs, claim values,
     cookies, or tokens. :meth:`to_authorization_context` is the stable bridge
     consumed by AccessGate and other framework-neutral policy engines.
+
+    ``authentication`` lists the authentication methods the application
+    recorded for this session, each with the time it was last proven, as
+    ``(method, when)`` pairs sorted by method. It is empty when none was
+    recorded: SessionArmor does not know how a user signed in unless it is
+    told.
     """
 
     status: AssuranceStatus
@@ -50,6 +60,7 @@ class SessionAssurance:
     last_activity_at: float | None = None
     binding_factors: tuple[str, ...] = ()
     claims_bound: bool = False
+    authentication: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, AssuranceStatus):
@@ -77,6 +88,29 @@ class SessionAssurance:
             raise ValueError("binding_factors must not contain duplicates.")
         if not isinstance(self.claims_bound, bool):
             raise TypeError("claims_bound must be a boolean.")
+        if not isinstance(self.authentication, tuple) or not all(
+            isinstance(event, tuple)
+            and len(event) == 2
+            and isinstance(event[0], str)
+            and _METHOD_NAME.fullmatch(event[0])
+            for event in self.authentication
+        ):
+            raise TypeError("authentication must be a tuple of (method, time) pairs.")
+        if len(self.authentication) > MAX_AUTHENTICATION_METHODS:
+            raise ValueError(
+                f"authentication must name at most {MAX_AUTHENTICATION_METHODS} methods."
+            )
+        events = tuple(
+            (name, _timestamp(when, field_name="authentication time"))
+            for name, when in self.authentication
+        )
+        if any(when is None for _name, when in events):
+            raise TypeError("authentication must be a tuple of (method, time) pairs.")
+        if [name for name, _when in events] != sorted({name for name, _when in events}):
+            raise ValueError("authentication must be sorted by method and name each once.")
+        object.__setattr__(self, "authentication", events)
+        if self.status is not AssuranceStatus.TRUSTED and events:
+            raise ValueError("only trusted assurance carries authentication methods.")
         if self.status is AssuranceStatus.TRUSTED:
             required = (
                 self.subject_identifier,
@@ -94,10 +128,36 @@ class SessionAssurance:
                 raise ValueError(
                     "trusted assurance requires established_at <= last_activity_at <= verified_at."
                 )
+            # A method is proven during the session it belongs to.
+            if not all(
+                self.established_at <= when <= self.verified_at  # type: ignore[operator]
+                for _name, when in events
+            ):
+                raise ValueError(
+                    "trusted assurance requires established_at <= authentication time "
+                    "<= verified_at."
+                )
 
     @property
     def trusted(self) -> bool:
         return self.status is AssuranceStatus.TRUSTED
+
+    @property
+    def authentication_methods(self) -> tuple[str, ...]:
+        """The methods recorded for this session, sorted."""
+
+        return tuple(name for name, _when in self.authentication)
+
+    @property
+    def authenticated_at(self) -> float | None:
+        """When a method was most recently proven, or None if none was recorded."""
+
+        return max((when for _name, when in self.authentication), default=None)
+
+    def authenticated_with(self, method: str) -> float | None:
+        """When ``method`` was last proven in this session, or None if it was not."""
+
+        return dict(self.authentication).get(method)
 
     @classmethod
     def unverified(cls, reason: str) -> SessionAssurance:
@@ -118,5 +178,9 @@ class SessionAssurance:
                 "last_activity_at": self.last_activity_at,
                 "binding_factors": self.binding_factors,
                 "claims_bound": self.claims_bound,
+                # Method name to the time it was last proven. Added after 1.2:
+                # a consumer that predates it ignores the key. A plain dict,
+                # built for this call, so the record stays JSON-serializable.
+                "authentication": dict(self.authentication),
             }
         )

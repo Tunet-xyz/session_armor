@@ -27,6 +27,7 @@ from werkzeug.wrappers import Response
 
 from .._primitives import path_is_exempt
 from ..assurance import SessionAssurance
+from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
 from ..guard import ClientContext, SessionGuard, SessionIdentity
 from ..step_up import TRUSTED_SESSION_REQUIRED, StepUpRequirement
@@ -116,16 +117,51 @@ class FlaskSessionArmor:
             factors=factors,
         )
 
-    def establish(self, identity: SessionIdentity) -> None:
+    def establish(
+        self, identity: SessionIdentity, *, authentication_methods: Iterable[str] = ()
+    ) -> None:
         """Bind the session to this client and identity. Call it in the login view.
 
         Call it after storing the signed-in user in the session. It replaces
         any earlier binding, so it also restarts the clock that ``max_age``
         measures. The response to this request publishes no trusted evidence
         yet: the next request is the first that is verified.
+
+        ``authentication_methods`` names how the user just signed in, such as
+        ``["pwd"]``: pass only what the login verified.
         """
 
-        self.guard.establish(session, identity, self.context(), now=time.time())
+        self.guard.establish(
+            session,
+            identity,
+            self.context(),
+            now=time.time(),
+            authentication_methods=authentication_methods,
+        )
+
+    def record_authentication(self, identity: SessionIdentity, methods: Iterable[str]) -> None:
+        """Record that the user has just proven ``methods`` in this session.
+
+        Call it in the view that verified them, for example after checking a
+        one-time code. Requirements such as
+        ``require_trusted_session(authentication_methods=["otp"])`` are met
+        from the next request. SessionArmor verifies nothing about the method
+        itself.
+
+        Raises ``PermissionError`` when this request's session was not
+        verified: nothing is recorded then.
+        """
+
+        assurance = g.get("session_assurance")
+        if (
+            not isinstance(assurance, SessionAssurance)
+            or not assurance.trusted
+            or assurance.subject_identifier != identity.subject
+        ):
+            raise PermissionError("record_authentication requires a verified session.")
+        self.guard.record_authentication(
+            session, identity, self.context(), methods, now=time.time()
+        )
 
     def sign_out(self, identity: SessionIdentity) -> bool:
         """Forget this session's binding and its registry record. Call it at logout.
@@ -145,17 +181,29 @@ class FlaskSessionArmor:
         max_age: float | None = None,
         binding_factors: Iterable[str] = (),
         claims_bound: bool = False,
+        authentication_methods: Iterable[str] = (),
+        max_authentication_age: float | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Run a view only for a session verified on this request.
 
         ``max_age`` adds "sudo mode": the user must have signed in within that
-        many seconds. A request with no trusted session gets ``401``; one whose
-        session does not meet the extra requirements gets ``403``. The view
-        does not run in either case.
+        many seconds. ``authentication_methods`` requires methods recorded
+        with :meth:`establish` or :meth:`record_authentication`, and
+        ``max_authentication_age`` that they were proven within that many
+        seconds. A request with no trusted session gets ``401``; one whose
+        session does not meet the extra requirements gets ``403``, whose
+        description is the reason (one of
+        ``session_armor.step_up.STEP_UP_REASONS``). The view does not run in
+        either case.
         """
 
         requirement = StepUpRequirement(
-            max_age=max_age, binding_factors=frozenset(binding_factors), claims_bound=claims_bound
+            max_age=max_age,
+            binding_factors=frozenset(binding_factors),
+            claims_bound=claims_bound,
+            # Validated here: frozenset("otp") would require the letters o, t and p.
+            authentication_methods=frozenset(method_names(authentication_methods)),
+            max_authentication_age=max_authentication_age,
         )
 
         def decorator(view: Callable[..., Any]) -> Callable[..., Any]:
@@ -169,7 +217,10 @@ class FlaskSessionArmor:
                 if not decision.passed or not isinstance(assurance, SessionAssurance):
                     reason = decision.reason or TRUSTED_SESSION_REQUIRED
                     step_up_logger.info("Step-up required: %s", reason)
-                    abort(401 if reason == TRUSTED_SESSION_REQUIRED else 403)
+                    if reason == TRUSTED_SESSION_REQUIRED:
+                        abort(401)
+                    # The reason names a requirement, nothing about the session.
+                    abort(403, description=reason)
                 return current_app.ensure_sync(view)(*args, **kwargs)
 
             return wrapper

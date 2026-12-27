@@ -41,6 +41,7 @@ corruption into an authenticated pass-through.
 | Truthy gate result or stale grant | Typed decisions, only SessionArmor evidence counts as a trusted session, identity/session cache scope, bounded/versioned sticky passes | Use TTL gates, state versions, or `invalidate()` where access can be revoked |
 | Audit forgery or evidence overwrite | Structured JSON, recursive sanitation, reserved fields, full request IDs | Protect log transport, storage, access, and retention; redact secrets in custom audit paths |
 | A sensitive action is performed with a long-lived or unattended session | `require_trusted_session(max_age=...)` refuses the view unless the session is verified on this request and was established recently, and required bindings are present | Apply it to every sensitive view, connect `establish_on_login`, and pick `max_age` for the action's risk |
+| A sensitive action is performed by a session that proved only a weak method, or a session's record of proven methods is forged | The methods a session proved, with times, are recorded only through `establish()` and `record_authentication()`, bound to the session's nonce and the subject with a purpose-separated HMAC, verified with the rest of the state before any timeout, and dropped when the session is established again; an altered, partial or transplanted record ends the session; `record_authentication()` refuses a request whose session is not verified; `require_trusted_session(authentication_methods=..., max_authentication_age=...)` and AccessGate's `SessionAssurancePolicy` refuse a session without the method | Verify each method in your own code before recording it, rate-limit that verification, record only the method that was verified, and choose the methods and ages an action needs. SessionArmor verifies no method and ranks none |
 | Audit events altered, removed, forged or copied after they were written | With `SESSION_ARMOR_AUDIT_SIGNING_KEY`, each event carries a per-process chain, a sequence number and an HMAC; `verify_audit_log()` reports invalid, unsigned, missing and replayed events | Keep the key from whoever can edit the logs, ship logs off the host promptly (a chain's end cannot be proven), and run the verifier where logs are collected |
 | Authorization/session confusion | Versioned assurance schema, one subject identifier for state, evidence, gates and audit, ordered evidence timeline, exact subject match, freshness policy, deny-only boundary | Let an authorization layer such as AccessGate make every grant |
 | Checks skipped by request shape | Authentication read from `is_authenticated` alone, never the user object's truth value; exemptions matched on the routed path, by segment, never for a path with `.` or `..` segments | Keep `exempt_paths` minimal |
@@ -58,6 +59,8 @@ corruption into an authenticated pass-through.
 5. `request.session_assurance` never contains raw fingerprint values, tokens,
    cookies, or claim collections.
 6. Session evidence never grants authorization by itself.
+7. Evidence names an authentication method only if the application recorded
+   it for this session and subject, and never with a time outside the session.
 
 ## Out of scope
 

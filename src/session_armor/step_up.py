@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .assurance import MAX_BINDING_FACTORS, SessionAssurance
+from .authentication import method_names
 from .decisions import GateDecision
 
 #: The request has no trusted SessionArmor evidence.
@@ -18,6 +19,10 @@ RECENT_LOGIN_REQUIRED = "recent_login_required"
 BINDING_FACTOR_REQUIRED = "binding_factor_required"
 #: The session is not bound to the user's critical claims.
 CLAIMS_BINDING_REQUIRED = "claims_binding_required"
+#: The session has not proven an authentication method the action requires.
+AUTHENTICATION_METHOD_REQUIRED = "authentication_method_required"
+#: The authentication the action requires was proven too long ago.
+RECENT_AUTHENTICATION_REQUIRED = "recent_authentication_required"
 
 STEP_UP_REASONS = frozenset(
     {
@@ -25,7 +30,14 @@ STEP_UP_REASONS = frozenset(
         RECENT_LOGIN_REQUIRED,
         BINDING_FACTOR_REQUIRED,
         CLAIMS_BINDING_REQUIRED,
+        AUTHENTICATION_METHOD_REQUIRED,
+        RECENT_AUTHENTICATION_REQUIRED,
     }
+)
+#: The reasons the user can clear by proving an authentication method again,
+#: without signing out: send them to a step-up page, not the login page.
+STEP_UP_BY_AUTHENTICATION = frozenset(
+    {AUTHENTICATION_METHOD_REQUIRED, RECENT_AUTHENTICATION_REQUIRED}
 )
 _MAX_AGE_LIMIT = 366 * 24 * 60 * 60
 
@@ -38,19 +50,33 @@ class StepUpRequirement:
     the longest time, in seconds, since the session was established: since the
     user last logged in. ``binding_factors`` names factors the session must be
     bound to, and ``claims_bound`` requires binding to the critical claims.
+
+    ``authentication_methods`` names methods the session must have proven (all
+    of them), as the application recorded them at sign-in or later with
+    ``record_authentication``. ``max_authentication_age`` is the longest time,
+    in seconds, since each of those was proven; with no methods named, since
+    any method was. A session with nothing recorded meets neither.
     """
 
     max_age: float | None = None
     binding_factors: frozenset[str] = frozenset()
     claims_bound: bool = False
     clock_skew: float = 60.0
+    authentication_methods: frozenset[str] = frozenset()
+    max_authentication_age: float | None = None
 
     def __post_init__(self) -> None:
-        if self.max_age is not None:
-            if isinstance(self.max_age, bool) or not isinstance(self.max_age, int | float):
-                raise TypeError("max_age must be a number of seconds or None.")
-            if not math.isfinite(self.max_age) or not 0 < self.max_age <= _MAX_AGE_LIMIT:
-                raise ValueError("max_age must be positive and at most 366 days.")
+        for name in ("max_age", "max_authentication_age"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                raise TypeError(f"{name} must be a number of seconds or None.")
+            if not math.isfinite(value) or not 0 < value <= _MAX_AGE_LIMIT:
+                raise ValueError(f"{name} must be positive and at most 366 days.")
+        object.__setattr__(
+            self, "authentication_methods", frozenset(method_names(self.authentication_methods))
+        )
         if isinstance(self.clock_skew, bool) or not isinstance(self.clock_skew, int | float):
             raise TypeError("clock_skew must be a number of seconds.")
         if not math.isfinite(self.clock_skew) or not 0 <= self.clock_skew <= 3_600:
@@ -74,14 +100,21 @@ class StepUpRequirement:
         # truthy ``trusted`` attribute is not a verified session.
         if not isinstance(assurance, SessionAssurance) or not assurance.trusted:
             return GateDecision.reject(TRUSTED_SESSION_REQUIRED)
+        current = time.time() if now is None else now
+        timed = self.max_age is not None or self.max_authentication_age is not None
+        if timed and (
+            isinstance(current, bool)
+            or not isinstance(current, int | float)
+            or not math.isfinite(current)
+        ):
+            # Without a usable clock nothing can be shown to be recent.
+            return GateDecision.reject(
+                RECENT_LOGIN_REQUIRED if self.max_age is not None else RECENT_AUTHENTICATION_REQUIRED
+            )
         if self.max_age is not None:
-            current = time.time() if now is None else now
             established = assurance.established_at
             if (
-                isinstance(current, bool)
-                or not isinstance(current, int | float)
-                or not math.isfinite(current)
-                or established is None
+                established is None
                 # A session established in this clock's future is not recent: it
                 # is evidence that cannot be placed in time.
                 or not -self.clock_skew <= current - established <= self.max_age
@@ -91,4 +124,17 @@ class StepUpRequirement:
             return GateDecision.reject(BINDING_FACTOR_REQUIRED)
         if self.claims_bound and not assurance.claims_bound:
             return GateDecision.reject(CLAIMS_BINDING_REQUIRED)
+        proven = dict(assurance.authentication)
+        if not self.authentication_methods <= proven.keys():
+            return GateDecision.reject(AUTHENTICATION_METHOD_REQUIRED)
+        if self.max_authentication_age is not None:
+            # Each required method, or failing any requirement the latest one.
+            times = [proven[name] for name in self.authentication_methods] or (
+                [max(proven.values())] if proven else []
+            )
+            if not times or not all(
+                -self.clock_skew <= current - when <= self.max_authentication_age
+                for when in times
+            ):
+                return GateDecision.reject(RECENT_AUTHENTICATION_REQUIRED)
         return GateDecision.allow("step_up_satisfied")

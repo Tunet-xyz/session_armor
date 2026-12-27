@@ -105,3 +105,72 @@ def test_named_continuity_factors_can_be_required(settings):
 def test_an_unestablished_session_never_reaches_authorization_as_trusted(settings):
     settings.SESSION_ARMOR_REQUIRE_ESTABLISH = True
     assert assurance_failure(evaluated(now=1_000.0), now=1_000.0) == "untrusted"
+
+
+needs_method_requirements = pytest.mark.skipif(
+    not hasattr(access_gate, "session_challenge"),
+    reason="the installed AccessGate predates authentication-method requirements",
+)
+
+
+@needs_method_requirements
+def test_a_recorded_method_satisfies_the_policy_and_its_absence_is_a_step_up_challenge():
+    from access_gate import session_challenge
+
+    middleware = SessionSecurityMiddleware(ok_response)
+    request = make_request()
+    with patch(CLOCK, return_value=1_000.0):
+        middleware.establish(request, authentication_methods=["pwd"])
+        middleware(request)
+    requirements = {"required_authentication_methods": {"otp"}, "max_authentication_age": 300}
+
+    def decide(now):
+        return SessionAssurancePolicy(
+            actions={"payout.approve"}, clock=lambda: now, **requirements
+        ).evaluate(
+            AuthorizationRequest(
+                subject=Subject("user-123"),
+                action="payout.approve",
+                context=default_context_resolver(request),
+            )
+        )
+
+    challenge = session_challenge(decide(1_000.0))
+    assert challenge is not None
+    assert challenge.to_dict() == {
+        "action": "step_up",
+        "reason": "authentication_method_required",
+        "methods": ["otp"],
+        "max_age": 300,
+    }
+
+    # The application verified the code; the same request can now be authorized.
+    with patch(CLOCK, return_value=1_010.0):
+        middleware.record_authentication(request, ["otp"])
+    assert decide(1_010.0) is None
+
+    # Five minutes on, the next request's evidence asks for the code again.
+    with patch(CLOCK, return_value=1_311.0):
+        middleware(request)
+    stale = session_challenge(decide(1_311.0))
+    assert stale is not None
+    assert (stale.action, stale.reason, stale.methods) == (
+        "step_up",
+        "recent_authentication_required",
+        ("otp",),
+    )
+
+
+@needs_method_requirements
+def test_a_session_that_recorded_no_method_never_meets_a_method_requirement():
+    request = evaluated(now=1_000.0)
+
+    assert (
+        assurance_failure(request, now=1_000.0, required_authentication_methods={"pwd"})
+        == "authentication_method_required"
+    )
+    assert (
+        assurance_failure(request, now=1_000.0, max_authentication_age=3_600)
+        == "recent_authentication_required"
+    )
+    assert assurance_failure(request, now=1_000.0) is None

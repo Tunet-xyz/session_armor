@@ -293,3 +293,75 @@ def test_sign_out_removes_the_record() -> None:
     assert len(registry.records("alice")) == 1
     assert client.post("/logout", headers=UA).get_json() == {"ok": True}
     assert registry.records("alice") == ()
+
+
+def step_up_app() -> Flask:
+    app = Flask(__name__)
+    app.secret_key = "s" * 32
+    armor = FlaskSessionArmor(
+        SessionGuard(SessionArmorConfig(state_key=KEY)), identity_resolver=identity
+    )
+    armor.init_app(app)
+
+    @app.post("/login/<user>")
+    def login(user: str):
+        session["user"] = user
+        armor.establish(
+            SessionIdentity(user, (user, f"{user}@example.com")), authentication_methods=["pwd"]
+        )
+        return jsonify(user=user)
+
+    @app.post("/verify-code")
+    def verify_code():
+        armor.record_authentication(identity(), ["otp"])
+        return jsonify(ok=True)
+
+    @app.post("/verify-as/<other>")
+    def verify_as(other: str):
+        try:
+            armor.record_authentication(SessionIdentity(other), ["otp"])
+        except PermissionError as error:
+            return jsonify(error=str(error)), 409
+        return jsonify(ok=True)
+
+    @app.get("/methods")
+    def methods():
+        return jsonify(list(g.session_assurance.authentication_methods))
+
+    @app.post("/payout")
+    @armor.require_trusted_session(authentication_methods=["otp"], max_authentication_age=300)
+    def payout():
+        return jsonify(subject=g.session_assurance.subject_identifier)
+
+    return app
+
+
+def test_step_up_by_authentication_method(monkeypatch: pytest.MonkeyPatch) -> None:
+    http = step_up_app().test_client()
+    http.post("/login/alice", headers=UA)
+    assert http.get("/methods", headers=UA).get_json() == ["pwd"]
+
+    refused = http.post("/payout", headers=UA)
+    assert refused.status_code == 403
+    assert "authentication_method_required" in refused.get_data(as_text=True)
+
+    assert http.post("/verify-code", headers=UA).get_json() == {"ok": True}
+    assert http.get("/methods", headers=UA).get_json() == ["otp", "pwd"]
+    assert http.post("/payout", headers=UA).get_json() == {"subject": "alice"}
+
+    real = time.time
+    monkeypatch.setattr("session_armor.adapters.flask.time.time", lambda: real() + 600)
+    stale = http.post("/payout", headers=UA)
+    assert stale.status_code == 403
+    assert "recent_authentication_required" in stale.get_data(as_text=True)
+
+
+def test_an_authentication_is_recorded_only_for_the_verified_session() -> None:
+    app = step_up_app()
+    anonymous = app.test_client().post("/verify-as/alice", headers=UA)
+    assert anonymous.status_code == 409
+
+    http = app.test_client()
+    http.post("/login/alice", headers=UA)
+    assert http.post("/verify-as/bob", headers=UA).status_code == 409
+    assert http.get("/methods", headers=UA).get_json() == ["pwd"]

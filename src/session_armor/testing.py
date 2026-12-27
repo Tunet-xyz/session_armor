@@ -13,7 +13,7 @@ one.
 from __future__ import annotations
 
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 from .assurance import AssuranceStatus, SessionAssurance
 from .guard import ClientContext, SessionArmorConfig, SessionGuard, SessionIdentity
@@ -41,6 +41,7 @@ def trusted_assurance(
     claims_bound: bool = True,
     now: float | None = None,
     session_identifier: str | None = None,
+    authentication: Mapping[str, float] | None = None,
 ) -> SessionAssurance:
     """Return trusted evidence for ``subject``, as the middleware would publish it.
 
@@ -48,6 +49,10 @@ def trusted_assurance(
     ``require_trusted_session(max_age=...)`` and AccessGate's
     ``SessionAssurancePolicy(max_session_age=...)`` measure. ``idle`` is the
     time since the previous request.
+
+    ``authentication`` maps each authentication method the session has proven
+    to how many seconds ago it was: ``{"pwd": 3600, "otp": 30}``. No method
+    can be older than ``age``.
     """
 
     for name, value in (("age", age), ("idle", idle)):
@@ -58,6 +63,11 @@ def trusted_assurance(
     verified_at = time.time() if now is None else float(now)
     if verified_at - age < 0:
         raise ValueError("age cannot be greater than now.")
+    events = []
+    for method, ago in sorted((authentication or {}).items()):
+        if isinstance(ago, bool) or not isinstance(ago, int | float) or not 0 <= ago <= age:
+            raise ValueError("an authentication method is proven between 0 and age seconds ago.")
+        events.append((method, verified_at - ago))
     return SessionAssurance(
         status=AssuranceStatus.TRUSTED,
         reason="validated",
@@ -68,6 +78,7 @@ def trusted_assurance(
         last_activity_at=verified_at - idle,
         binding_factors=tuple(binding_factors),
         claims_bound=claims_bound,
+        authentication=tuple(events),
     )
 
 
@@ -118,11 +129,14 @@ def established_session(
     remote_addr: str = "127.0.0.1",
     user_agent: str = "test-client",
     now: float | None = None,
+    authentication_methods: Iterable[str] = (),
 ) -> dict[str, object]:
     """Return session data that ``guard`` established for this subject and client.
 
     Put it in the framework's session store to start a test from a signed-in,
     bound session, then send requests from the same address and User-Agent.
+    ``authentication_methods`` names how the user signed in, such as
+    ``["pwd"]``.
     """
 
     session: dict[str, object] = {}
@@ -131,5 +145,6 @@ def established_session(
         SessionIdentity(subject, tuple(claims)),
         ClientContext(remote_addr=remote_addr, user_agent=user_agent),
         now=now,
+        authentication_methods=authentication_methods,
     )
     return session

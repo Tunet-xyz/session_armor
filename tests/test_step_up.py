@@ -131,6 +131,8 @@ class TestRequirement:
             "recent_login_required",
             "binding_factor_required",
             "claims_binding_required",
+            "authentication_method_required",
+            "recent_authentication_required",
         }
 
     def test_factors_are_frozen_from_any_collection(self) -> None:

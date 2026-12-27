@@ -105,6 +105,57 @@ whose clock runs ahead (within `SESSION_ARMOR_CLOCK_SKEW`) is reported at the
 verifying instance's time, so `SessionAssurancePolicy(clock_skew=...)` does not
 have to match `SESSION_ARMOR_CLOCK_SKEW`.
 
+## Requiring an authentication method
+
+New after 1.2 in both packages (unreleased). When the application records the
+methods a session has proven (see [Step-up authentication](step-up.md)), the
+evidence lists them with their times, and a policy can require them:
+
+```python
+from access_gate import SessionAssurancePolicy, session_challenge
+
+engine = AuthorizationEngine([
+    SessionAssurancePolicy(),
+    # A one-time code entered in the last five minutes.
+    SessionAssurancePolicy(
+        actions={"payout.approve"},
+        required_authentication_methods={"otp"},
+        max_authentication_age=300,
+        name="session_assurance.payout",
+    ),
+    RolePolicy({"treasurer"}, actions={"payout.approve"}),
+])
+```
+
+| `assurance_failure` | Meaning |
+| --- | --- |
+| `authentication_method_required` | The evidence does not list a required method |
+| `recent_authentication_required` | A required method, or with none named the latest one, is older than `max_authentication_age` |
+| `invalid_authentication_evidence` | The list is malformed, or a time lies outside the session |
+
+For the first two the denial carries a challenge, which tells the application
+what to ask the user for:
+
+```python
+decision = engine.authorize(subject, "payout.approve", context=context)
+if not decision.allowed:
+    challenge = session_challenge(decision)
+    if challenge is not None and challenge.action == "step_up":
+        return redirect(f"/verify/?next={quote(request.get_full_path())}")
+    if challenge is not None:  # "sign_in"
+        return redirect_to_login(request.get_full_path())
+    raise PermissionDenied
+```
+
+`challenge.methods` names what to prove (here `("otp",)`) and
+`challenge.max_age` how recent the proof must be. After your view verified the
+code and called `record_authentication()`, the Django middleware re-issues the
+evidence, so the policy passes in the same request and in later ones until the
+proof ages out. A session that recorded no methods never meets a method
+requirement, and neither does evidence from SessionArmor 1.2 or earlier, which
+does not list methods: deploy the new SessionArmor before you add the
+requirement to a policy.
+
 ## Long requests
 
 Evidence is verified when `SessionSecurityMiddleware` runs. When slow

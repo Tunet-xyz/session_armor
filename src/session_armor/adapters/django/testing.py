@@ -24,6 +24,7 @@ def force_login(
     remote_addr: str = "127.0.0.1",
     user_agent: str = "",
     middleware: type[SessionSecurityMiddleware] = SessionSecurityMiddleware,
+    authentication_methods: Any = None,
 ) -> None:
     """Sign ``user`` in on a Django test client and bind the session, as a real sign-in does.
 
@@ -36,6 +37,9 @@ def force_login(
     The defaults match what the test client sends: ``127.0.0.1`` and no
     User-Agent. If your client sends a User-Agent header, pass the same value.
     Pass your subclass as ``middleware`` if ``MIDDLEWARE`` lists one.
+    ``authentication_methods`` names how the user signed in (``["pwd"]``,
+    ``["pwd", "otp"]``) for views that require a method; without it the
+    middleware's ``get_authentication_methods()`` is asked.
     """
 
     if backend is None:
@@ -52,7 +56,9 @@ def force_login(
     login(request, user, backend)
     # Bind here as well, so the helper does not depend on the receiver for
     # user_logged_in being connected. A second binding replaces the first.
-    middleware(lambda _request: None).establish(request, user)  # type: ignore[arg-type,return-value]
+    middleware(lambda _request: None).establish(  # type: ignore[arg-type,return-value]
+        request, user, authentication_methods=authentication_methods
+    )
     request.session.save()
     name = settings.SESSION_COOKIE_NAME
     client.cookies[name] = request.session.session_key

@@ -1,4 +1,7 @@
-"""List and end a user's sessions from a view. Needs ``SESSION_ARMOR_REGISTRY``.
+"""List and end a user's sessions from a view, and record what they have proven.
+
+Listing and ending sessions needs ``SESSION_ARMOR_REGISTRY``;
+``record_authentication`` does not.
 
 Every function takes the user from ``request.user``, never from the request's
 data, so a user reaches only their own sessions::
@@ -22,10 +25,12 @@ Pass your subclass as ``middleware`` if ``MIDDLEWARE`` lists one.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from django.http.response import HttpResponseBase
 
+from ...assurance import SessionAssurance
 from ...registry import SessionRecord
 from .session import SessionSecurityMiddleware
 
@@ -34,6 +39,7 @@ __all__ = [
     "end_all_sessions",
     "end_other_sessions",
     "end_session",
+    "record_authentication",
     "session_records",
 ]
 
@@ -82,6 +88,24 @@ def end_other_sessions(
     """End every session of the signed-in user except this one. Returns how many."""
 
     return _instance(middleware).end_other_sessions(request)
+
+
+def record_authentication(
+    request: Any, methods: Iterable[str], *, middleware: _Middleware = SessionSecurityMiddleware
+) -> SessionAssurance:
+    """Record that the signed-in user has just proven ``methods`` in this session.
+
+    Call it in the view that verified them, for example after checking a
+    one-time code: ``sessions.record_authentication(request, ["otp"])``. Views
+    behind ``require_trusted_session(authentication_methods=["otp"])`` and
+    AccessGate's ``SessionAssurancePolicy(required_authentication_methods=...)``
+    then pass, in this request and later ones. The session key is cycled.
+
+    SessionArmor verifies nothing about the method itself. Raises
+    ``PermissionError`` when this request's session is not verified.
+    """
+
+    return _instance(middleware).record_authentication(request, methods)
 
 
 def end_all_sessions(user: Any, *, middleware: _Middleware = SessionSecurityMiddleware) -> int:

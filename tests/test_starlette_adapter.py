@@ -468,3 +468,85 @@ def test_sign_out_needs_a_session_middleware() -> None:
 
     with pytest.raises(SessionConfigurationError, match="sign_out_session needs"):
         TestClient(app, client=PEER).get("/health/logout")
+
+
+def step_up_app() -> FastAPI:
+    from session_armor.adapters.starlette import record_authentication
+
+    app = FastAPI()
+
+    def who(request: Request) -> SessionIdentity:
+        user = request.session["user"]
+        return SessionIdentity(user, (user, f"{user}@example.com"))
+
+    @app.post("/login/{user}")
+    async def login(user: str, request: Request) -> dict[str, str]:
+        request.session["user"] = user
+        establish_session(
+            request,
+            SessionIdentity(user, (user, f"{user}@example.com")),
+            authentication_methods=["pwd"],
+        )
+        return {"user": user}
+
+    @app.post("/verify-code")
+    async def verify_code(request: Request) -> dict[str, bool]:
+        record_authentication(request, who(request), ["otp"])
+        return {"ok": True}
+
+    @app.post("/verify-as/{other}")
+    async def verify_as(other: str, request: Request) -> dict[str, bool]:
+        record_authentication(request, SessionIdentity(other), ["otp"])
+        return {"ok": True}
+
+    @app.get("/methods")
+    async def methods(request: Request) -> list[str]:
+        return list(request.state.session_assurance.authentication_methods)
+
+    @app.post("/payout")
+    async def payout(
+        assurance: SessionAssurance = Depends(
+            require_trusted_session(authentication_methods=["otp"], max_authentication_age=300)
+        ),
+    ) -> dict[str, str]:
+        return {"subject": assurance.subject_identifier}
+
+    app.add_middleware(
+        SessionArmorMiddleware,
+        guard=SessionGuard(SessionArmorConfig(state_key=KEY)),
+        identity_resolver=identity,
+    )
+    app.add_middleware(SessionMiddleware, secret_key="s" * 32)
+    return app
+
+
+def test_step_up_by_authentication_method(monkeypatch: pytest.MonkeyPatch) -> None:
+    http = client(step_up_app())
+    http.post("/login/alice")
+    assert http.get("/methods").json() == ["pwd"]
+
+    refused = http.post("/payout")
+    assert refused.status_code == 403
+    assert refused.json() == {"detail": "authentication_method_required"}
+
+    assert http.post("/verify-code").json() == {"ok": True}
+    assert http.get("/methods").json() == ["otp", "pwd"]
+    assert http.post("/payout").json() == {"subject": "alice"}
+
+    real = time.time
+    monkeypatch.setattr("session_armor.adapters.starlette.time.time", lambda: real() + 600)
+    stale = http.post("/payout")
+    assert stale.status_code == 403
+    assert stale.json() == {"detail": "recent_authentication_required"}
+
+
+def test_an_authentication_is_recorded_only_for_the_verified_session() -> None:
+    anonymous = TestClient(step_up_app(), headers=UA, client=PEER, raise_server_exceptions=True)
+    with pytest.raises(PermissionError, match="verified session"):
+        anonymous.post("/verify-as/alice")
+
+    http = client(step_up_app())
+    http.post("/login/alice")
+    with pytest.raises(PermissionError, match="verified session"):
+        http.post("/verify-as/bob")
+    assert http.get("/methods").json() == ["pwd"]
