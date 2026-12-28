@@ -610,7 +610,7 @@ with open("audit.log", encoding="utf-8") as lines:
     report = verify_audit_log(lines, key)
 
 report.ok        # False if anything below is non-empty
-report.invalid   # line numbers of altered or forged events
+report.invalid   # line numbers of altered or forged events, and of events that cannot be read
 report.unsigned  # audit lines with no seal
 report.gaps      # (line, chain, expected seq, found seq): events missing before a line
 report.replayed  # copied or reordered events
@@ -618,8 +618,14 @@ report.replayed  # copied or reordered events
 
 Someone who can write to the log but does not hold the key cannot change an
 event, add one, or remove one from the middle of a chain without the report
-showing it. Three limits to plan for:
+showing it. An audit line whose event is cut short, is not JSON, or names a
+field twice is reported as altered: a parser keeps one of two values, and not
+every parser the same one. Four limits to plan for:
 
+- The seal covers the event, not the rest of the line. The `AUDIT` or
+  `AUDIT_DENIED` prefix, the level and the timestamp your log formatter writes
+  can be changed without the report showing it. Alert on the event's own
+  fields (`event`, `reason`, `status`), not on the prefix.
 - The end of a chain cannot be proven. Events removed after the last one
   present, and a whole chain removed, leave no trace; ship logs off the host
   promptly so that window stays short.
@@ -636,7 +642,7 @@ The key is read from the `SESSION_ARMOR_AUDIT_SIGNING_KEY` environment variable
 ```console
 $ python -m session_armor.verify_audit /var/log/app/audit.log.1 /var/log/app/audit.log
 1284 sealed event(s) verified, 37 other line(s) ignored, 2 finding(s).
-/var/log/app/audit.log:212: altered or forged (the seal does not verify)
+/var/log/app/audit.log:212: altered or forged (the seal does not verify, or the event cannot be read)
 /var/log/app/audit.log:340: 3 event(s) missing before this line (chain 983af676, expected 118, found 121)
 ```
 

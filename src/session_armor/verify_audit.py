@@ -136,7 +136,7 @@ def _findings(
 
 
 _MEANING = {
-    "invalid": "altered or forged (the seal does not verify)",
+    "invalid": "altered or forged (the seal does not verify, or the event cannot be read)",
     "unsigned": "audit line with no seal",
     "replayed": "copied or reordered (its number was already used)",
 }

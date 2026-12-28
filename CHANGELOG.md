@@ -231,6 +231,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [FastAPI, Starlette, Flask and other frameworks](docs/frameworks.md)
   and [Testing](docs/testing.md).
 
+### Security
+
+- The audit-log verifier (`verify_audit_log`, `python -m
+  session_armor.verify_audit`) accepted an event that names a field twice:
+  it verified the last value, while another reader of the same line can keep
+  the first. Such a line, and an audit line whose event is cut short or is
+  not JSON, is now reported as altered (`invalid`) instead of verified or
+  ignored. `parse_audit_line()` returns `None` for them.
+
 ### Changed
 
 - Helpers the engine and the Django adapter share (log sanitising, exempt-path

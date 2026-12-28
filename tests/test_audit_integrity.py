@@ -486,3 +486,59 @@ def test_verification_does_not_need_django() -> None:
     )
 
     subprocess.run([sys.executable, "-c", script], check=True, timeout=60)  # noqa: S603
+
+
+# --- found in review: an audit line that cannot be read is not some other line ----------------
+
+
+def test_a_field_named_twice_is_altered_not_verified() -> None:
+    (original,) = sealed_lines(1)
+    # A reader that keeps the first value of a repeated name sees another event.
+    forged = original.replace('{"', '{"event":"request.completed","', 1)
+    nested = original.replace('{"', '{"extra":{"a":1,"a":2},"', 1)
+
+    assert verify_audit_log([original], KEY).ok
+    for tampered in (forged, nested):
+        assert parse_audit_line(tampered) is None
+        report = verify_audit_log([tampered], KEY)
+        assert (report.ok, report.verified, report.invalid, report.skipped) == (False, 0, (1,), 0)
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda text: text[:-1],  # the closing brace removed
+        lambda text: text[: len(text) // 2],  # cut short
+        lambda text: text.replace(":", ";", 1),  # no longer JSON
+        lambda text: text + "}",  # something after the event
+    ],
+)
+def test_an_audit_line_that_cannot_be_read_is_altered_not_skipped(damage) -> None:
+    first, second, third = sealed_lines(3)
+
+    report = verify_audit_log([first, damage(second), third], KEY)
+
+    assert report.invalid == (2,) and report.skipped == 0
+    # And the event it was is missing from the chain.
+    assert [gap[0] for gap in report.gaps] == [3]
+
+
+def test_a_line_that_is_no_audit_line_is_still_skipped() -> None:
+    (sealed,) = sealed_lines(1)
+    others = [
+        "INFO django.request GET /health 200",
+        "CRITICAL security.audit Security audit failed while recording an ended session",
+        "AUDIT is the prefix of an audit line",
+        "",
+    ]
+
+    report = verify_audit_log([*others, sealed], KEY)
+
+    assert (report.ok, report.verified, report.skipped) == (True, 1, len(others))
+
+
+def test_deeply_nested_json_is_refused_and_does_not_raise() -> None:
+    hostile = "AUDIT " + '{"a":' * 100_000 + "1" + "}" * 100_000
+
+    assert parse_audit_line(hostile) is None
+    assert verify_audit_log([hostile], KEY).invalid == (1,)

@@ -31,6 +31,8 @@ _PURPOSE = b"session-armor:audit-seal:v1"
 _CHAIN_RE = re.compile(r"[0-9a-f]{32}\Z")
 _MAC_RE = re.compile(r"[0-9a-f]{64}\Z")
 _LINE_RE = re.compile(r"AUDIT(?:_DENIED)? (\{.*\})\s*\Z", re.DOTALL)
+# What starts an audit event, whether or not the rest of the line can be read.
+_MARKER_RE = re.compile(r"AUDIT(?:_DENIED)? \{")
 _MAX_SEQUENCE = 2**53 - 1
 
 
@@ -128,11 +130,28 @@ def _verify(entry: Mapping[str, object], derived: bytes) -> bool:
     return hmac.compare_digest(expected, str(entry["mac"]))
 
 
+def _no_repeated_names(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A JSON object as a dict, refusing a name that is given twice.
+
+    A parser keeps one of the two values, and not every parser the same one:
+    a line could then verify here and read differently elsewhere.
+    """
+
+    document: dict[str, object] = {}
+    for name, value in pairs:
+        if name in document:
+            raise ValueError("An audit event names a field twice.")
+        document[name] = value
+    return document
+
+
 def parse_audit_line(line: str) -> dict[str, object] | None:
     """Return the event in a log line written by SessionArmor, or ``None``.
 
     The line may carry anything a log formatter put before ``AUDIT`` or
     ``AUDIT_DENIED``; the event is the JSON object that ends the line.
+    ``None`` also for an event that cannot be read: one that is cut short, is
+    not JSON, or names a field twice at any depth.
     """
 
     if not isinstance(line, str):
@@ -141,8 +160,8 @@ def parse_audit_line(line: str) -> dict[str, object] | None:
     if match is None:
         return None
     try:
-        event = json.loads(match.group(1))
-    except ValueError:
+        event = json.loads(match.group(1), object_pairs_hook=_no_repeated_names)
+    except (ValueError, RecursionError):
         return None
     return event if isinstance(event, dict) else None
 
@@ -152,7 +171,8 @@ class AuditLogReport:
     """What verifying a sequence of log lines found. Line numbers start at 1."""
 
     verified: int
-    #: Lines whose seal is malformed or does not verify: altered or forged.
+    #: Lines whose seal is malformed or does not verify, and audit lines whose
+    #: event cannot be read (cut short, or a field named twice): altered or forged.
     invalid: tuple[int, ...]
     #: Audit lines with no seal at all.
     unsigned: tuple[int, ...]
@@ -192,7 +212,11 @@ def verify_audit_log(
     for number, line in enumerate(lines, start=1):
         event = parse_audit_line(line)
         if event is None:
-            skipped += 1
+            if isinstance(line, str) and _MARKER_RE.search(line) is not None:
+                # An audit line that cannot be read is not some other line.
+                invalid.append(number)
+            else:
+                skipped += 1
             continue
         if not SEAL_FIELDS & set(event):
             unsigned.append(number)

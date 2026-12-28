@@ -70,7 +70,7 @@ def test_tampering_exits_one_and_names_file_and_line(tmp_path: Path) -> None:
     assert status == 1
     assert out.splitlines() == [
         "3 sealed event(s) verified, 0 other line(s) ignored, 5 finding(s).",
-        f"{log}:2: altered or forged (the seal does not verify)",
+        f"{log}:2: altered or forged (the seal does not verify, or the event cannot be read)",
         f"{log}:3: 1 event(s) missing before this line (chain {chain[:8]}, expected 2, found 3)",
         f"{log}:4: copied or reordered (its number was already used)",
         f"{log}:5: audit line with no seal",
