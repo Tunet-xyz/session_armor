@@ -97,6 +97,15 @@ does not make it younger. `required_binding_factors` denies with
 built-in `ip` and `user_agent`, or any name your `get_fingerprint_factors()`
 returns, such as `mtls`.
 
+A session that support staff use in a user's place
+([Impersonation](impersonation.md)) names them in the evidence. With AccessGate
+1.3 or later it does not meet `max_session_age` or a method requirement,
+`SessionAssurancePolicy(actions={...}, allow_impersonation=False)` closes an
+action to it outright, `access_gate.impersonator(request)` returns who is
+acting, and `LoggingAuditSink` adds them to each decision line. An earlier
+AccessGate ignores the key and treats the session as the user's own: upgrade
+AccessGate before you start impersonating.
+
 Evidence timestamps are ordered, `established_at <= last_activity_at <=
 verified_at`, and name at most 32 factors: `SessionAssurance` refuses to issue
 trusted evidence outside the limits `SessionAssurancePolicy` checks.

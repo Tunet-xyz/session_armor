@@ -18,7 +18,7 @@ from django.shortcuts import resolve_url
 from ...authentication import method_names
 from ...decisions import GateDecision
 from ...exceptions import SessionConfigurationError
-from ...step_up import STEP_UP_BY_AUTHENTICATION, StepUpRequirement
+from ...step_up import IMPERSONATION_NOT_ALLOWED, STEP_UP_BY_AUTHENTICATION, StepUpRequirement
 
 logger = logging.getLogger("session_armor.step_up")
 _SAFE_METHODS = frozenset({"GET", "HEAD"})
@@ -51,6 +51,7 @@ def require_trusted_session(
     authentication_methods: Iterable[str] = (),
     max_authentication_age: float | None = None,
     step_up_url: str | None = None,
+    allow_impersonation: bool | None = None,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Run a view only for a session SessionArmor verified on this request.
 
@@ -72,6 +73,13 @@ def require_trusted_session(
     or HEAD that fails only them is redirected to ``step_up_url`` when one is
     given (a view of yours that verifies the method and calls
     ``record_authentication()``), and to the login page otherwise.
+
+    An impersonated session (``sessions.impersonate()``) meets none of
+    ``max_age``, ``authentication_methods`` and ``max_authentication_age``:
+    the user did not authenticate in it. ``allow_impersonation=False`` refuses
+    it for this view whatever else is asked, and ``True`` judges it like any
+    session. A refused impersonator gets ``403`` for every method, since there
+    is nothing they could do at a login page.
     """
 
     requirement = StepUpRequirement(
@@ -81,6 +89,7 @@ def require_trusted_session(
         # Validated here: frozenset("otp") would require the letters o, t and p.
         authentication_methods=frozenset(method_names(authentication_methods)),
         max_authentication_age=max_authentication_age,
+        allow_impersonation=allow_impersonation,
     )
     if step_up_url is not None and (not isinstance(step_up_url, str) or not step_up_url):
         raise SessionConfigurationError("step_up_url must be a non-empty string or None.")
@@ -108,6 +117,10 @@ def require_trusted_session(
                 # A handler that returns nothing must never let the view run.
                 raise SessionConfigurationError("on_fail must return an HttpResponse.")
             return response
+        if decision.reason == IMPERSONATION_NOT_ALLOWED:
+            return HttpResponseForbidden(
+                "Not available while impersonating.", content_type="text/plain"
+            )
         by_authentication = decision.reason in STEP_UP_BY_AUTHENTICATION
         if getattr(request, "method", None) in _SAFE_METHODS:
             target = step_up_url if by_authentication and step_up_url else login_url

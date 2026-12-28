@@ -246,6 +246,7 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
         lambda: _seconds("SESSION_ARMOR_IDLE_TIMEOUT", 1_800),
         lambda: _seconds("SESSION_ARMOR_CLOCK_SKEW", 60, allow_zero=True),
         lambda: _seconds("SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", 0, allow_zero=True),
+        lambda: _seconds("SESSION_ARMOR_IMPERSONATION_LIFETIME", 900),
         _key,
         _fallback_keys,
         _audit_pepper,

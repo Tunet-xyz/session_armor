@@ -617,3 +617,101 @@ def test_an_observed_websocket_handshake_is_reported_each_time_and_changes_nothi
     enforcing = client(build())
     enforcing.cookies = http.cookies
     assert enforcing.get("/me").json()["status"] == "trusted"
+
+
+# --- impersonation ----------------------------------------------------------------------------
+
+
+def impersonation_app() -> FastAPI:
+    from session_armor.adapters.starlette import end_impersonation, impersonate_session
+
+    app = FastAPI()
+
+    def who(connection) -> SessionIdentity | None:
+        user = connection.session.get("user")
+        return None if user is None else SessionIdentity(user)
+
+    @app.post("/login/{user}")
+    async def login(user: str, request: Request) -> dict[str, str]:
+        request.session["user"] = user
+        establish_session(request, SessionIdentity(user), authentication_methods=["pwd"])
+        return {"user": user}
+
+    @app.post("/login-as/{user}")
+    async def login_as(user: str, request: Request) -> dict[str, str]:
+        actor = SessionIdentity(request.session["user"])
+        impersonate_session(request, actor, SessionIdentity(user), reason="t-1")
+        request.session["user"] = user
+        return {"user": user}
+
+    @app.post("/back")
+    async def back(request: Request) -> dict[str, bool]:
+        actor = request.state.session_assurance.impersonator
+        verdict = end_impersonation(
+            request, SessionIdentity(request.session["user"]), SessionIdentity(actor)
+        )
+        request.session["user"] = actor
+        return {"ok": verdict.ok}
+
+    @app.get("/me")
+    async def me(request: Request) -> dict[str, object]:
+        evidence = request.state.session_assurance
+        return {
+            "user": evidence.subject_identifier,
+            "impersonator": evidence.impersonator,
+            "methods": list(evidence.authentication_methods),
+        }
+
+    @app.post("/transfer")
+    async def transfer(
+        assurance: SessionAssurance = Depends(require_trusted_session(max_age=300)),
+    ) -> dict[str, bool]:
+        return {"done": True}
+
+    @app.post("/delete-account")
+    async def delete_account(
+        assurance: SessionAssurance = Depends(require_trusted_session(allow_impersonation=False)),
+    ) -> dict[str, bool]:
+        return {"done": True}
+
+    app.add_middleware(
+        SessionArmorMiddleware,
+        guard=SessionGuard(SessionArmorConfig(state_key=KEY, require_establish=True)),
+        identity_resolver=who,
+    )
+    app.add_middleware(SessionMiddleware, secret_key="s" * 32)
+    return app
+
+
+def test_impersonation_names_the_actor_and_returns_to_them() -> None:
+    http = client(impersonation_app())
+    http.post("/login/staff")
+    assert http.post("/transfer").status_code == 200
+    assert http.post("/delete-account").status_code == 200
+
+    assert http.post("/login-as/alice").status_code == 200
+
+    assert http.get("/me").json() == {"user": "alice", "impersonator": "staff", "methods": []}
+    for path in ("/transfer", "/delete-account"):
+        refused = http.post(path)
+        assert refused.status_code == 403
+        assert refused.json() == {"detail": "impersonation_not_allowed"}
+
+    assert http.post("/back").json() == {"ok": True}
+    assert http.get("/me").json() == {"user": "staff", "impersonator": None, "methods": ["pwd"]}
+
+
+def test_impersonation_helpers_need_a_session_middleware() -> None:
+    from starlette.requests import Request as StarletteRequest
+
+    from session_armor.adapters.starlette import end_impersonation, impersonate_session
+
+    engine = SessionGuard(SessionArmorConfig(state_key=KEY))
+    middleware = SessionArmorMiddleware(lambda *_: None, guard=engine, identity_resolver=identity)
+    bare = StarletteRequest({"type": "http", "headers": [], "session_armor": middleware})
+    a, b = SessionIdentity("a"), SessionIdentity("b")
+
+    with pytest.raises(SessionConfigurationError, match="session middleware"):
+        impersonate_session(bare, a, b, reason="x")
+    with pytest.raises(SessionConfigurationError, match="session middleware"):
+        end_impersonation(bare, b, a)

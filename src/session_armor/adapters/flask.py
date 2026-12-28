@@ -29,7 +29,7 @@ from .._primitives import path_is_exempt
 from ..assurance import SessionAssurance
 from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
-from ..guard import ClientContext, SessionGuard, SessionIdentity
+from ..guard import ClientContext, SessionGuard, SessionIdentity, SessionVerdict
 from ..step_up import TRUSTED_SESSION_REQUIRED, StepUpRequirement
 
 __all__ = ["FlaskSessionArmor"]
@@ -167,6 +167,51 @@ class FlaskSessionArmor:
             authentication_methods=authentication_methods,
         )
 
+    def impersonate(
+        self,
+        actor: SessionIdentity,
+        target: SessionIdentity,
+        *,
+        reason: str,
+        lifetime: int | None = None,
+    ) -> None:
+        """Turn the actor's session into a session of ``target`` that names the actor.
+
+        Call it after your own authorization allowed it and before you store
+        the user in the session, so that a refusal changes nothing::
+
+            ext.impersonate(staff, customer, reason="ticket 4711")
+            session["user_id"] = customer_id
+
+        Evidence then names the actor (``g.session_assurance.impersonator``)
+        from the next request and carries no authentication methods, and the
+        session ends after ``impersonation_lifetime`` seconds or the shorter
+        ``lifetime``. See :meth:`session_armor.SessionGuard.impersonate`.
+        """
+
+        self.guard.impersonate(
+            session,
+            actor,
+            target,
+            self.context(),
+            reason=reason,
+            lifetime=lifetime,
+            now=time.time(),
+        )
+
+    def end_impersonation(self, target: SessionIdentity, actor: SessionIdentity) -> SessionVerdict:
+        """Return an impersonated session to the actor it names.
+
+        Call it before you store the actor in the session again. The verdict
+        is of the actor's own session, which comes back as it was; when it is
+        over in the meantime the session is cleared and ``verdict.ok`` is
+        false. See :meth:`session_armor.SessionGuard.end_impersonation`.
+        """
+
+        return self.guard.end_impersonation(
+            session, target, actor, self.context(), now=time.time()
+        )
+
     def record_authentication(self, identity: SessionIdentity, methods: Iterable[str]) -> None:
         """Record that the user has just proven ``methods`` in this session.
 
@@ -211,6 +256,7 @@ class FlaskSessionArmor:
         claims_bound: bool = False,
         authentication_methods: Iterable[str] = (),
         max_authentication_age: float | None = None,
+        allow_impersonation: bool | None = None,
     ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Run a view only for a session verified on this request.
 
@@ -223,6 +269,12 @@ class FlaskSessionArmor:
         description is the reason (one of
         ``session_armor.step_up.STEP_UP_REASONS``). The view does not run in
         either case.
+
+        An impersonated session (:meth:`impersonate`) meets none of
+        ``max_age``, ``authentication_methods`` and
+        ``max_authentication_age``; ``allow_impersonation=False`` refuses it
+        whatever else is asked, and ``True`` judges it like any session. The
+        reason is then ``impersonation_not_allowed``.
         """
 
         requirement = StepUpRequirement(
@@ -232,6 +284,7 @@ class FlaskSessionArmor:
             # Validated here: frozenset("otp") would require the letters o, t and p.
             authentication_methods=frozenset(method_names(authentication_methods)),
             max_authentication_age=max_authentication_age,
+            allow_impersonation=allow_impersonation,
         )
 
         def decorator(view: Callable[..., Any]) -> Callable[..., Any]:

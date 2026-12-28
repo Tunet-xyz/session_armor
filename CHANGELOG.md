@@ -9,6 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Impersonation: support staff can use a session in a user's place without
+  becoming indistinguishable from the user. `sessions.impersonate(request,
+  user, reason=...)` and `sessions.end_impersonation(request, actor)` (Django,
+  around your own login), `SessionGuard.impersonate()` and
+  `end_impersonation()`, and helpers for Flask, FastAPI and Starlette. The
+  session that results is the user's, with the actor, the reason and a
+  deadline in state that the state MAC covers. Evidence names the actor
+  (`SessionAssurance.impersonator`, `impersonated`,
+  `impersonation_expires_at`) and carries no authentication methods. It ends
+  after `SESSION_ARMOR_IMPERSONATION_LIFETIME` seconds (900 by default) with
+  the new termination reason `impersonation_expired`, never outlives the
+  actor's own session, cannot impersonate further, and returns to the actor's
+  session with its original start time and authentication record. With a
+  registry it lives on the actor's record and takes no place among the user's
+  sessions. `session.impersonation_started` and `session.impersonation_ended`
+  are audited with the actor and the reason, and a switch that does not
+  complete ends the session and is audited as
+  `session.impersonation_failed`. Impersonation requires
+  `SESSION_ARMOR_REQUIRE_ESTABLISH = True` (`require_establish=True`), and
+  `establish()` refuses an impersonated session, so a second sign-in cannot
+  turn one into an ordinary session of the user. SessionArmor does not decide
+  who may impersonate whom. See `docs/impersonation.md`.
+- `StepUpRequirement` and every `require_trusted_session` take
+  `allow_impersonation`. By default an impersonated session meets no
+  requirement about how or when the user authenticated (`max_age`,
+  `authentication_methods`, `max_authentication_age`); `False` refuses it
+  whatever else is asked, and `True` judges it like any session. The new
+  reason is `impersonation_not_allowed`. A user's own session is judged as
+  before.
+- `session_armor.testing.trusted_assurance(impersonator=...)` builds the
+  evidence of an impersonated session for tests.
 - A changed credential ends the user's other sessions.
   `sessions.credential_changed(request, credential="password")` (Django) and
   `SessionGuard.credential_changed(subject, keep=...)` end every other

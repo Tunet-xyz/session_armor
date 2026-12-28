@@ -367,6 +367,17 @@ proves the methods again.
 `uid`, `sid` (the first 16 characters of the session identifier) and `methods`.
 It is sealed like the other events when an audit signing key is set.
 
+## Impersonated sessions
+
+A session that support staff use in a user's place
+([Impersonation](impersonation.md)) records no methods, and by default meets
+none of `max_age`, `authentication_methods` and `max_authentication_age`: the
+user did not sign in or prove anything in it. The reason is
+`impersonation_not_allowed`, and Django answers `403` instead of sending the
+impersonator to a login page. `allow_impersonation=False` closes a view to
+impersonators whatever else it asks; `allow_impersonation=True` judges their
+session like any other.
+
 ## What this does not do
 
 - It does not verify a password, a code, a passkey or a device. A bug in your

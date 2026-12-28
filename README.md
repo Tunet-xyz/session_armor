@@ -35,6 +35,13 @@ and a session can be bound to the client's network instead of its exact
 address, for IPv6 devices that change address. Both are off by default; see
 [Session records, session limits and network binding](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md).
 
+Also new after 1.2: support staff can use a session in a user's place without
+becoming indistinguishable from them. An impersonated session names the actor
+in its signed state and in evidence, ends after fifteen minutes by default,
+carries nothing the actor proved, and stays out of whatever a recent sign-in
+or a one-time code guards; see
+[Impersonation](https://github.com/Tunet-xyz/session_armor/blob/main/docs/impersonation.md).
+
 New here? The [notes example](https://github.com/Tunet-xyz/session_armor/tree/main/examples/notes)
 is a small Django project that uses SessionArmor and AccessGate together, with a
 ten-minute walkthrough.
@@ -119,6 +126,7 @@ SESSION_ARMOR_REQUIRE_BINDING = True
 SESSION_ARMOR_REQUIRE_ESTABLISH = False  # True: only establish() binds a session
 SESSION_ARMOR_CLOCK_SKEW = 60
 SESSION_ARMOR_LAST_ACTIVE_RESOLUTION = 0
+SESSION_ARMOR_IMPERSONATION_LIFETIME = 900  # the longest sessions.impersonate() lasts
 SESSION_ARMOR_NO_STORE = True
 SESSION_ARMOR_STATE_KEY = SECRET_KEY
 SESSION_ARMOR_STATE_KEY_FALLBACKS = None  # None: follow SECRET_KEY_FALLBACKS
@@ -450,7 +458,7 @@ be replayed after a login. The session itself is not terminated.
 | `claims_bound=True` | The session is bound to the user's critical claims |
 | `authentication_methods={"otp"}` | The session has proven every named authentication method (new after 1.2, see below) |
 | `max_authentication_age=300` | Each named method was proven at most 300 seconds ago; with no methods named, the most recent proof of any method |
-| `on_fail=handler` | `handler(request, decision)` builds the response; `decision.reason` is one of `session_armor.step_up.STEP_UP_REASONS`: `trusted_session_required`, `recent_login_required`, `binding_factor_required`, `claims_binding_required`, `authentication_method_required` or `recent_authentication_required` |
+| `on_fail=handler` | `handler(request, decision)` builds the response; `decision.reason` is one of `session_armor.step_up.STEP_UP_REASONS`: `trusted_session_required`, `recent_login_required`, `binding_factor_required`, `claims_binding_required`, `authentication_method_required`, `recent_authentication_required` or, for an [impersonated session](https://github.com/Tunet-xyz/session_armor/blob/main/docs/impersonation.md), `impersonation_not_allowed` |
 | `login_url`, `redirect_field_name` | Where a GET is sent, and the name of the return parameter (`None` omits it) |
 | `step_up_url="/verify/"` | Where a GET that fails only the two authentication requirements is sent instead of the login page |
 

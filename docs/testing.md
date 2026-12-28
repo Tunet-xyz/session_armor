@@ -25,7 +25,9 @@ assert sudo.check(anonymous).reason == "trusted_session_required"
 ```
 
 `trusted_assurance(subject, *, age=0, idle=0, binding_factors=("ip", "user_agent"), claims_bound=True, now=None)`
-returns the evidence the middleware would publish. `age` is the time since
+returns the evidence the middleware would publish. `impersonator="staff-7"`
+makes it the evidence of an [impersonated session](impersonation.md), to test
+that a view or policy stays closed to support staff. `age` is the time since
 sign-in, which is what `require_trusted_session(max_age=...)` and AccessGate's
 `SessionAssurancePolicy(max_session_age=...)` measure.
 

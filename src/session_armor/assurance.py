@@ -49,6 +49,11 @@ class SessionAssurance:
     ``(method, when)`` pairs sorted by method. It is empty when none was
     recorded: SessionArmor does not know how a user signed in unless it is
     told.
+
+    ``impersonator`` is ``None`` for a user's own session. In an impersonated
+    session it is the subject of the person who is really using it, and
+    ``impersonation_expires_at`` is when that session ends. Such a session
+    carries no authentication methods: the user proved nothing in it.
     """
 
     status: AssuranceStatus
@@ -61,17 +66,24 @@ class SessionAssurance:
     binding_factors: tuple[str, ...] = ()
     claims_bound: bool = False
     authentication: tuple[tuple[str, float], ...] = ()
+    impersonator: str | None = None
+    impersonation_expires_at: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, AssuranceStatus):
             raise TypeError("status must be an AssuranceStatus value.")
         if not isinstance(self.reason, str) or not self.reason or len(self.reason) > 128:
             raise ValueError("reason must be a non-empty string of at most 128 characters.")
-        for field_name in ("subject_identifier", "session_identifier"):
+        for field_name in ("subject_identifier", "session_identifier", "impersonator"):
             value = getattr(self, field_name)
             if value is not None and (not isinstance(value, str) or not value or len(value) > 512):
                 raise ValueError(f"{field_name} must be a bounded non-empty string or None.")
-        for field_name in ("established_at", "verified_at", "last_activity_at"):
+        for field_name in (
+            "established_at",
+            "verified_at",
+            "last_activity_at",
+            "impersonation_expires_at",
+        ):
             object.__setattr__(
                 self,
                 field_name,
@@ -111,6 +123,15 @@ class SessionAssurance:
         object.__setattr__(self, "authentication", events)
         if self.status is not AssuranceStatus.TRUSTED and events:
             raise ValueError("only trusted assurance carries authentication methods.")
+        if (self.impersonator is None) != (self.impersonation_expires_at is None):
+            raise ValueError("impersonator and impersonation_expires_at are given together.")
+        if self.impersonator is not None:
+            if self.status is not AssuranceStatus.TRUSTED:
+                raise ValueError("only trusted assurance names an impersonator.")
+            if events:
+                raise ValueError("an impersonated session carries no authentication methods.")
+            if self.impersonator == self.subject_identifier:
+                raise ValueError("a user does not impersonate themselves.")
         if self.status is AssuranceStatus.TRUSTED:
             required = (
                 self.subject_identifier,
@@ -141,6 +162,12 @@ class SessionAssurance:
     @property
     def trusted(self) -> bool:
         return self.status is AssuranceStatus.TRUSTED
+
+    @property
+    def impersonated(self) -> bool:
+        """Whether someone other than the user is using this session."""
+
+        return self.impersonator is not None
 
     @property
     def authentication_methods(self) -> tuple[str, ...]:
@@ -182,5 +209,9 @@ class SessionAssurance:
                 # a consumer that predates it ignores the key. A plain dict,
                 # built for this call, so the record stays JSON-serializable.
                 "authentication": dict(self.authentication),
+                # None for a user's own session, otherwise the subject of the
+                # person using it. Added after 1.2 as well.
+                "impersonator": self.impersonator,
+                "impersonation_expires_at": self.impersonation_expires_at,
             }
         )

@@ -1,0 +1,796 @@
+"""Impersonation in the Django adapter."""
+
+from __future__ import annotations
+
+import json
+import logging
+from unittest.mock import patch
+
+import pytest
+from django.contrib.auth import get_user_model
+from django.contrib.auth.signals import user_logged_in
+from django.http import HttpResponse
+from django.test import Client, RequestFactory, override_settings
+
+from session_armor import (
+    ClientContext,
+    SessionArmorConfig,
+    SessionConfigurationError,
+    SessionGuard,
+    SessionIdentity,
+)
+from session_armor import impersonation as grants
+from session_armor.adapters.django import SessionSecurityMiddleware, checks, sessions
+from session_armor.adapters.django.decorators import require_trusted_session
+from session_armor.adapters.django.testing import force_login
+from session_armor.registry import InMemorySessionRegistry
+
+KEY = "k" * 32
+NOW = 1_000_000.0
+DESK = {"ip": "10.0.0.9", "agent": "Desk/1.0"}
+
+
+class FakeUser:
+    is_authenticated = True
+
+    def __init__(self, sub: str) -> None:
+        self.sub = sub
+        self.email = f"{sub}@example.com"
+
+
+class FakeSession(dict):
+    flushed = 0
+
+    def cycle_key(self) -> None:
+        self["_cycled"] = self.get("_cycled", 0) + 1
+
+    def flush(self) -> None:
+        self.clear()
+        self.flushed += 1
+
+
+STAFF, ALICE, BOB = FakeUser("staff-7"), FakeUser("alice"), FakeUser("bob")
+
+
+@pytest.fixture(autouse=True)
+def _settings():
+    with override_settings(SESSION_ARMOR_STATE_KEY=KEY, SESSION_ARMOR_REQUIRE_ESTABLISH=True):
+        yield
+
+
+@pytest.fixture
+def registry():
+    store = InMemorySessionRegistry()
+    with override_settings(SESSION_ARMOR_REGISTRY=store):
+        yield store
+
+
+def ok(_request):
+    return HttpResponse("OK")
+
+
+def at(now: float):
+    return patch("session_armor.adapters.django.session.time.time", return_value=now)
+
+
+def request_for(user, session, *, ip: str = "10.0.0.9", agent: str = "Desk/1.0"):
+    request = RequestFactory().get("/")
+    request.user = user
+    request.session = session
+    request.META["REMOTE_ADDR"] = ip
+    request.META["HTTP_USER_AGENT"] = agent
+    return request
+
+
+def sign_in(user, *, now: float = NOW, methods=("otp", "pwd"), **client) -> FakeSession:
+    request = request_for(user, FakeSession(), **client)
+    with at(now):
+        SessionSecurityMiddleware(ok).establish(request, authentication_methods=methods)
+    return request.session
+
+
+def visit(user, session, *, now: float, **client):
+    """One request through the middleware: the request, with its evidence, and the response."""
+
+    request = request_for(user, session, **client)
+    with at(now):
+        response = SessionSecurityMiddleware(ok)(request)
+    return request, response
+
+
+def impersonating(*, now: float = NOW + 10, **options) -> FakeSession:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=now)
+    with at(now), sessions.impersonate(request, ALICE, reason="ticket 4711", **options):
+        request.user = ALICE  # what login() does
+    return session
+
+
+def audit(caplog) -> list[dict]:
+    return [
+        json.loads(record.getMessage().split(" ", 1)[1])
+        for record in caplog.records
+        if record.name == "security.audit"
+    ]
+
+
+# --- what an impersonated session is ----------------------------------------------------------
+
+
+def test_the_session_becomes_the_users_and_names_the_actor(caplog) -> None:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+    cycled = session.get("_cycled", 0)
+
+    with (
+        caplog.at_level(logging.INFO, logger="security.audit"),
+        at(NOW + 10),
+        sessions.impersonate(request, ALICE, reason="ticket 4711"),
+    ):
+        request.user = ALICE
+
+    # Already in this request, for whatever runs after the switch.
+    now = request.session_assurance
+    assert (now.subject_identifier, now.impersonator, now.reason) == (
+        "alice",
+        "staff-7",
+        "impersonation_started",
+    )
+    assert sessions.impersonator(request) == "staff-7"
+    assert session["_cycled"] == cycled + 1
+    (event,) = audit(caplog)
+    assert (event["event"], event["uid"], event["actor"], event["why"]) == (
+        "session.impersonation_started",
+        "alice",
+        "staff-7",
+        "ticket 4711",
+    )
+    assert event["expires_at"] == int(NOW + 910) and event["ip_hash"]
+
+    later, response = visit(ALICE, session, now=NOW + 20)
+    assert response.status_code == 200
+    evidence = later.session_assurance
+    assert evidence.trusted and evidence.impersonator == "staff-7"
+    assert evidence.impersonation_expires_at == NOW + 910
+    assert evidence.authentication == () and evidence.established_at == NOW + 10
+    # It is not the actor's session any more.
+    assert visit(STAFF, dict_copy(session), now=NOW + 20)[1].status_code == 302
+
+
+def dict_copy(session: FakeSession) -> FakeSession:
+    return FakeSession(session)
+
+
+def test_the_helper_reads_none_without_impersonation() -> None:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 1)
+
+    assert sessions.impersonator(request) is None
+    assert sessions.impersonator(RequestFactory().get("/")) is None
+
+
+def test_it_expires_and_the_termination_names_the_actor(caplog) -> None:
+    session = impersonating()
+
+    assert visit(ALICE, session, now=NOW + 909)[1].status_code == 200
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        request, response = visit(ALICE, session, now=NOW + 910)
+
+    assert response.status_code == 302 and session == {}
+    assert request.session_assurance.reason == "impersonation_expired"
+    (event,) = audit(caplog)
+    assert (event["event"], event["reason"], event["uid"], event["actor"]) == (
+        "session.terminated",
+        "impersonation_expired",
+        "alice",
+        "staff-7",
+    )
+
+
+def test_the_lifetime_comes_from_the_setting_and_can_only_be_shortened() -> None:
+    with override_settings(SESSION_ARMOR_IMPERSONATION_LIFETIME=600):
+        session = impersonating(lifetime=60)
+        assert visit(ALICE, session, now=NOW + 69)[1].status_code == 200
+        assert visit(ALICE, session, now=NOW + 70)[1].status_code == 302
+
+        staff = sign_in(STAFF)
+        request, _ = visit(STAFF, staff, now=NOW + 10)
+        with (
+            pytest.raises(ValueError, match="lifetime"),
+            sessions.impersonate(request, ALICE, reason="x", lifetime=601),
+        ):
+            raise AssertionError("the block must not run")
+        assert visit(STAFF, staff, now=NOW + 11)[1].status_code == 200
+
+    with override_settings(SESSION_ARMOR_IMPERSONATION_LIFETIME=0):
+        errors = [m for m in checks.check_configuration() if m.id == "session_armor.E001"]
+        assert len(errors) == 1 and "SESSION_ARMOR_IMPERSONATION_LIFETIME" in str(errors[0].msg)
+
+
+def test_no_authentication_is_recorded_while_impersonating() -> None:
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+
+    with at(NOW + 21), pytest.raises(PermissionError, match="records no authentication"):
+        sessions.record_authentication(request, ["otp"])
+    assert visit(ALICE, session, now=NOW + 22)[0].session_assurance.authentication == ()
+
+
+def test_a_login_inside_the_block_establishes_nothing_of_its_own(registry) -> None:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+
+    with at(NOW + 10), sessions.impersonate(request, ALICE, reason="ticket 4711"):
+        request.user = ALICE
+        # What user_logged_in would trigger with establish_on_login connected.
+        SessionSecurityMiddleware.establish_on_login(request=request, user=ALICE)
+
+    assert visit(ALICE, session, now=NOW + 20)[0].session_assurance.impersonator == "staff-7"
+    # No session was registered for the user.
+    assert list(registry.records("alice")) == []
+
+
+# --- ending it --------------------------------------------------------------------------------
+
+
+def test_ending_it_returns_the_actors_session_as_it_was(caplog) -> None:
+    session = sign_in(STAFF)
+    before, _ = visit(STAFF, session, now=NOW + 5)
+    with at(NOW + 10), sessions.impersonate(before, ALICE, reason="ticket 4711"):
+        before.user = ALICE
+    request, _ = visit(ALICE, session, now=NOW + 100)
+
+    with (
+        caplog.at_level(logging.INFO, logger="security.audit"),
+        at(NOW + 100),
+        sessions.end_impersonation(request, STAFF),
+    ):
+        request.user = STAFF
+
+    back = request.session_assurance
+    assert (back.subject_identifier, back.impersonator, back.reason) == (
+        "staff-7",
+        None,
+        "impersonation_ended",
+    )
+    assert back.established_at == NOW
+    assert back.authentication == (("otp", NOW), ("pwd", NOW))
+    (event,) = audit(caplog)
+    assert (event["event"], event["uid"], event["actor"]) == (
+        "session.impersonation_ended",
+        "alice",
+        "staff-7",
+    )
+    assert visit(STAFF, session, now=NOW + 101)[1].status_code == 200
+    assert grants.STATE_KEY not in session
+
+
+def test_the_actor_does_not_come_back_to_a_session_that_is_over(caplog) -> None:
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+    # The same person, but a claim their own session was bound to has changed.
+    moved = FakeUser("staff-7")
+    moved.email = "staff-7@elsewhere.example"
+
+    with (
+        caplog.at_level(logging.INFO, logger="security.audit"),
+        at(NOW + 30),
+        pytest.raises(PermissionError, match="sign in again"),
+        sessions.end_impersonation(request, moved),
+    ):
+        request.user = moved
+
+    assert session == {} and request.session_assurance.reason == "claim_drift"
+    assert [(event["event"], event.get("reason")) for event in audit(caplog)] == [
+        ("session.impersonation_ended", None),
+        ("session.terminated", "claim_drift"),
+    ]
+
+
+def test_an_expired_impersonation_cannot_be_ended_into_the_actors_session() -> None:
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+
+    with (
+        at(NOW + 5_000),
+        pytest.raises(PermissionError),
+        sessions.end_impersonation(request, STAFF),
+    ):
+        raise AssertionError("the block must not run")
+    assert not request.session_assurance.trusted
+
+
+def test_only_the_named_actor_ends_it_and_only_an_impersonated_session_has_an_end() -> None:
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+    kept = dict(session)
+
+    with at(NOW + 21), pytest.raises(PermissionError), sessions.end_impersonation(request, BOB):
+        raise AssertionError("the block must not run")
+    assert dict(session) == kept
+
+    own = sign_in(STAFF)
+    plain, _ = visit(STAFF, own, now=NOW + 20)
+    with at(NOW + 21), pytest.raises(PermissionError), sessions.end_impersonation(plain, STAFF):
+        raise AssertionError("the block must not run")
+
+
+# --- starting it ------------------------------------------------------------------------------
+
+
+def test_it_starts_only_from_the_actors_own_verified_session() -> None:
+    # A request the middleware did not verify.
+    unverified = request_for(STAFF, sign_in(STAFF))
+    with pytest.raises(PermissionError), sessions.impersonate(unverified, ALICE, reason="x"):
+        raise AssertionError("the block must not run")
+
+    # An impersonated session cannot impersonate.
+    session = impersonating()
+    nested, _ = visit(ALICE, session, now=NOW + 20)
+    with (
+        at(NOW + 21),
+        pytest.raises(PermissionError),
+        sessions.impersonate(nested, BOB, reason="deeper"),
+    ):
+        raise AssertionError("the block must not run")
+    assert visit(ALICE, session, now=NOW + 22)[0].session_assurance.impersonator == "staff-7"
+
+
+def test_nobody_impersonates_themselves_and_a_reason_is_required() -> None:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 1)
+
+    with (
+        pytest.raises(ValueError, match="themselves"),
+        sessions.impersonate(request, FakeUser("staff-7"), reason="x"),
+    ):
+        raise AssertionError("the block must not run")
+    for wrong in ("", "  ", "x" * 201, "two\nlines"):
+        with (
+            pytest.raises(ValueError, match="reason"),
+            sessions.impersonate(request, ALICE, reason=wrong),
+        ):
+            raise AssertionError("the block must not run")
+    assert visit(STAFF, session, now=NOW + 2)[1].status_code == 200
+
+
+def test_a_block_that_fails_ends_the_session(registry) -> None:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+
+    with pytest.raises(RuntimeError, match="the login failed"), at(NOW + 10):
+        with sessions.impersonate(request, ALICE, reason="x"):
+            request.user = ALICE
+            raise RuntimeError("the login failed")
+
+    # Neither the actor's session nor a session of the user that nobody marked.
+    assert session == {} and session.flushed == 1
+    assert request.session_assurance.reason == "impersonation_failed"
+    assert list(registry.records("staff-7")) == []
+
+
+def test_a_block_that_signs_in_nobody_or_someone_else_ends_the_session() -> None:
+    for after in (STAFF, BOB):
+        session = sign_in(STAFF)
+        request, _ = visit(STAFF, session, now=NOW + 10)
+
+        with (
+            pytest.raises(SessionConfigurationError, match="must sign the session in"),
+            at(NOW + 10),
+        ):
+            with sessions.impersonate(request, ALICE, reason="x"):
+                request.user = after
+
+        assert session == {}
+
+
+# --- step-up and the registry -----------------------------------------------------------------
+
+
+def test_a_recent_login_requirement_is_not_met_by_a_fresh_impersonation() -> None:
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+
+    @require_trusted_session(max_age=300)
+    def change_password(_request):
+        return HttpResponse("changed")
+
+    @require_trusted_session()
+    def profile(_request):
+        return HttpResponse("profile")
+
+    @require_trusted_session(allow_impersonation=False)
+    def delete_account(_request):
+        return HttpResponse("deleted")
+
+    @require_trusted_session(max_age=300, allow_impersonation=True)
+    def support_tool(_request):
+        return HttpResponse("tool")
+
+    with patch("session_armor.adapters.django.decorators.time.time", return_value=NOW + 20):
+        refused = change_password(request)
+        assert refused.status_code == 403
+        assert refused.content == b"Not available while impersonating."
+        assert profile(request).content == b"profile"
+        assert delete_account(request).status_code == 403
+        assert support_tool(request).content == b"tool"
+
+
+def test_with_a_registry_it_lives_on_the_actors_record(registry) -> None:
+    with override_settings(SESSION_ARMOR_MAX_SESSIONS=1):
+        users = sign_in(ALICE, ip="10.0.0.1", agent="Laptop/1.0")
+        session = impersonating()
+
+        # The user's one allowed session is untouched.
+        assert (
+            visit(ALICE, users, now=NOW + 20, ip="10.0.0.1", agent="Laptop/1.0")[1].status_code
+            == 200
+        )
+        assert len(registry.records("alice")) == 1 and len(registry.records("staff-7")) == 1
+        assert visit(ALICE, session, now=NOW + 20)[1].status_code == 200
+
+        assert sessions.end_all_sessions(ALICE) == 1
+        assert visit(ALICE, session, now=NOW + 30)[1].status_code == 200
+        assert sessions.end_all_sessions(STAFF) == 1
+        request, response = visit(ALICE, session, now=NOW + 40)
+        assert response.status_code == 302
+        assert request.session_assurance.reason == "session_ended"
+
+
+def test_with_a_registry_the_actor_returns_to_one_record(registry) -> None:
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+
+    with at(NOW + 30), sessions.end_impersonation(request, STAFF):
+        request.user = STAFF
+
+    assert len(registry.records("staff-7")) == 1
+    assert visit(STAFF, session, now=NOW + 40)[1].status_code == 200
+
+
+def test_expiry_removes_the_actors_record(registry) -> None:
+    session = impersonating()
+
+    assert visit(ALICE, session, now=NOW + 5_000)[1].status_code == 302
+    assert list(registry.records("staff-7")) == []
+
+
+def test_the_engine_reads_what_the_middleware_wrote_and_the_other_way_round() -> None:
+    session = impersonating()
+    engine = SessionGuard(SessionArmorConfig(state_key=KEY, require_establish=True))
+    alice = SessionIdentity("alice", ("alice", "alice@example.com"))
+    staff = SessionIdentity("staff-7", ("staff-7", "staff-7@example.com"))
+    desk = ClientContext(remote_addr="10.0.0.9", user_agent="Desk/1.0")
+
+    verdict = engine.evaluate(dict(session), alice, desk, now=NOW + 20)
+    assert verdict.ok and verdict.assurance.impersonator == "staff-7"
+
+    state: dict = {}
+    engine.establish(state, staff, desk, now=NOW, authentication_methods=["pwd"])
+    engine.impersonate(state, staff, alice, desk, reason="from the engine", now=NOW + 10)
+    request, response = visit(ALICE, FakeSession(state), now=NOW + 20)
+    assert response.status_code == 200
+    assert request.session_assurance.impersonator == "staff-7"
+    with at(NOW + 30), sessions.end_impersonation(request, STAFF):
+        request.user = STAFF
+    assert request.session_assurance.authentication == (("pwd", NOW),)
+
+
+def test_removing_the_grant_does_not_make_an_ordinary_session() -> None:
+    session = impersonating()
+    del session[grants.STATE_KEY], session[grants.MAC_KEY]
+
+    request, response = visit(ALICE, session, now=NOW + 20)
+
+    assert response.status_code == 302
+    assert request.session_assurance.reason == "state_integrity_failure"
+
+
+# --- Django's own login, a real session store ---------------------------------------------------
+
+MIDDLEWARE = [
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "session_armor.adapters.django.SessionSecurityMiddleware",
+]
+
+
+@pytest.fixture
+def site(settings, db):
+    settings.ROOT_URLCONF = "tests.impersonation_urls"
+    settings.MIDDLEWARE = MIDDLEWARE
+    settings.SESSION_ARMOR_REGISTRY = InMemorySessionRegistry()
+    user_logged_in.connect(
+        SessionSecurityMiddleware.establish_on_login, dispatch_uid="test.impersonation"
+    )
+    users = get_user_model().objects
+    staff = users.create_user("staff", password="x", is_staff=True)
+    customer = users.create_user("customer", password="x")
+    yield staff, customer
+    user_logged_in.disconnect(dispatch_uid="test.impersonation")
+
+
+def test_through_djangos_own_login_and_back(site) -> None:
+    staff, customer = site
+    http = Client(HTTP_USER_AGENT="Desk/1.0", REMOTE_ADDR="10.0.0.9")
+    force_login(http, staff, remote_addr="10.0.0.9", user_agent="Desk/1.0")
+    own = http.get("/evidence/").json()
+    assert (own["user"], own["status"], own["impersonator"]) == ("staff", "trusted", None)
+
+    assert http.post("/login-as/customer/", {"reason": "ticket 4711"}).content == b"as customer"
+
+    during = http.get("/evidence/").json()
+    assert (during["user"], during["status"], during["impersonator"]) == (
+        "customer",
+        "trusted",
+        str(staff.pk),
+    )
+    # A sudo-mode view stays closed to the impersonator.
+    assert http.get("/change-password/").status_code == 403
+    # The customer gained no session of their own.
+    registry = site_registry()
+    assert list(registry.records(str(customer.pk))) == []
+
+    assert http.post("/back/").content == b"back"
+
+    after = http.get("/evidence/").json()
+    assert (after["user"], after["status"], after["impersonator"]) == ("staff", "trusted", None)
+    assert after["established_at"] == own["established_at"]
+    assert len(registry.records(str(staff.pk))) == 1
+
+
+def site_registry():
+    from django.conf import settings
+
+    return settings.SESSION_ARMOR_REGISTRY
+
+
+def test_a_customer_cannot_start_one(site) -> None:
+    _staff, customer = site
+    http = Client(HTTP_USER_AGENT="Phone/1.0", REMOTE_ADDR="10.0.0.2")
+    force_login(http, customer, remote_addr="10.0.0.2", user_agent="Phone/1.0")
+
+    assert http.post("/login-as/staff/", {"reason": "curious"}).status_code == 403
+    assert http.get("/evidence/").json()["user"] == "customer"
+
+
+# --- found in review: what must not turn it into an ordinary session --------------------------
+
+
+def test_establishing_an_impersonated_session_is_refused_and_changes_nothing(registry) -> None:
+    session = impersonating()
+    before = dict(session)
+    request, _ = visit(ALICE, session, now=NOW + 20)
+    seen = dict(session)
+
+    with pytest.raises(PermissionError, match="cannot be established"), at(NOW + 30):
+        SessionSecurityMiddleware(ok).establish(request, authentication_methods=["otp"])
+    assert session == seen and before["_sa_nonce"] == session["_sa_nonce"]
+
+    # Django's login() of the same user reaches the receiver: it leaves the session as it is.
+    with at(NOW + 30):
+        SessionSecurityMiddleware.establish_on_login(request=request, user=ALICE)
+    assert session == seen
+
+    again, response = visit(ALICE, session, now=NOW + 40)
+    assert response.status_code == 200 and again.session_assurance.impersonator == "staff-7"
+    assert len(registry.records("staff-7")) == 1 and list(registry.records("alice")) == []
+    assert visit(ALICE, session, now=NOW + 10 + 901)[0].session_assurance.reason == grants.EXPIRED
+
+
+def test_signing_the_user_in_again_keeps_the_session_impersonated(site) -> None:
+    staff, customer = site
+    http = Client(HTTP_USER_AGENT="Desk/1.0", REMOTE_ADDR="10.0.0.9")
+    force_login(http, staff, remote_addr="10.0.0.9", user_agent="Desk/1.0")
+    http.post("/login-as/customer/", {"reason": "ticket 4711"})
+
+    assert http.post("/relogin/").content == b"signed in again"
+
+    after = http.get("/evidence/").json()
+    assert (after["user"], after["status"], after["impersonator"]) == (
+        "customer",
+        "trusted",
+        str(staff.pk),
+    )
+    assert after["methods"] == []
+    assert http.get("/change-password/").status_code == 403
+    registry = site_registry()
+    assert list(registry.records(str(customer.pk))) == []
+    assert len(registry.records(str(staff.pk))) == 1
+
+
+def test_impersonating_needs_sessions_that_are_only_bound_at_sign_in() -> None:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+    before = dict(session)
+    ran = []
+
+    with override_settings(SESSION_ARMOR_REQUIRE_ESTABLISH=False):
+        with pytest.raises(SessionConfigurationError, match="REQUIRE_ESTABLISH = True"):
+            with sessions.impersonate(request, ALICE, reason="x"):
+                ran.append(True)
+
+    assert ran == [] and session == before
+
+
+def test_a_failure_before_the_block_changes_nothing() -> None:
+    class Claims(SessionSecurityMiddleware):
+        def get_critical_claims(self, user):
+            if user is ALICE:
+                raise RuntimeError("the profile service timed out")
+            return super().get_critical_claims(user)
+
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+    before = dict(session)
+    ran = []
+
+    with pytest.raises(RuntimeError, match="timed out"), at(NOW + 10):
+        with sessions.impersonate(request, ALICE, reason="x", middleware=Claims):
+            ran.append(True)
+
+    assert ran == [] and session == before and request.user is STAFF
+    assert visit(STAFF, session, now=NOW + 20)[1].status_code == 200
+
+
+class FailingKeySession(FakeSession):
+    fail = False
+
+    def cycle_key(self) -> None:
+        if self.fail:
+            raise RuntimeError("connection reset")
+        super().cycle_key()
+
+
+def _staff_on(session_class):
+    request = request_for(STAFF, session_class())
+    with at(NOW):
+        SessionSecurityMiddleware(ok).establish(request, authentication_methods=["pwd"])
+    return request.session
+
+
+def test_a_failure_after_the_block_ends_the_session_and_is_audited(registry, caplog) -> None:
+    session = _staff_on(FailingKeySession)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+    session.fail = True
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        with pytest.raises(RuntimeError, match="connection reset"), at(NOW + 10):
+            with sessions.impersonate(request, ALICE, reason="ticket 4711"):
+                request.user = ALICE  # login() has made the session the user's
+
+    # Not a session of the user that nobody marked: no session at all.
+    assert session == {} and session.flushed == 1
+    assert request.user.is_authenticated is False
+    assert request.session_assurance.reason == "impersonation_failed"
+    assert list(registry.records("staff-7")) == [] and list(registry.records("alice")) == []
+    (failed,) = [e for e in audit(caplog) if e["event"] == "session.impersonation_failed"]
+    assert (failed["uid"], failed["actor"], failed["why"]) == ("alice", "staff-7", "ticket 4711")
+    record = next(r for r in caplog.records if "impersonation_failed" in r.getMessage())
+    assert record.levelno == logging.WARNING and record.getMessage().startswith("AUDIT_DENIED ")
+
+
+def test_a_failure_while_returning_does_not_give_the_actor_a_new_session(registry) -> None:
+    session = _staff_on(FailingKeySession)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+    with at(NOW + 10), sessions.impersonate(request, ALICE, reason="x"):
+        request.user = ALICE
+    request, _ = visit(ALICE, session, now=NOW + 20)
+    session.fail = True
+
+    with pytest.raises(RuntimeError, match="connection reset"), at(NOW + 30):
+        with sessions.end_impersonation(request, STAFF):
+            request.user = STAFF
+
+    assert session == {} and request.user.is_authenticated is False
+    assert list(registry.records("staff-7")) == []
+    # The next request holds nothing to bind: the actor signs in again.
+    again, response = visit(STAFF, session, now=NOW + 40)
+    assert response.status_code == 302
+    assert again.session_assurance.reason == "session_not_established"
+
+
+def test_a_block_that_fails_is_audited_and_signs_the_request_out(caplog) -> None:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        with pytest.raises(RuntimeError), at(NOW + 10):
+            with sessions.impersonate(request, ALICE, reason="ticket 4711"):
+                request.user = ALICE
+                raise RuntimeError("the login failed")
+
+    assert request.user.is_authenticated is False
+    assert sessions.impersonator(request) is None
+    (failed,) = [e for e in audit(caplog) if e["event"] == "session.impersonation_failed"]
+    assert (failed["uid"], failed["actor"]) == ("alice", "staff-7")
+
+
+def test_a_view_that_catches_the_failure_answers_as_nobody(site) -> None:
+    staff, customer = site
+    http = Client(HTTP_USER_AGENT="Desk/1.0", REMOTE_ADDR="10.0.0.9")
+    force_login(http, staff, remote_addr="10.0.0.9", user_agent="Desk/1.0")
+
+    with patch.object(
+        SessionSecurityMiddleware, "_factor_digests", side_effect=RuntimeError("store down")
+    ):
+        answer = http.post("/login-as-caught/customer/").json()
+
+    assert answer == {
+        "error": "RuntimeError",
+        "authenticated": False,
+        "assurance": "impersonation_failed",
+    }
+    # And the next request is nobody's: not the customer's, not the staff member's.
+    after = http.get("/evidence/").json()
+    assert (after["user"], after["status"], after["reason"]) == (
+        "",
+        "unverified",
+        "unauthenticated",
+    )
+    registry = site_registry()
+    assert list(registry.records(str(staff.pk))) == []
+    assert list(registry.records(str(customer.pk))) == []
+
+
+def test_a_logout_inside_the_block_keeps_the_actors_record(site) -> None:
+    from django.contrib.auth.signals import user_logged_out
+
+    staff, customer = site
+    user_logged_out.connect(
+        SessionSecurityMiddleware.forget_on_logout, dispatch_uid="test.impersonation.out"
+    )
+    try:
+        http = Client(HTTP_USER_AGENT="Desk/1.0", REMOTE_ADDR="10.0.0.9")
+        force_login(http, staff, remote_addr="10.0.0.9", user_agent="Desk/1.0")
+
+        assert http.post("/login-as-after-logout/customer/").content == b"as customer"
+
+        during = http.get("/evidence/").json()
+        assert (during["user"], during["impersonator"]) == ("customer", str(staff.pk))
+        assert len(site_registry().records(str(staff.pk))) == 1
+    finally:
+        user_logged_out.disconnect(dispatch_uid="test.impersonation.out")
+
+
+def test_its_identifier_is_the_one_of_the_actors_record(registry, caplog) -> None:
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+    (record,) = registry.records("staff-7")
+
+    assert request.session_assurance.session_identifier == record.session_identifier
+    assert sessions.current_session_identifier(request) == record.session_identifier
+    (started,) = [e for e in audit(caplog) if e["event"] == "session.impersonation_started"]
+    assert started["sid"] == record.session_identifier[:16]
+
+    # An operator can end this one impersonation from its audit line or its evidence.
+    middleware = SessionSecurityMiddleware(ok)
+    assert middleware.end_session(ALICE, record.session_identifier) is False
+    assert middleware.end_session(STAFF, record.session_identifier) is True
+    assert visit(ALICE, session, now=NOW + 30)[0].session_assurance.reason == "session_ended"
+
+
+class Wrapped:
+    """A request a framework wraps, as Django REST framework does."""
+
+    def __init__(self, request) -> None:
+        self._request = request
+
+    def __getattr__(self, name):
+        return getattr(self._request, name)
+
+
+def test_a_login_given_the_wrapped_request_is_still_inside_the_block(registry) -> None:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+    wrapper = Wrapped(request)
+
+    with at(NOW + 10), sessions.impersonate(wrapper, ALICE, reason="x"):
+        request.user = ALICE
+        # What the user_logged_in receiver does, with the request login() was given.
+        SessionSecurityMiddleware.establish_on_login(request=request, user=ALICE)
+        SessionSecurityMiddleware.establish_on_login(request=wrapper, user=ALICE)
+
+    assert visit(ALICE, session, now=NOW + 20)[0].session_assurance.impersonator == "staff-7"
+    assert list(registry.records("alice")) == [] and len(registry.records("staff-7")) == 1

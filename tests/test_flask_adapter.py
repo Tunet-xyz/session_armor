@@ -403,3 +403,83 @@ def test_a_stable_user_agent_binding_keeps_the_session_across_a_browser_update()
 
     assert updated.get_json()["status"] == "trusted"
     assert other.status_code == 401
+
+
+# --- impersonation ----------------------------------------------------------------------------
+
+
+def impersonation_app() -> Flask:
+    app = Flask(__name__)
+    app.secret_key = "s" * 32
+    armor = FlaskSessionArmor(
+        SessionGuard(SessionArmorConfig(state_key=KEY, require_establish=True)),
+        identity_resolver=lambda: (
+            None if session.get("user") is None else SessionIdentity(session["user"])
+        ),
+    )
+    armor.init_app(app)
+
+    @app.post("/login/<user>")
+    def login(user: str):
+        session["user"] = user
+        armor.establish(SessionIdentity(user), authentication_methods=["pwd"])
+        return jsonify(user=user)
+
+    @app.post("/login-as/<user>")
+    def login_as(user: str):
+        armor.impersonate(SessionIdentity(session["user"]), SessionIdentity(user), reason="t-1")
+        session["user"] = user
+        return jsonify(user=user)
+
+    @app.post("/back")
+    def back():
+        actor = g.session_assurance.impersonator
+        verdict = armor.end_impersonation(SessionIdentity(session["user"]), SessionIdentity(actor))
+        session["user"] = actor
+        return jsonify(ok=verdict.ok)
+
+    @app.get("/me")
+    def me():
+        evidence = g.session_assurance
+        return jsonify(
+            user=evidence.subject_identifier,
+            impersonator=evidence.impersonator,
+            methods=list(evidence.authentication_methods),
+        )
+
+    @app.post("/transfer")
+    @armor.require_trusted_session(max_age=300)
+    def transfer():
+        return jsonify(done=True)
+
+    @app.post("/profile")
+    @armor.require_trusted_session()
+    def profile():
+        return jsonify(done=True)
+
+    return app
+
+
+def test_impersonation_names_the_actor_and_returns_to_them() -> None:
+    client = impersonation_app().test_client()
+    client.post("/login/staff", headers=UA)
+    assert client.post("/transfer", headers=UA).status_code == 200
+
+    assert client.post("/login-as/alice", headers=UA).status_code == 200
+
+    assert client.get("/me", headers=UA).get_json() == {
+        "user": "alice",
+        "impersonator": "staff",
+        "methods": [],
+    }
+    # Sudo mode stays closed to the impersonator; an ordinary view does not.
+    refused = client.post("/transfer", headers=UA)
+    assert refused.status_code == 403 and b"impersonation_not_allowed" in refused.data
+    assert client.post("/profile", headers=UA).status_code == 200
+
+    assert client.post("/back", headers=UA).get_json() == {"ok": True}
+    assert client.get("/me", headers=UA).get_json() == {
+        "user": "staff",
+        "impersonator": None,
+        "methods": ["pwd"],
+    }

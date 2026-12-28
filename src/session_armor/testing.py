@@ -42,6 +42,7 @@ def trusted_assurance(
     now: float | None = None,
     session_identifier: str | None = None,
     authentication: Mapping[str, float] | None = None,
+    impersonator: str | None = None,
 ) -> SessionAssurance:
     """Return trusted evidence for ``subject``, as the middleware would publish it.
 
@@ -53,6 +54,10 @@ def trusted_assurance(
     ``authentication`` maps each authentication method the session has proven
     to how many seconds ago it was: ``{"pwd": 3600, "otp": 30}``. No method
     can be older than ``age``.
+
+    ``impersonator`` makes it the evidence of an impersonated session, used
+    by that subject in the user's place and ending in fifteen minutes. Such a
+    session carries no authentication methods.
     """
 
     for name, value in (("age", age), ("idle", idle)):
@@ -79,6 +84,8 @@ def trusted_assurance(
         binding_factors=tuple(binding_factors),
         claims_bound=claims_bound,
         authentication=tuple(events),
+        impersonator=impersonator,
+        impersonation_expires_at=None if impersonator is None else verified_at + 900,
     )
 
 

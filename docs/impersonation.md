@@ -1,0 +1,261 @@
+# Impersonation: using a session in a user's place
+
+*New after 1.2.*
+
+Support staff sometimes need to see what a user sees. The usual way is to sign
+the staff member in as the user, and the usual problem is that nothing
+afterwards can tell the two apart: the audit log says the user did it, a
+"recent sign-in" check passes because the session is brand new, and the
+session lasts as long as any other.
+
+An impersonated session in SessionArmor is a session of the user that says who
+is really using it. The actor, the reason they gave and the time the session
+ends are in the signed session state, evidence carries the actor to your
+authorization code, and the session returns to the actor's own when they are
+done.
+
+SessionArmor does not decide who may impersonate whom. That is an
+authorization decision of your application, made before you call it.
+
+Impersonation needs `SESSION_ARMOR_REQUIRE_ESTABLISH = True`
+(`require_establish=True` with the engine), and refuses to start without it.
+With trust on first use, a session that lost its state would be bound again on
+its next request as an ordinary session of the user.
+
+## Django
+
+Use `impersonate()` around the code that makes the session the user's, the
+same code your login view runs:
+
+```python
+from django.contrib.auth import get_user_model, login
+from django.core.exceptions import PermissionDenied
+from django.shortcuts import get_object_or_404, redirect
+from django.views.decorators.http import require_POST
+
+from session_armor.adapters.django import sessions
+
+BACKEND = "django.contrib.auth.backends.ModelBackend"
+
+
+@require_POST
+def login_as(request, user_id):
+    customer = get_object_or_404(get_user_model(), pk=user_id)
+    # Your decision, for example AccessGate:
+    #     authorizer.check(request, "user.impersonate", resource=...)
+    if not request.user.has_perm("support.impersonate"):
+        raise PermissionDenied
+    with sessions.impersonate(request, customer, reason=request.POST["ticket"]):
+        login(request, customer, backend=BACKEND)
+    return redirect("/")
+
+
+@require_POST
+def back_to_myself(request):
+    acting = sessions.impersonator(request)   # the actor's subject identifier
+    if acting is None:
+        raise PermissionDenied
+    actor = get_object_or_404(get_user_model(), pk=acting)
+    with sessions.end_impersonation(request, actor):
+        login(request, actor, backend=BACKEND)
+    return redirect("/support/")
+```
+
+`sessions.impersonator(request)` is what `get_subject_identifier()` returns
+for the actor: the primary key by default, the `sub` attribute where your
+users have one. Look the actor up by that.
+
+Both are context managers and do nothing unless used with `with`.
+
+What the block does is up to you: Django's `login()`, or whatever your own
+authentication stores in the session. When it ends, `request.user` must be the
+user you named. Three things follow from doing it inside the block:
+
+- The request must hold the actor's own session, verified by the middleware on
+  this request. Otherwise `PermissionError` is raised before the block runs,
+  and nothing has changed.
+- A login inside the block establishes nothing itself. With
+  `establish_on_login` connected, Django's `login()` would otherwise register
+  an ordinary session for the user and, with a session limit of one, end the
+  user's real session.
+- If the block raises, or leaves anyone else signed in, or anything fails
+  between the block and the new state being written, the session is ended:
+  it is flushed, the request is signed out (`request.user` is anonymous), the
+  record is removed, and `session.impersonation_failed` is audited with the
+  actor and the user. A half-switched session belongs to nobody.
+- Whatever can be worked out beforehand (the user's claims, the reason, the
+  lifetime) is worked out before the block, where a failure changes nothing.
+
+`login()` updates the user's `last_login`. If that matters to you, store the
+user in the session the way your login does without sending `user_logged_in`.
+
+`sessions.impersonator(request)` returns the actor's subject identifier, or
+`None`. Use it to show a banner ("You are viewing Alice's account") on every
+page.
+
+## What an impersonated session is
+
+For the middleware it is a session of the user: `request.user` is the user and
+your pages render as they do for them. It differs in four ways.
+
+**Evidence names the actor.** `request.session_assurance.impersonator` is the
+actor's subject identifier, and `impersonated` is true. For a user's own
+session they are `None` and false.
+
+**It carries no authentication methods.** Whatever the actor proved in their
+own session (a password, a one-time code) is not the user's, so
+`authentication_methods` is empty and `record_authentication()` is refused.
+
+**It ends.** After `SESSION_ARMOR_IMPERSONATION_LIFETIME` seconds (900 by
+default), or the shorter `lifetime=` given for one impersonation, and never
+later than the actor's own session would have ended. The request after that is
+refused and the session terminated with `impersonation_expired`; the actor
+signs in again. To come back to their own session instead, they end the
+impersonation before that.
+
+**It cannot impersonate.** An impersonated session cannot start another, and
+nobody impersonates themselves.
+
+**It cannot be established.** `establish()` on an impersonated session raises
+`PermissionError` and changes nothing, because it would produce an ordinary
+session of the user with no actor and no deadline. A view that signs the
+current user in again (Django's `login(request, request.user)`, as some do
+after a password change) therefore leaves the session impersonated: the
+`establish_on_login` receiver logs a warning and binds nothing. The only way
+back is `end_impersonation()`, or signing out.
+
+## What an impersonator cannot reach
+
+`require_trusted_session` and `StepUpRequirement` judge an impersonated
+session like this:
+
+| Requirement | An impersonated session |
+| --- | --- |
+| None (`require_trusted_session()`), `binding_factors`, `claims_bound` | Meets it: it is a verified, bound session |
+| `max_age`, `authentication_methods`, `max_authentication_age` | Does not meet it. The user did not sign in or prove anything in it, however new it is |
+| any, with `allow_impersonation=False` | Does not meet it |
+| any, with `allow_impersonation=True` | Judged like any session: a new one meets `max_age`, none meets a method requirement |
+
+So a view you already protect with a recent sign-in or a one-time code stays
+closed to an impersonator, with no change to it. For a view that is the user's
+alone and has no such requirement, say so:
+
+```python
+@require_trusted_session(allow_impersonation=False)
+def delete_account(request): ...
+```
+
+The reason is `impersonation_not_allowed`. Django answers `403` for every
+method, because there is nothing the impersonator could do at a login page;
+Flask and FastAPI answer `403` with the reason.
+
+With AccessGate 1.3 or later, `SessionAssurancePolicy` reads the same evidence
+with the same rule: `max_session_age` and the method requirements are not met,
+and `SessionAssurancePolicy(actions={...}, allow_impersonation=False)` closes
+an action outright. Its `LoggingAuditSink` adds the impersonator to each
+decision line. See the
+[AccessGate integration guide](access-gate-integration.md).
+
+## Returning to the actor's own session
+
+`end_impersonation()` gives the actor their session back as it was: the time
+it started, the claims it was bound to and the methods it had proven.
+Impersonating therefore neither extends the actor's session nor adds to its
+evidence. That session is then verified as on any request. If it is over in
+the meantime (the actor's sessions were revoked, a claim such as their role
+changed), the session is ended and `PermissionError` is raised: the actor
+signs in again.
+
+Signing the actor in with a plain `login(request, actor)` instead is not a
+return. Django starts a new session for a different user, so the actor gets a
+session that begins now, as after any sign-in. Use `end_impersonation()` so
+that impersonating cannot renew a session.
+
+## With a session registry
+
+An impersonated session lives on the actor's record, not on a record of the
+user:
+
+- It takes no place among the user's sessions. It does not count against the
+  user's session limit, and it does not appear in their list.
+- Ending the actor's sessions (`sessions.end_all_sessions(actor)`, the admin,
+  a changed password of the actor) ends the impersonation on its next request.
+- The identifier in evidence and the `sid` in audit events are those of that
+  record. To end one impersonation, end that session of the actor:
+  `SessionSecurityMiddleware.end_session(actor, identifier)` or
+  `guard.end_session(actor_subject, identifier)`.
+- Ending the user's sessions does not end it. It ends by its own time limit.
+- `end_other_sessions()` and `credential_changed()` called from an impersonated
+  request act on the user: they end all of the user's own sessions, since the
+  impersonated one is not among them. Close such views to impersonators with
+  `allow_impersonation=False` unless that is what support should be able to do.
+- The record moves to a new identifier when the impersonation starts and again
+  when it ends, so a copy of the state that was replaced stops working. That
+  matters with sessions held in a signed cookie, where an old cookie would
+  otherwise stay valid.
+
+Without a registry, an impersonated session held in a signed cookie cannot be
+ended early from the server: it ends when its time is up.
+
+## Audit events
+
+| Event | When | Fields |
+| --- | --- | --- |
+| `session.impersonation_started` | `impersonate()` succeeded | `uid` (the user), `actor`, `sid` (first 16 characters of the session identifier), `why` (the reason), `expires_at`, `ip_hash` |
+| `session.impersonation_ended` | `end_impersonation()` ended the impersonation. If the actor's own session is over, a `session.terminated` for the actor follows | the same |
+| `session.impersonation_failed` (a warning, `AUDIT_DENIED`) | Django: the switch did not complete, and the session was ended | the same |
+| `session.terminated` | An impersonated session was terminated, for example with `impersonation_expired` | the usual fields, and `actor` |
+
+The reason is 1 to 200 printable characters. It is stored in the session and
+written to the audit log, so use a ticket number, not a description of the
+customer's problem.
+
+## FastAPI, Starlette, Flask and the engine
+
+The engine does the same with any session mapping. Call it before you store
+the user in the session, so that a refusal changes nothing:
+
+```python
+# FastAPI or Starlette
+from session_armor.adapters.starlette import end_impersonation, impersonate_session
+
+impersonate_session(request, staff_identity, customer_identity, reason="ticket 4711")
+request.session["user_id"] = customer_id
+...
+verdict = end_impersonation(request, customer_identity, staff_identity)
+request.session["user_id"] = staff_id
+
+# Flask
+armor.impersonate(staff_identity, customer_identity, reason="ticket 4711")
+armor.end_impersonation(customer_identity, staff_identity)
+
+# Any framework
+guard.impersonate(session, staff_identity, customer_identity, client, reason="ticket 4711")
+verdict = guard.end_impersonation(session, customer_identity, staff_identity, client)
+```
+
+`end_impersonation` returns the verdict of the actor's own session. When that
+session is over, `verdict.ok` is false and the session mapping has been
+cleared. The engine also ends an impersonation when `sessions_valid_after`
+revokes the actor's sessions: the hook is asked about the actor as well, with
+an identity that carries the actor's subject and no claims, so it must not
+depend on claims. The Django middleware checks the actor's revocation when
+the impersonation ends, and through the registry before that.
+
+With the engine, nothing is written to the session until the actor's session
+has verified and the registry has moved the record, and a failure after that
+leaves the mapping without state, which `require_establish` refuses.
+
+## What it does not do
+
+- It does not decide who may impersonate whom, or whom nobody may impersonate
+  (other staff, administrators). Check that first.
+- It does not tell the user. If your users should know that support looked at
+  their account, send that notice from the view that starts the impersonation.
+- It does not hide anything from the actor. They see what the user sees. Mask
+  what support should not read in your own views, using
+  `sessions.impersonator(request)`.
+- After the state key was rotated and the old key removed from the fallbacks,
+  an impersonation started before the rotation cannot return to the actor's
+  session: the actor signs in again. Keep a retired key as a fallback for as
+  long as a session can last.

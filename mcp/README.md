@@ -121,6 +121,7 @@ the package and passes the recipes' settings through `review_settings`.
 | `behind_a_cdn` | A CDN's one-address client header, read only from the CDN's networks |
 | `sudo_mode_view` | A view that requires a login within the last N seconds |
 | `step_up_by_method` | Recording the authentication methods a session proved and requiring one, with its age, for a view |
+| `impersonate_a_user` | A session used in a user's place: started, limited, kept out of step-up requirements, and returned to the actor |
 | `binding_that_fits_real_users` | A User-Agent binding that survives browser updates, and observing binding changes before enforcing |
 | `sealed_audit_log` | Sealed audit events and a verifier for altered, forged, replayed and missing ones |
 | `access_gate_step_up` | AccessGate authorization with recent, bound session evidence |

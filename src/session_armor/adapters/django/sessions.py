@@ -26,6 +26,7 @@ Pass your subclass as ``middleware`` if ``MIDDLEWARE`` lists one.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
 from typing import Any
 
 from django.http.response import HttpResponseBase
@@ -37,9 +38,12 @@ from .session import SessionSecurityMiddleware
 __all__ = [
     "credential_changed",
     "current_session_identifier",
+    "end_impersonation",
     "end_all_sessions",
     "end_other_sessions",
     "end_session",
+    "impersonate",
+    "impersonator",
     "record_authentication",
     "session_records",
 ]
@@ -143,3 +147,57 @@ def end_all_sessions(user: Any, *, middleware: _Middleware = SessionSecurityMidd
     change. Follow it with ``establish()`` to keep the session that made the change."""
 
     return _instance(middleware).end_all_sessions(user)
+
+
+def impersonate(
+    request: Any,
+    user: Any,
+    *,
+    reason: str,
+    lifetime: int | None = None,
+    middleware: _Middleware = SessionSecurityMiddleware,
+) -> AbstractContextManager[None]:
+    """Turn the signed-in actor's session into a session of ``user`` that names the actor.
+
+    Use it around the code that signs the session in as the user, after your
+    own authorization allowed it::
+
+        with sessions.impersonate(request, customer, reason="ticket 4711"):
+            login(request, customer, backend="django.contrib.auth.backends.ModelBackend")
+
+    Evidence then names the actor (``request.session_assurance.impersonator``)
+    and carries no authentication methods, and the session ends after
+    ``SESSION_ARMOR_IMPERSONATION_LIFETIME`` seconds or the shorter
+    ``lifetime``. See :meth:`SessionSecurityMiddleware.impersonate`.
+    """
+
+    return _instance(middleware).impersonate(request, user, reason=reason, lifetime=lifetime)
+
+
+def end_impersonation(
+    request: Any, actor: Any, *, middleware: _Middleware = SessionSecurityMiddleware
+) -> AbstractContextManager[None]:
+    """Return an impersonated session to the actor it names.
+
+    Use it around the code that signs the session in as the actor again::
+
+        with sessions.end_impersonation(request, actor):
+            login(request, actor, backend="django.contrib.auth.backends.ModelBackend")
+
+    The actor's session comes back as it was. Raises ``PermissionError`` when
+    it is over in the meantime; the session is then ended. See
+    :meth:`SessionSecurityMiddleware.end_impersonation`.
+    """
+
+    return _instance(middleware).end_impersonation(request, actor)
+
+
+def impersonator(request: Any) -> str | None:
+    """The subject of the person using this session in a user's place, or ``None``.
+
+    Read from the evidence the middleware published for this request, so it
+    is ``None`` for a request the middleware did not trust.
+    """
+
+    evidence = getattr(request, "session_assurance", None)
+    return evidence.impersonator if isinstance(evidence, SessionAssurance) else None

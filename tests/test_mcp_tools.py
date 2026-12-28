@@ -366,8 +366,10 @@ def test_the_system_check_reference_covers_exactly_the_registered_checks() -> No
 
 
 def test_the_termination_reason_reference_covers_exactly_the_reasons_in_the_source() -> None:
+    # The adapters, and the module they share with the engine for impersonation.
+    shared = (ROOT / "src" / "session_armor" / "impersonation.py").read_text(encoding="utf-8")
     reasons = set(
-        re.findall(r'(?:return|violation =) "([a-z_]+)"', SOURCE)
+        re.findall(r'(?:return|violation =) "([a-z_]+)"', SOURCE + shared)
         + re.findall(r'GateDecision\.reject\("([a-z_]+)"\)', SOURCE)
     )
     reasons.discard("gate_evaluation_error")

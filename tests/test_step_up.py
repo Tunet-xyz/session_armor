@@ -54,7 +54,9 @@ class TestRequirement:
         [
             None,
             SessionAssurance.unverified("unauthenticated"),
-            SimpleNamespace(trusted=True, established_at=NOW, binding_factors=(), claims_bound=True),
+            SimpleNamespace(
+                trusted=True, established_at=NOW, binding_factors=(), claims_bound=True
+            ),
             {"trusted": True},
             "trusted",
         ],
@@ -133,6 +135,7 @@ class TestRequirement:
             "claims_binding_required",
             "authentication_method_required",
             "recent_authentication_required",
+            "impersonation_not_allowed",
         }
 
     def test_factors_are_frozen_from_any_collection(self) -> None:
@@ -274,7 +277,9 @@ class TestDecorator:
 
         guarded = require_trusted_session(max_age=300, on_fail=on_fail)(view)
 
-        assert guarded(request_with(evidence(established=NOW - 900), method="post")).status_code == 401
+        assert (
+            guarded(request_with(evidence(established=NOW - 900), method="post")).status_code == 401
+        )
         assert seen[0].reason == "recent_login_required" and seen[0].passed is False
         assert guarded(request_with(evidence())).status_code == 200
         assert len(seen) == 1
@@ -405,3 +410,51 @@ def test_the_adapter_imports_while_apps_are_still_loading() -> None:
     )
 
     subprocess.run([sys.executable, "-c", script], check=True, timeout=60)  # noqa: S603
+
+
+# --- impersonated sessions --------------------------------------------------------------------
+
+
+def test_an_impersonated_session_meets_nothing_about_how_the_user_authenticated() -> None:
+    from session_armor.step_up import IMPERSONATION_NOT_ALLOWED, STEP_UP_REASONS
+    from session_armor.testing import trusted_assurance
+
+    impersonated = trusted_assurance("alice", age=5, impersonator="staff-7")
+    assert impersonated.impersonated and impersonated.authentication == ()
+    assert IMPERSONATION_NOT_ALLOWED in STEP_UP_REASONS
+
+    # Nothing asked about the user: an impersonated session is a session.
+    assert StepUpRequirement().check(impersonated).passed
+    assert (
+        StepUpRequirement(binding_factors=frozenset({"ip"}), claims_bound=True)
+        .check(impersonated)
+        .passed
+    )
+    for about_the_user in (
+        StepUpRequirement(max_age=300),
+        StepUpRequirement(authentication_methods=frozenset({"otp"})),
+        StepUpRequirement(max_authentication_age=300),
+    ):
+        assert about_the_user.check(impersonated).reason == IMPERSONATION_NOT_ALLOWED
+
+    # The user's alone, whatever else is asked.
+    assert (
+        StepUpRequirement(allow_impersonation=False).check(impersonated).reason
+        == IMPERSONATION_NOT_ALLOWED
+    )
+    # Judged like any session: recent, but it still proved no method.
+    allowed = StepUpRequirement(max_age=300, allow_impersonation=True)
+    assert allowed.check(impersonated).passed
+    assert (
+        StepUpRequirement(authentication_methods=frozenset({"otp"}), allow_impersonation=True)
+        .check(impersonated)
+        .reason
+        == "authentication_method_required"
+    )
+    # None of this touches the user's own session.
+    own = trusted_assurance("alice", age=5)
+    assert StepUpRequirement(max_age=300, allow_impersonation=False).check(own).passed
+
+    for wrong in (1, "no", 0):
+        with pytest.raises(TypeError, match="allow_impersonation"):
+            StepUpRequirement(allow_impersonation=wrong)  # type: ignore[arg-type]

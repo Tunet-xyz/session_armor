@@ -187,3 +187,56 @@ def test_observed_binding_is_not_bound_evidence_for_access_gate(settings) -> Non
     assert named in {"binding_required", "binding_factor_required"}
     # The application says so explicitly for as long as it observes.
     assert assurance_failure(request, now=1_001.0, require_binding=False) is None
+
+
+@pytest.mark.skipif(
+    not hasattr(access_gate, "impersonator"),
+    reason="the installed AccessGate predates impersonated sessions",
+)
+def test_access_gate_sees_an_impersonated_session_for_what_it_is(settings):
+    from session_armor.adapters.django import sessions
+    from tests.test_session import FakeUser
+
+    settings.SESSION_ARMOR_REQUIRE_ESTABLISH = True
+    signing_in = make_request()
+    with patch(CLOCK, return_value=1_000.0):
+        SessionSecurityMiddleware(ok_response).establish(signing_in)
+    staff = evaluated(now=1_000.0, session=signing_in.session)  # the actor's own, as user-123
+    customer = FakeUser("user-9", "nine@example.com")
+    with (
+        patch(CLOCK, return_value=1_010.0),
+        sessions.impersonate(staff, customer, reason="ticket 4711"),
+    ):
+        staff.user = customer
+    impersonated = make_request(session=staff.session)
+    impersonated.user = customer
+    with patch(CLOCK, return_value=1_020.0):
+        SessionSecurityMiddleware(ok_response)(impersonated)
+
+    def failure(**requirements):
+        return assurance_failure(impersonated, now=1_020.0, subject="user-9", **requirements)
+
+    request = AuthorizationRequest(
+        Subject("user-9"), "records.read", context=default_context_resolver(impersonated)
+    )
+    assert access_gate.impersonator(request) == "user-123"
+    # A session of the user, for ordinary actions.
+    assert failure() is None
+    # Ten seconds old, and still not a recent sign-in of the user.
+    assert failure(max_session_age=600) == "impersonation_not_allowed"
+    assert failure(required_authentication_methods={"otp"}) == "impersonation_not_allowed"
+    assert failure(allow_impersonation=False) == "impersonation_not_allowed"
+    assert failure(max_session_age=600, allow_impersonation=True) is None
+    # The actor's own evidence names nobody.
+    again = make_request()
+    with patch(CLOCK, return_value=1_000.0):
+        SessionSecurityMiddleware(ok_response).establish(again)
+    own = evaluated(now=1_000.0, session=again.session)
+    assert (
+        access_gate.impersonator(
+            AuthorizationRequest(
+                Subject("user-123"), "records.read", context=default_context_resolver(own)
+            )
+        )
+        is None
+    )

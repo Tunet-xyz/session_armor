@@ -367,7 +367,10 @@ with the reason `session_ended`. When ending several sessions fails part of the
 way, the event counts the sessions that were ended before the failure.
 
 Recording an authentication method writes `session.authentication_recorded`;
-see [Step-up authentication](step-up.md#state-and-audit).
+see [Step-up authentication](step-up.md#state-and-audit). A session used in a
+user's place lives on the record of the person using it and writes
+`session.impersonation_started` and `session.impersonation_ended`; see
+[Impersonation](impersonation.md#with-a-session-registry).
 
 ## Network binding
 

@@ -24,8 +24,11 @@ AUTHENTICATION_METHOD_REQUIRED = "authentication_method_required"
 #: The authentication the action requires was proven too long ago.
 RECENT_AUTHENTICATION_REQUIRED = "recent_authentication_required"
 
+#: The session is impersonated, and the action is not open to an impersonator.
+IMPERSONATION_NOT_ALLOWED = "impersonation_not_allowed"
 STEP_UP_REASONS = frozenset(
     {
+        IMPERSONATION_NOT_ALLOWED,
         TRUSTED_SESSION_REQUIRED,
         RECENT_LOGIN_REQUIRED,
         BINDING_FACTOR_REQUIRED,
@@ -56,6 +59,14 @@ class StepUpRequirement:
     ``record_authentication``. ``max_authentication_age`` is the longest time,
     in seconds, since each of those was proven; with no methods named, since
     any method was. A session with nothing recorded meets neither.
+
+    ``allow_impersonation`` decides about an impersonated session, one that
+    someone else is using in the user's place. By default (``None``) such a
+    session meets no requirement about how or when the user authenticated
+    (``max_age``, ``authentication_methods``, ``max_authentication_age``): the
+    user did not. ``False`` refuses it whatever else is asked, for actions
+    that are the user's alone, such as changing a password. ``True`` judges
+    it like any session, so one just started meets ``max_age``.
     """
 
     max_age: float | None = None
@@ -64,8 +75,13 @@ class StepUpRequirement:
     clock_skew: float = 60.0
     authentication_methods: frozenset[str] = frozenset()
     max_authentication_age: float | None = None
+    allow_impersonation: bool | None = None
 
     def __post_init__(self) -> None:
+        if self.allow_impersonation is not None and not isinstance(
+            self.allow_impersonation, bool
+        ):
+            raise TypeError("allow_impersonation must be True, False or None.")
         for name in ("max_age", "max_authentication_age"):
             value = getattr(self, name)
             if value is None:
@@ -100,6 +116,14 @@ class StepUpRequirement:
         # truthy ``trusted`` attribute is not a verified session.
         if not isinstance(assurance, SessionAssurance) or not assurance.trusted:
             return GateDecision.reject(TRUSTED_SESSION_REQUIRED)
+        if assurance.impersonated and self.allow_impersonation is not True:
+            about_the_user = (
+                self.max_age is not None
+                or self.max_authentication_age is not None
+                or bool(self.authentication_methods)
+            )
+            if self.allow_impersonation is False or about_the_user:
+                return GateDecision.reject(IMPERSONATION_NOT_ALLOWED)
         current = time.time() if now is None else now
         timed = self.max_age is not None or self.max_authentication_age is not None
         if timed and (

@@ -334,6 +334,28 @@ def ended_entry(
     return entry
 
 
+def impersonation_entry(
+    event: str,
+    subject: str,
+    session_identifier: str,
+    actor: str,
+    reason: str,
+    expires_at: float,
+    ip_hash: str | None,
+) -> dict[str, object]:
+    """An impersonation audit event, the same from the engine and from Django."""
+
+    return {
+        "event": event,
+        "uid": sanitize_for_log(subject, max_length=500) or None,
+        "actor": sanitize_for_log(actor, max_length=500) or None,
+        "sid": session_identifier[:16],
+        "why": sanitize_for_log(reason, max_length=200),
+        "expires_at": int(expires_at),
+        "ip_hash": ip_hash,
+    }
+
+
 def validate_proxy_secret(
     header: object, secrets: object, client_ip_header: str | None
 ) -> tuple[str | None, tuple[bytes, ...]]:

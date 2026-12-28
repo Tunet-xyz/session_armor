@@ -33,13 +33,15 @@ from .._primitives import path_is_exempt
 from ..assurance import SessionAssurance
 from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
-from ..guard import ClientContext, SessionGuard, SessionIdentity
+from ..guard import ClientContext, SessionGuard, SessionIdentity, SessionVerdict
 from ..step_up import TRUSTED_SESSION_REQUIRED, StepUpRequirement
 
 __all__ = [
     "SessionArmorMiddleware",
     "client_context",
+    "end_impersonation",
     "establish_session",
+    "impersonate_session",
     "require_trusted_session",
     "sign_out_session",
 ]
@@ -297,6 +299,61 @@ def establish_session(
     )
 
 
+def impersonate_session(
+    connection: HTTPConnection,
+    actor: SessionIdentity,
+    target: SessionIdentity,
+    *,
+    reason: str,
+    lifetime: int | None = None,
+) -> None:
+    """Turn the actor's session into a session of ``target`` that names the actor.
+
+    Call it after your own authorization allowed it and before you store the
+    user in the session, so that a refusal changes nothing::
+
+        impersonate_session(request, staff, customer, reason="ticket 4711")
+        request.session["user_id"] = customer_id
+
+    Evidence then names the actor (``request.state.session_assurance.impersonator``)
+    from the next request and carries no authentication methods, and the
+    session ends after ``impersonation_lifetime`` seconds or the shorter
+    ``lifetime``. See :meth:`session_armor.SessionGuard.impersonate`.
+    """
+
+    middleware = _middleware(connection)
+    if "session" not in connection.scope:
+        raise SessionConfigurationError("impersonate_session needs a session middleware.")
+    middleware.guard.impersonate(
+        connection.scope["session"],
+        actor,
+        target,
+        middleware.context(connection),
+        reason=reason,
+        lifetime=lifetime,
+        now=time.time(),
+    )
+
+
+def end_impersonation(
+    connection: HTTPConnection, target: SessionIdentity, actor: SessionIdentity
+) -> SessionVerdict:
+    """Return an impersonated session to the actor it names.
+
+    Call it before you store the actor in the session again. The verdict is
+    of the actor's own session, which comes back as it was; when it is over
+    in the meantime the session is cleared and ``verdict.ok`` is false. See
+    :meth:`session_armor.SessionGuard.end_impersonation`.
+    """
+
+    middleware = _middleware(connection)
+    if "session" not in connection.scope:
+        raise SessionConfigurationError("end_impersonation needs a session middleware.")
+    return middleware.guard.end_impersonation(
+        connection.scope["session"], target, actor, middleware.context(connection), now=time.time()
+    )
+
+
 def record_authentication(
     connection: HTTPConnection, identity: SessionIdentity, methods: Iterable[str]
 ) -> None:
@@ -351,6 +408,7 @@ def require_trusted_session(
     claims_bound: bool = False,
     authentication_methods: Iterable[str] = (),
     max_authentication_age: float | None = None,
+    allow_impersonation: bool | None = None,
 ) -> Callable[[HTTPConnection], Awaitable[SessionAssurance]]:
     """Return a FastAPI dependency that admits only a session verified on this request.
 
@@ -368,6 +426,12 @@ def require_trusted_session(
     the detail is then ``authentication_method_required`` or
     ``recent_authentication_required``, which the user clears by proving the
     method again, without signing out.
+
+    An impersonated session (:func:`impersonate_session`) meets none of
+    ``max_age``, ``authentication_methods`` and ``max_authentication_age``;
+    ``allow_impersonation=False`` refuses it whatever else is asked, and
+    ``True`` judges it like any session. The detail is then
+    ``impersonation_not_allowed``.
     """
 
     requirement = StepUpRequirement(
@@ -377,6 +441,7 @@ def require_trusted_session(
         # Validated here: frozenset("otp") would require the letters o, t and p.
         authentication_methods=frozenset(method_names(authentication_methods)),
         max_authentication_age=max_authentication_age,
+        allow_impersonation=allow_impersonation,
     )
 
     async def dependency(request: HTTPConnection) -> SessionAssurance:

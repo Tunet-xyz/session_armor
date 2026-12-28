@@ -273,6 +273,14 @@ request_evidence = verdict.assurance
 `session_evaluation_error`, not an accepted request. Only a
 `SessionConfigurationError` propagates.
 
+## Impersonation
+
+`impersonate_session()` and `end_impersonation()` (Starlette and FastAPI),
+`FlaskSessionArmor.impersonate()` and `.end_impersonation()`, and
+`SessionGuard.impersonate()` let support staff use a session in a user's
+place, marked and limited in time. `require_trusted_session` takes
+`allow_impersonation` in both adapters. See [Impersonation](impersonation.md).
+
 ## With AccessGate
 
 AccessGate's FastAPI and Flask adapters read the evidence from the same place
