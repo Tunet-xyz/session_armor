@@ -241,6 +241,8 @@ when `get_sessions_valid_after()` revokes the user's or the actor's sessions.
 | `session.impersonation_ended` | `end_impersonation()` ended the impersonation, or (Django) the view signed out or signed someone in, which dropped the session. If the actor's own session is over, a `session.terminated` for the actor follows | the same |
 | `session.impersonation_failed` (a warning, `AUDIT_DENIED`) | Django: the switch did not complete, and the session was ended | the same |
 | `session.terminated` | An impersonated session was terminated, for example with `impersonation_expired` | the usual fields, and `actor` |
+| `request.completed`, `request.failed` (Django's `AuditMiddleware`) | A request was made through an impersonated session | the usual fields, and `actor`. It is reserved evidence on these events: a hook that sets or changes it fails the event |
+| `session.ended` | The user's sessions were ended and impersonations of the user with them | the usual fields, and `impersonations`, how many |
 
 The reason is 1 to 200 printable characters. It is stored in the session and
 written to the audit log, so use a ticket number, not a description of the

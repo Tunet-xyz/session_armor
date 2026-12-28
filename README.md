@@ -553,6 +553,12 @@ fails with `AuditEmissionError`.
 carry secrets (invitation tokens, one-time codes), override
 `get_audit_path(request)` to return a redacted path instead.
 
+A request made through an [impersonated session](https://github.com/Tunet-xyz/session_armor/blob/main/docs/impersonation.md)
+carries `actor`, the subject of the person using it, next to the user's
+`uid`. It is reserved evidence on those events: a hook cannot set or change
+it. On every other request `actor` is not written and stays a field name of
+your own.
+
 Events go to the `security.audit` logger: 5xx at `ERROR`, 401/403 at
 `WARNING`, other 4xx at `INFO`, and everything else at `DEBUG`. Configure that
 logger in `LOGGING` (or override `get_log_level()`); under Django's default

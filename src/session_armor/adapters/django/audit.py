@@ -14,6 +14,7 @@ from enum import Enum
 
 from django.http.response import HttpResponseBase
 
+from ...assurance import SessionAssurance
 from ...audit_integrity import SEAL_FIELDS
 from ...exceptions import AuditEmissionError, SessionConfigurationError
 from .utils import (
@@ -205,6 +206,12 @@ class AuditMiddleware:
         # writes them, after every hook has run. With it off they stay ordinary
         # field names, as they were before sealing existed.
         reserved = _RESERVED if sealer is None else _RESERVED | SEAL_FIELDS
+        # A request made through an impersonated session names who made it.
+        # The field is evidence then, and only then: without impersonation
+        # ``actor`` stays an ordinary field name, as it always was.
+        actor = self._impersonator(request)
+        if actor is not None:
+            reserved = reserved | {"actor"}
         identity = self.get_user_identity(request)
         extra = self.get_extra_fields(request, response)
         for label, fields in (("identity", identity), ("extra", extra)):
@@ -225,6 +232,7 @@ class AuditMiddleware:
             "event": event,
             "rid": request_id,
             **identity,
+            **({} if actor is None else {"actor": actor}),
             "method": getattr(request, "method", ""),
             "path": path,
             "status": status,
@@ -279,13 +287,23 @@ class AuditMiddleware:
             # Never slice structured output: keep the reserved evidence and the
             # actor, and mark the line as reduced.
             reduced = {
-                key: value for key, value in prepared.items() if key in _RESERVED or key in identity
+                key: value for key, value in prepared.items() if key in reserved or key in identity
             }
             message = self._render(sealed({**reduced, "truncated": True}))
             if len(message) > _MAX_MESSAGE_LENGTH:
                 raise AuditEmissionError("audit entry exceeds the maximum message length.")
         prefix = "AUDIT_DENIED" if status in (401, 403) else "AUDIT"
         self._logger.log(level, "%s %s", prefix, message)
+
+    @staticmethod
+    def _impersonator(request) -> str | None:
+        """The actor of the request's impersonated session, from SessionArmor's
+        own verified evidence, or ``None``."""
+
+        # Evidence names an impersonator only from state that verified.
+        evidence = getattr(request, "session_assurance", None)
+        actor = evidence.impersonator if isinstance(evidence, SessionAssurance) else None
+        return actor if isinstance(actor, str) and actor else None
 
     def _render(self, entry: Mapping[str, object]) -> str:
         message = self.format_entry(entry)

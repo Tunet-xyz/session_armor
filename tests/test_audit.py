@@ -279,3 +279,72 @@ class TestAuditMiddleware:
         with caplog.at_level(logging.INFO, logger="security.audit"):
             with pytest.raises(AuditEmissionError):  # still fails closed when dropped
                 Broken(ok_response)(make_request())
+
+
+# --- found in review: a request through an impersonated session names its actor ---------------
+
+
+def _impersonated(request, actor="staff-7"):
+    from session_armor import SessionAssurance
+    from session_armor.assurance import AssuranceStatus
+
+    request.session_assurance = SessionAssurance(
+        status=AssuranceStatus.TRUSTED,
+        reason="verified",
+        subject_identifier="42",
+        session_identifier="s" * 64,
+        established_at=1_000.0,
+        last_activity_at=1_000.0,
+        verified_at=1_000.0,
+        impersonator=actor,
+        impersonation_expires_at=1_900.0,
+    )
+    return request
+
+
+def _line(caplog) -> dict:
+    return json.loads(caplog.records[-1].message.split(" ", 1)[1])
+
+
+def test_a_request_through_an_impersonated_session_names_the_actor(caplog):
+    with caplog.at_level(logging.DEBUG, logger="security.audit"):
+        AuditMiddleware(ok_response)(make_request())
+        assert "actor" not in _line(caplog)
+        AuditMiddleware(ok_response)(_impersonated(make_request()))
+    assert _line(caplog)["actor"] == "staff-7"
+    assert _line(caplog)["event"] == "request.completed"
+
+
+def test_a_failed_request_names_the_actor_too(caplog):
+    def failing(_request):
+        raise RuntimeError("boom")
+
+    with caplog.at_level(logging.DEBUG, logger="security.audit"), pytest.raises(RuntimeError):
+        AuditMiddleware(failing)(_impersonated(make_request()))
+    assert (_line(caplog)["event"], _line(caplog)["actor"]) == ("request.failed", "staff-7")
+
+
+def test_the_actor_is_evidence_a_hook_cannot_set_or_change(caplog):
+    class Extra(AuditMiddleware):
+        def get_extra_fields(self, request, response):
+            return {"actor": "someone else"}
+
+    class Edits(AuditMiddleware):
+        def before_log(self, request, response, entry):
+            return {**entry, "actor": "someone else"}
+
+    with caplog.at_level(logging.DEBUG, logger="security.audit"):
+        # Without impersonation the name is the application's own, as before.
+        Extra(ok_response)(make_request())
+        assert _line(caplog)["actor"] == "someone else"
+        for audit in (Extra, Edits):
+            with pytest.raises(AuditEmissionError):
+                audit(ok_response)(_impersonated(make_request()))
+
+
+def test_evidence_that_is_not_sessionarmors_names_no_actor(caplog):
+    request = make_request()
+    request.session_assurance = type("Forged", (), {"impersonator": "staff-7"})()
+    with caplog.at_level(logging.DEBUG, logger="security.audit"):
+        AuditMiddleware(ok_response)(request)
+    assert "actor" not in _line(caplog)
