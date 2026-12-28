@@ -64,6 +64,23 @@ def _nist_aal() -> int | None:
     return value
 
 
+def _hidden_in_error_reports(header: str) -> bool:
+    """Whether Django's error reports replace this request header's value.
+
+    True as well when the project's reporter filter cannot be asked: a filter
+    of the project's own has rules this check does not know.
+    """
+
+    from django.utils.module_loading import import_string
+
+    try:
+        # Read from the setting: Django caches the filter it built first.
+        hidden = import_string(settings.DEFAULT_EXCEPTION_REPORTER_FILTER).hidden_settings
+        return bool(hidden.search("HTTP_" + header.upper().replace("-", "_")))
+    except Exception:
+        return True
+
+
 def _nist_warnings(aal: int) -> list[CheckMessage]:
     """Where the deployment is outside NIST SP 800-63B-4 for ``aal``."""
 
@@ -551,21 +568,43 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
             )
         )
     if (
-        client_ip_header is not None
+        (client_ip_header is not None or proxy_depth > 0)
         and proxy_secret_header is None
         and any(not network.is_private for network in proxy_networks)
     ):
+        believed = (
+            "SESSION_ARMOR_CLIENT_IP_HEADER"
+            if client_ip_header is not None
+            else "X-Forwarded-For (SESSION_ARMOR_TRUSTED_PROXY_DEPTH)"
+        )
         messages.append(
             Warning(
-                "SESSION_ARMOR_CLIENT_IP_HEADER is believed from every address in "
+                f"{believed} is believed from every address in "
                 "SESSION_ARMOR_TRUSTED_PROXY_CIDRS, and those include public addresses. "
-                "A CDN's addresses are shared by its other customers, so a connection "
-                "from one does not show that the request came through your configuration.",
-                hint="Have the CDN add a secret header to the requests it sends to the "
+                "A CDN's or a cloud load balancer's addresses are shared by its other "
+                "customers, so a connection from one does not show that the request came "
+                "through your configuration. The address is used for IP binding and in "
+                "audit records.",
+                hint="Have the proxy add a secret header to the requests it sends to the "
                 "origin and set SESSION_ARMOR_PROXY_SECRET_HEADER and "
-                "SESSION_ARMOR_PROXY_SECRETS, or silence this check if the server "
-                "verifies the CDN another way, such as mutual TLS.",
+                "SESSION_ARMOR_PROXY_SECRETS, or silence this check if the addresses are "
+                "yours alone or the server verifies the proxy another way, such as "
+                "mutual TLS.",
                 id="session_armor.W020",
+            )
+        )
+    if proxy_secret_header is not None and not _hidden_in_error_reports(proxy_secret_header):
+        messages.append(
+            Warning(
+                f"SESSION_ARMOR_PROXY_SECRET_HEADER is {proxy_secret_header!r}, a name "
+                "Django's error reports do not hide: the debug page and the error emails "
+                "sent to ADMINS show request headers, and hide only those whose names "
+                "hold API, AUTH, TOKEN, KEY, SECRET, PASS or SIGNATURE.",
+                hint="Use a header name that holds one of those words, such as "
+                "X-Origin-Secret, or set DEFAULT_EXCEPTION_REPORTER_FILTER to a filter "
+                "that hides this header. Check what your error tracker and your access "
+                "logs record as well: they have rules of their own.",
+                id="session_armor.W025",
             )
         )
     if not binding_required:

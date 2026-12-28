@@ -309,6 +309,9 @@ def validate_proxy_secret(
     that one can be replaced without a gap.
     """
 
+    if secrets is None or secrets == "":
+        # What an unset environment variable usually becomes.
+        secrets = ()
     if isinstance(secrets, str | bytes) or not isinstance(secrets, Sequence):
         raise ValueError("secrets must be a sequence of strings.")
     if header is None:

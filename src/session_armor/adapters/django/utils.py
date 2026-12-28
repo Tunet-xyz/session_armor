@@ -168,7 +168,7 @@ def _client_ip_header() -> str | None:
 def _proxy_secret() -> tuple[str | None, tuple[bytes, ...]]:
     header = getattr(settings, "SESSION_ARMOR_PROXY_SECRET_HEADER", None)
     secrets = getattr(settings, "SESSION_ARMOR_PROXY_SECRETS", ())
-    if header is None and secrets in ((), []):
+    if header is None and secrets in ((), [], None, ""):
         return None, ()
     try:
         return validate_proxy_secret(header, secrets, _client_ip_header())

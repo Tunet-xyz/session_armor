@@ -471,10 +471,23 @@ refused. The same check applies to a forwarded chain read with
   the client-address header, and the server must still leave the connecting
   address alone.
 
+- **Give the header a name that error reports hide.** Django's debug page and
+  the error emails it sends to `ADMINS` list the request's headers, and
+  replace the value only of those whose names hold `API`, `AUTH`, `TOKEN`,
+  `KEY`, `SECRET`, `PASS` or `SIGNATURE`. `X-Origin-Secret` is hidden;
+  `X-Origin-Verify` would be shown in clear. `manage.py check --deploy` warns
+  with `session_armor.W025` for a name that is not hidden. Your error tracker
+  and your access logs have rules of their own: check them too.
+- **Leaving the secrets unset is not a mistake by itself.**
+  `SESSION_ARMOR_PROXY_SECRETS` of `None` or `""`, which is what an unset
+  environment variable usually becomes, counts as not set. With the header
+  named and no secret, the configuration is refused.
+
 Without a secret, `manage.py check --deploy` warns with `session_armor.W020`
-when the header is set and a listed network is public. Silence it
-(`SILENCED_SYSTEM_CHECKS`) if your server verifies the CDN another way, such
-as mutual TLS.
+when a listed network is public and a client address is believed from it,
+whether from the header or from `X-Forwarded-For` with a proxy depth. Silence
+it (`SILENCED_SYSTEM_CHECKS`) if the addresses are yours alone, or your server
+verifies the proxy another way, such as mutual TLS.
 
 `X-Forwarded-For` and `Forwarded` are refused as the header's name: they hold
 a chain that the client can extend, and are read by counting hops

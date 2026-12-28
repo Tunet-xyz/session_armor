@@ -222,7 +222,8 @@ arrives.
 | `session_armor.W017` | `SESSION_ARMOR_REQUIRE_BINDING` is `False` |
 | `session_armor.W018` | `SESSION_ARMOR_REGISTRY` is the in-memory registry, which worker processes do not share |
 | `session_armor.W019` | `SESSION_ARMOR_BINDING_ENFORCEMENT` is `"observe"`: a binding change is audited and the session is not ended |
-| `session_armor.W020` | `SESSION_ARMOR_CLIENT_IP_HEADER` is believed from public networks and no `SESSION_ARMOR_PROXY_SECRET_HEADER` is set |
+| `session_armor.W020` | `SESSION_ARMOR_CLIENT_IP_HEADER`, or `X-Forwarded-For` with a proxy depth, is believed from public networks and no `SESSION_ARMOR_PROXY_SECRET_HEADER` is set |
+| `session_armor.W025` | `SESSION_ARMOR_PROXY_SECRET_HEADER` has a name that Django's error reports do not hide |
 | `session_armor.E006` | `SESSION_ARMOR_REGISTRY` is the database registry, but its app is not in `INSTALLED_APPS` |
 | `session_armor.E007` | `SESSION_ARMOR_NIST_AAL` is not `1`, `2`, `3` or `None` |
 | `session_armor.W021` to `W024` | Only with `SESSION_ARMOR_NIST_AAL` set: a timeout over the level's limit, a session cookie without the `__Host-` prefix, a cookie that outlives the session, session data held in the cookie ([NIST SP 800-63B-4](https://github.com/Tunet-xyz/session_armor/blob/main/docs/nist-800-63b.md)) |

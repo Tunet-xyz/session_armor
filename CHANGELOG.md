@@ -104,8 +104,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client address, for a client-address header and for a forwarded chain.
   Values are compared in constant time, several are accepted for rotation,
   and `ClientContext` gains `proxy_secret`. `check --deploy` warns with the
-  new `session_armor.W020` when a client-address header is believed from
-  public networks without a secret.
+  new `session_armor.W020` when a client address, from a header or from a
+  forwarded chain, is believed from public networks without a secret, and
+  with `session_armor.W025` when the secret's header has a name that Django's
+  error reports would show in clear. Secrets of `None` or `""` count as not
+  set.
+- `repr(SessionArmorConfig)` no longer shows `state_key`,
+  `state_key_fallbacks`, `audit_pepper` or `audit_signing_key`.
 - `SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"` (`binding_enforcement`)
   keeps a session whose client changed, writes a `session.binding_changed`
   audit event, re-binds the session and calls `on_binding_change` (a method of

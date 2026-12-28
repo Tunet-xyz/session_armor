@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 
 import pytest
 from django.test import RequestFactory, override_settings
+from django.views.debug import SafeExceptionReporterFilter
 
 from session_armor import (
     ClientContext,
@@ -17,6 +19,7 @@ from session_armor import (
 from session_armor._primitives import proxy_is_proved, validate_proxy_secret
 from session_armor.adapters.django import checks as armor_checks
 from session_armor.adapters.django.utils import get_client_ip
+from tests.test_checks import HARDENED, deployment
 
 KEY = "k" * 32
 NOW = 1_000_000.0
@@ -27,6 +30,14 @@ NETWORKS = tuple(ipaddress.ip_network(value) for value in CDN)
 SECRET = "origin-" + "s" * 40
 OLD_SECRET = "origin-" + "o" * 40
 HEADER = "X-Origin-Auth"
+
+
+class HidesVerify(SafeExceptionReporterFilter):
+    hidden_settings = re.compile("VERIFY|SECRET", re.IGNORECASE)
+
+
+class NoPattern:
+    """A filter of the project's own, with rules this package cannot read."""
 
 
 def digests(*secrets: str) -> tuple[bytes, ...]:
@@ -297,8 +308,6 @@ def test_django_reports_an_unusable_configuration_at_startup_and_on_a_request(
 def test_the_deploy_check_asks_for_a_secret_when_a_header_is_believed_from_public_addresses() -> (
     None
 ):
-    from tests.test_checks import deployment
-
     header = {"SESSION_ARMOR_CLIENT_IP_HEADER": "CF-Connecting-IP"}
     public = {**header, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS": ["10.0.0.0/8", "173.245.48.0/20"]}
     secret = {"SESSION_ARMOR_PROXY_SECRET_HEADER": HEADER, "SESSION_ARMOR_PROXY_SECRETS": [SECRET]}
@@ -308,12 +317,109 @@ def test_the_deploy_check_asks_for_a_secret_when_a_header_is_believed_from_publi
     # Your own load balancer on a private network shares its addresses with nobody.
     private = {**header, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS": ["10.0.0.0/8", "fd00::/16"]}
     assert "session_armor.W020" not in deployment(**private)
-    # A chain read by depth is not this warning's subject.
+    # A forwarded chain is believed from the same addresses, so it is asked the same.
     chain = {
         "SESSION_ARMOR_TRUSTED_PROXY_DEPTH": 1,
         "SESSION_ARMOR_TRUSTED_PROXY_CIDRS": ["173.245.48.0/20"],
     }
-    assert "session_armor.W020" not in deployment(**chain)
+    assert "session_armor.W020" in deployment(**chain)
+    assert "session_armor.W020" not in deployment(**chain, **secret)
+    private_chain = {**chain, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS": ["10.0.0.0/8"]}
+    assert "session_armor.W020" not in deployment(**private_chain)
+    # The address is in audit records too, so the warning does not depend on IP binding.
+    assert "session_armor.W020" in deployment(**public, SESSION_ARMOR_BIND_IP=False)
+    with override_settings(**{**HARDENED, **chain}):
+        (warning,) = [w for w in armor_checks.check_deployment() if w.id == "session_armor.W020"]
+    assert warning.msg.startswith("X-Forwarded-For (SESSION_ARMOR_TRUSTED_PROXY_DEPTH)")
+
+
+@pytest.mark.parametrize(
+    ("header", "hidden"),
+    [
+        ("X-Origin-Auth", True),
+        ("X-Origin-Secret", True),
+        ("X-CDN-Token", True),
+        ("x-edge-key", True),
+        ("X-Origin-Verify", False),
+        ("X-From-CDN", False),
+        ("Fastly-Client", False),
+    ],
+)
+def test_the_deploy_check_names_a_header_that_error_reports_would_show(
+    header: str, hidden: bool
+) -> None:
+    import sys
+
+    from django.views.debug import ExceptionReporter
+
+    settings = {
+        "SESSION_ARMOR_CLIENT_IP_HEADER": "CF-Connecting-IP",
+        "SESSION_ARMOR_TRUSTED_PROXY_CIDRS": list(CDN),
+        "SESSION_ARMOR_PROXY_SECRET_HEADER": header,
+        "SESSION_ARMOR_PROXY_SECRETS": [SECRET],
+    }
+
+    assert ("session_armor.W025" in deployment(**settings)) is not hidden
+
+    # The warning says what Django's own error report does with the header.
+    meta = "HTTP_" + header.upper().replace("-", "_")
+    request = RequestFactory().get("/", REMOTE_ADDR=EDGE, **{meta: SECRET})
+    try:
+        raise RuntimeError("a view failed")
+    except RuntimeError:
+        report = ExceptionReporter(request, *sys.exc_info()).get_traceback_text()
+    assert (SECRET not in report) is hidden
+
+
+def test_a_reporter_filter_of_the_projects_own_is_not_second_guessed() -> None:
+    settings = {
+        "SESSION_ARMOR_CLIENT_IP_HEADER": "CF-Connecting-IP",
+        "SESSION_ARMOR_TRUSTED_PROXY_CIDRS": list(CDN),
+        "SESSION_ARMOR_PROXY_SECRET_HEADER": "X-Origin-Verify",
+        "SESSION_ARMOR_PROXY_SECRETS": [SECRET],
+    }
+
+    assert "session_armor.W025" in deployment(**settings)
+    for own in ("tests.test_proxy_secret.HidesVerify", "tests.test_proxy_secret.NoPattern"):
+        assert "session_armor.W025" not in deployment(
+            **settings, DEFAULT_EXCEPTION_REPORTER_FILTER=own
+        )
+    # Without the header there is nothing to hide.
+    assert "session_armor.W025" not in deployment()
+
+
+def test_secrets_left_unset_by_the_environment_count_as_not_set() -> None:
+    for unset in (None, "", (), []):
+        assert validate_proxy_secret(None, unset, None) == (None, ())
+        assert SessionArmorConfig(state_key=KEY, proxy_secrets=unset).proxy_secrets == ()  # type: ignore[arg-type]
+        with override_settings(SESSION_ARMOR_PROXY_SECRETS=unset):
+            assert get_client_ip(django_request("203.0.113.9")) == "203.0.113.9"
+        # A header with no secret is still a mistake, never a check that is switched off.
+        with pytest.raises(ValueError, match="no secret"):
+            validate_proxy_secret(HEADER, unset, None)
+        with pytest.raises(SessionConfigurationError):
+            SessionArmorConfig(
+                state_key=KEY,
+                trusted_proxy_cidrs=CDN,
+                client_ip_header="CF-Connecting-IP",
+                proxy_secret_header=HEADER,
+                proxy_secrets=unset,  # type: ignore[arg-type]
+            )
+
+
+def test_no_key_is_in_the_configurations_repr() -> None:
+    config = SessionArmorConfig(
+        state_key="state-" + "a" * 40,
+        state_key_fallbacks=("retired-" + "b" * 40,),
+        audit_pepper="pepper-" + "c" * 40,
+        audit_signing_key="signing-" + "d" * 40,
+    )
+
+    text = repr(config)
+
+    for key in ("state-", "retired-", "pepper-", "signing-"):
+        assert key not in text
+    assert "absolute_timeout=28800" in text
 
 
 # --- Starlette and Flask ---------------------------------------------------------------------

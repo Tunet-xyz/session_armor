@@ -61,7 +61,7 @@
           "cannotUse": ["private source code", "production sessions", "raw personal data", "unapproved security policy changes"]
         },
         "djangoApp": "session_armor.adapters.django (optional; registers the system checks)",
-        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.E007", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019", "session_armor.W020", "session_armor.W021", "session_armor.W022", "session_armor.W023", "session_armor.W024"],
+        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.E007", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019", "session_armor.W020", "session_armor.W021", "session_armor.W022", "session_armor.W023", "session_armor.W024", "session_armor.W025"],
         "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "session_ended", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"],
         "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"],
         "viewDecorators": ["session_armor.adapters.django.require_trusted_session"],
@@ -696,8 +696,13 @@
           },
           "session_armor.W020": {
             "level": "warning (deploy)",
-            "meaning": "SESSION_ARMOR_CLIENT_IP_HEADER is set, a trusted network is public and no SESSION_ARMOR_PROXY_SECRET_HEADER is set: a CDN's addresses are shared by its other customers, so the address alone does not show the request came through the user's configuration.",
-            "fix": "Have the CDN add a secret header to origin requests and set SESSION_ARMOR_PROXY_SECRET_HEADER and SESSION_ARMOR_PROXY_SECRETS (recipe behind_a_cdn), or silence the check when the server verifies the CDN with mutual TLS."
+            "meaning": "A client address is believed from a public trusted network (SESSION_ARMOR_CLIENT_IP_HEADER, or X-Forwarded-For with SESSION_ARMOR_TRUSTED_PROXY_DEPTH) and no SESSION_ARMOR_PROXY_SECRET_HEADER is set: a CDN's or cloud load balancer's addresses are shared by its other customers, so the address alone does not show the request came through the user's configuration.",
+            "fix": "Have the proxy add a secret header to origin requests and set SESSION_ARMOR_PROXY_SECRET_HEADER and SESSION_ARMOR_PROXY_SECRETS (recipe behind_a_cdn), or silence the check when the addresses are the user's alone or the server verifies the proxy with mutual TLS."
+          },
+          "session_armor.W025": {
+            "level": "warning (deploy)",
+            "meaning": "SESSION_ARMOR_PROXY_SECRET_HEADER has a name Django's error reports do not hide: the debug page and error emails show request headers and replace only values whose header names hold API, AUTH, TOKEN, KEY, SECRET, PASS or SIGNATURE.",
+            "fix": "Use a header name that holds one of those words, such as X-Origin-Secret, or a DEFAULT_EXCEPTION_REPORTER_FILTER that hides the header; check the error tracker and access logs too."
           },
           "session_armor.W019": {
             "level": "warning (deploy)",

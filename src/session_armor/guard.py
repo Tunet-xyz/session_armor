@@ -120,8 +120,8 @@ class SessionArmorConfig:
     session registry.
     """
 
-    state_key: bytes | str
-    state_key_fallbacks: Sequence[bytes | str] = ()
+    state_key: bytes | str = field(repr=False)
+    state_key_fallbacks: Sequence[bytes | str] = field(default=(), repr=False)
     absolute_timeout: int = 28_800
     idle_timeout: int = 1_800
     clock_skew: int = 60
@@ -140,8 +140,8 @@ class SessionArmorConfig:
     client_ip_header: str | None = None
     proxy_secret_header: str | None = None
     proxy_secrets: Sequence[str] = field(default=(), repr=False)
-    audit_pepper: bytes | str | None = None
-    audit_signing_key: bytes | str | None = None
+    audit_pepper: bytes | str | None = field(default=None, repr=False)
+    audit_signing_key: bytes | str | None = field(default=None, repr=False)
     audit_logger_name: str = "security.audit"
     max_sessions: int | None = None
     session_limit_action: str = LIMIT_EVICT_OLDEST
@@ -218,7 +218,7 @@ class SessionArmorConfig:
                 "proxy_secret_header is used with trusted_proxy_depth or client_ip_header."
             )
         object.__setattr__(self, "trusted_proxy_cidrs", tuple(cidrs))
-        object.__setattr__(self, "proxy_secrets", tuple(self.proxy_secrets))
+        object.__setattr__(self, "proxy_secrets", tuple(self.proxy_secrets or ()))
         if self.audit_pepper is not None:
             _secret_bytes(self.audit_pepper, "audit_pepper")
         if self.audit_signing_key is not None:
