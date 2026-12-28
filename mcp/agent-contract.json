@@ -534,7 +534,7 @@
             "default": null,
             "type": "integer, 1 to 1000, or None",
             "effect": "The most live sessions one user may have. Needs SESSION_ARMOR_REGISTRY.",
-            "guidance": "Two sign-ins at the same moment can briefly leave a user one over the limit."
+            "guidance": "The limit is applied at a sign-in, again once its record is stored, and with the database registry again when the sign-in's transaction commits (ATOMIC_REQUESTS), where with refuse the sessions established last are ended instead of refused. A custom registry that writes inside a transaction provides after_commit(callback) for the same. Between the commits of simultaneous sign-ins a user can be over the limit for a moment; it is not an exact licence counter."
           },
           "SESSION_ARMOR_SESSION_LIMIT_ACTION": {
             "default": "evict_oldest",

@@ -1440,13 +1440,20 @@ class SessionGuard:
             )
         if self._ledger is not None:
             try:
-                evicted = self._ledger.register(self._record(session, identity, client, now), now)
+                evicted = self._ledger.register(
+                    self._record(session, identity, client, now),
+                    now,
+                    on_settled=self._audit_limit,
+                )
             except BaseException:
                 # A session that is not registered must not stay bound.
                 self.discard_state(session)
                 raise
-            for record in evicted:
-                self._audit_ended(record.subject, record.session_identifier, "session_limit")
+            self._audit_limit(evicted)
+
+    def _audit_limit(self, ended: Sequence[SessionRecord]) -> None:
+        for record in ended:
+            self._audit_ended(record.subject, record.session_identifier, "session_limit")
 
     def _validate(
         self,

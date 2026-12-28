@@ -18,14 +18,17 @@ belongs where only the application can write.
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
 from ._primitives import sanitize_for_log
 from .exceptions import SessionArmorError, SessionConfigurationError
+
+logger = logging.getLogger(__name__)
 
 #: The longest client label a record keeps.
 MAX_CLIENT_LABEL = 200
@@ -98,6 +101,16 @@ class SessionRegistry(Protocol):
 
     Every method is called on the request path, so each should be one indexed
     read or write. A method that raises fails the request closed.
+
+    The session limit counts what ``records()`` returns. A store that writes
+    inside a transaction other requests cannot see into (a database with
+    ``ATOMIC_REQUESTS``) shows each of several simultaneous sign-ins only its
+    own record. Such a registry also provides
+    ``after_commit(callback) -> bool``: with a transaction open it arranges
+    for ``callback()`` to be called once that transaction has committed and
+    returns ``True``; otherwise it returns ``False`` and does not call it.
+    The limit is then applied again when every record can be seen. Without
+    the method, such a store can hold more sessions than the limit.
     """
 
     def add(self, record: SessionRecord) -> None:
@@ -271,7 +284,13 @@ class SessionLedger:
         )
         return tuple(live)
 
-    def register(self, record: SessionRecord, now: float) -> tuple[SessionRecord, ...]:
+    def register(
+        self,
+        record: SessionRecord,
+        now: float,
+        *,
+        on_settled: Callable[[tuple[SessionRecord, ...]], None] | None = None,
+    ) -> tuple[SessionRecord, ...]:
         """Record a newly established session and apply the limit.
 
         Returns the sessions that were ended to make room. Raises
@@ -283,9 +302,13 @@ class SessionLedger:
         other's: with ``evict_oldest`` the stalest beyond the limit are ended,
         which can be one of the two, and with ``refuse`` this session is
         refused, which can refuse both. That holds for a registry whose
-        writes are visible to the next read from another server; one that
-        writes inside a transaction still open can leave the subject over the
-        limit until the next sign-in.
+        writes are visible to the next read from another server.
+
+        A registry that writes inside a transaction still open shows a
+        sign-in only its own record. One that provides ``after_commit`` (see
+        :class:`SessionRegistry`) has the limit applied once more when the
+        transaction has committed, by :meth:`settle`; ``on_settled`` is then
+        called with the sessions that ended, if any, so they can be audited.
         """
 
         others = [
@@ -322,7 +345,64 @@ class SessionLedger:
                     for old in after[self._max_sessions :]
                     if self.registry.remove(old.subject, old.session_identifier)
                 )
+            try:
+                self._settle_after_commit(record.subject, now, on_settled)
+            except BaseException:
+                self.registry.remove(record.subject, record.session_identifier)
+                raise
         return tuple(ended)
+
+    def _settle_after_commit(
+        self,
+        subject: str,
+        now: float,
+        report: Callable[[tuple[SessionRecord, ...]], None] | None,
+    ) -> None:
+        after_commit = getattr(self.registry, "after_commit", None)
+        if not callable(after_commit):
+            return
+
+        def settle() -> None:
+            # The transaction has committed and the response may be on its
+            # way: nothing raised here can refuse the sign-in any more.
+            try:
+                ended = self.settle(subject, now)
+                if ended and report is not None:
+                    report(ended)
+            except Exception:
+                logger.critical(
+                    "SessionArmor: the session limit could not be applied again after a "
+                    "sign-in's transaction committed; the subject may be over the limit",
+                    exc_info=True,
+                )
+
+        after_commit(settle)
+
+    def settle(self, subject: str, now: float) -> tuple[SessionRecord, ...]:
+        """Apply the limit to the subject's sessions as they are stored now.
+
+        Returns the sessions that were ended. For the moment after a
+        transaction committed, when sign-ins that could not see each other's
+        records can. With ``evict_oldest`` the stalest beyond the limit are
+        ended, as at a sign-in. With ``refuse`` the sign-ins can no longer be
+        refused, so the ones established last are ended: their next request
+        is refused with ``session_ended``. Every caller picks the same
+        sessions, so two that run together end no more than the excess.
+        """
+
+        if self._max_sessions is None:
+            return ()
+        live = self.live(subject, now)
+        if len(live) <= self._max_sessions:
+            return ()
+        if self._limit_action == LIMIT_REFUSE:
+            earliest = sorted(live, key=lambda old: (old.established_at, old.session_identifier))
+            excess = earliest[self._max_sessions :]
+        else:
+            excess = list(live[self._max_sessions :])
+        return tuple(
+            old for old in excess if self.registry.remove(old.subject, old.session_identifier)
+        )
 
     def attach(self, record: SessionRecord, now: float) -> None:
         """Store a record that the session limit does not count.

@@ -970,3 +970,71 @@ def test_ended_session_events_are_sealed_and_survive_a_broken_audit_logger(
         with caplog.at_level(logging.CRITICAL, logger="security.audit"), at(NOW + 5):
             assert sessions.end_all_sessions(alice) == 1
     assert "Security audit failed while recording an ended session" in caplog.text
+
+
+# -- found in a third review: the limit when a sign-in's transaction commits ---------------------
+
+
+def _audited(caplog) -> list[dict]:
+    return [
+        json.loads(entry.getMessage().split(" ", 1)[1])
+        for entry in caplog.records
+        if entry.name == "security.audit"
+    ]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(("action", "kept"), [("refuse", "other"), ("evict_oldest", "mine")])
+def test_the_limit_is_applied_again_when_the_sign_ins_transaction_commits(
+    caplog, action: str, kept: str
+) -> None:
+    from django.db import transaction
+
+    _registry_from_path.cache_clear()
+    alice = FakeUser()
+    with override_settings(
+        SESSION_ARMOR_REGISTRY=DB_REGISTRY,
+        SESSION_ARMOR_STATE_KEY=KEY,
+        SESSION_ARMOR_MAX_SESSIONS=1,
+        SESSION_ARMOR_SESSION_LIMIT_ACTION=action,
+    ):
+        with caplog.at_level(logging.INFO, logger="security.audit"):
+            with transaction.atomic():  # as ATOMIC_REQUESTS wraps the view
+                session = sign_in(alice, now=NOW + 5)
+                mine = SessionEntry.objects.get().session_identifier
+                # Another sign-in's record, which this transaction could not
+                # see when it counted and which has committed by now.
+                DatabaseSessionRegistry().add(record("other"))
+                assert SessionEntry.objects.count() == 2
+                assert _audited(caplog) == []
+
+            # Committed: the limit holds, and the session that went is audited.
+            (left,) = SessionEntry.objects.all()
+        # refuse keeps the one established first, evict_oldest the one seen last.
+        gone = "other" if kept == "mine" else mine
+        assert left.session_identifier == (mine if kept == "mine" else "other")
+        (event,) = [entry for entry in _audited(caplog) if entry["event"] == "session.ended"]
+        assert (event["reason"], event["sid"]) == ("session_limit", gone[:16])
+        status = visit(alice, session, now=NOW + 6)[0].session_assurance.reason
+        assert status == ("session_ended" if kept == "other" else "validated")
+    _registry_from_path.cache_clear()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_sign_in_that_is_rolled_back_settles_nothing_and_leaves_no_record() -> None:
+    from django.db import transaction
+
+    store = DatabaseSessionRegistry()
+    called: list[int] = []
+    # Outside a transaction there is nothing to wait for.
+    assert store.after_commit(lambda: called.append(1)) is False
+
+    with pytest.raises(RuntimeError), transaction.atomic():
+        assert store.after_commit(lambda: called.append(2)) is True
+        store.add(record("s1"))
+        raise RuntimeError("the view failed")
+
+    assert called == [] and SessionEntry.objects.count() == 0
+    with transaction.atomic(using="default"):
+        assert DatabaseSessionRegistry(using="default").after_commit(lambda: called.append(3))
+    assert called == [3]

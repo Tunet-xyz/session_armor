@@ -247,10 +247,25 @@ next request is refused with `session_ended`. With `"refuse"` a sign-in that
 sees the other's is refused, which can refuse both.
 
 That needs a registry whose writes are visible to the next read from another
-server. With the database registry inside a transaction that is still open
-(`ATOMIC_REQUESTS`), neither sign-in sees the other's record, and the user can
-be one over the limit until the next sign-in. Do not rely on it as an exact
-licence counter.
+server. Inside a database transaction that is still open (`ATOMIC_REQUESTS`,
+or a login view in `transaction.atomic()`), no sign-in sees another's record
+until it commits, however many arrive together. The database registry
+therefore applies the limit once more when the transaction commits, when the
+records can all be seen. With `"evict_oldest"` the stalest beyond the limit
+are ended. With `"refuse"` those sign-ins have already succeeded and can no
+longer be refused, so the sessions established last are ended instead: the
+user is signed in and their next request is refused with `session_ended`.
+Either way each ended session is audited as `session.ended` with the reason
+`session_limit`. Between the first commit and the last, the user can be over
+the limit for that moment; do not use the limit as an exact licence counter.
+
+A registry of your own that writes inside such a transaction needs one more
+method for this, `after_commit(callback) -> bool`: with a transaction open,
+arrange for `callback()` to run when it has committed and return `True`;
+otherwise return `False`. Without it, simultaneous sign-ins leave the user
+over the limit, and with `"refuse"` they stay over it until sessions end.
+`SessionLedger.settle(subject, now)` applies the limit to what is stored, for
+a store that has to do this some other way.
 
 ## Settings
 

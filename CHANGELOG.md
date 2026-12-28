@@ -252,8 +252,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   over `SESSION_ARMOR_MAX_SESSIONS` until the next sign-in; now the stalest
   beyond the limit are ended (`evict_oldest`) or the sign-in is refused
   (`refuse`). Records seen at the same time are listed in one order on every
-  server, and an evicted session is reported once. The database registry
-  inside an open transaction is the remaining case, and is documented.
+  server, and an evicted session is reported once. Inside an open database
+  transaction (`ATOMIC_REQUESTS`) simultaneous sign-ins cannot see each
+  other's records at all, and with `refuse` the user then stayed over the
+  limit. The database registry now applies the limit again when the
+  transaction commits: the stalest beyond it are ended, or with `refuse` the
+  sessions established last, and each is audited. A custom registry gets
+  the same by providing `after_commit(callback)`;
+  `SessionLedger.settle()` is the step it runs.
 
 ### Changed
 

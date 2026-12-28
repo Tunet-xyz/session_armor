@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from ....registry import MAX_SESSIONS_PER_SUBJECT, SessionRecord
 from .models import SessionEntry
@@ -83,6 +83,24 @@ class DatabaseSessionRegistry:
             for entry in entries[: MAX_SESSIONS_PER_SUBJECT * 2]
             if entry.subject == subject
         )
+
+    def after_commit(self, callback: Callable[[], None]) -> bool:
+        """Call ``callback`` when the open transaction commits; ``False`` without one.
+
+        Inside a transaction (``ATOMIC_REQUESTS``, or a view in
+        ``transaction.atomic()``) other requests do not see this one's
+        records, nor it theirs, until the commit. The session limit is
+        applied again then. A transaction that is rolled back takes the
+        record with it, and the callback is dropped.
+        """
+
+        from django.db import router, transaction
+
+        using = self._using or router.db_for_write(SessionEntry)
+        if not transaction.get_connection(using).in_atomic_block:
+            return False
+        transaction.on_commit(callback, using=using)
+        return True
 
     def prune(self, *, established_before: float, last_seen_before: float) -> int:
         """Delete records of sessions that are over. Returns how many.

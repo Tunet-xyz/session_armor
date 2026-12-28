@@ -1084,12 +1084,15 @@ class SessionSecurityMiddleware:
                 ip_hash=hash_ip(ip, length=32) if ip else None,
                 client_label=label if isinstance(label, str) else "",
             )
-            evicted = ledger.register(record, now)
+            evicted = ledger.register(record, now, on_settled=self._audit_limit)
         except BaseException:
             # A session that is not registered must not stay bound.
             self.discard_state(request.session)
             raise
-        for old in evicted:
+        self._audit_limit(evicted)
+
+    def _audit_limit(self, ended: Sequence[SessionRecord]) -> None:
+        for old in ended:
             self._audit_ended(old.subject, old.session_identifier, "session_limit")
 
     @staticmethod

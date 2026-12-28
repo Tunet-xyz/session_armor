@@ -1079,3 +1079,165 @@ def test_a_record_another_request_just_moved_is_found_after_a_rotation() -> None
     assert rotated._ledger.migrate("alice", old._identifier(nonce, "alice"), current)
 
     assert rotated._registered(nonce, "alice", NOW + 1)
+
+
+# -- found in a third review: sign-ins that cannot see each other until they commit --------------
+
+
+class _Committed:
+    """What every request sees: the records of transactions that have committed."""
+
+    def __init__(self) -> None:
+        self.records: dict[tuple[str, str], SessionRecord] = {}
+
+
+class _InTransaction:
+    """One request's view of a store: what has committed, and its own writes."""
+
+    def __init__(self, shared: _Committed, *, settles: bool = True) -> None:
+        self._shared = shared
+        self._added: dict[tuple[str, str], SessionRecord] = {}
+        self._removed: set[tuple[str, str]] = set()
+        self._callbacks: list = []
+        self._open = True
+        if settles:
+            self.after_commit = self._after_commit
+
+    def _view(self) -> dict[tuple[str, str], SessionRecord]:
+        if not self._open:
+            return self._shared.records
+        seen = {key: old for key, old in self._shared.records.items() if key not in self._removed}
+        return {**seen, **self._added}
+
+    def add(self, record: SessionRecord) -> None:
+        if not self._open:
+            self._shared.records[(record.subject, record.session_identifier)] = record
+            return
+        self._added[(record.subject, record.session_identifier)] = record
+        self._removed.discard((record.subject, record.session_identifier))
+
+    def get(self, subject: str, session_identifier: str) -> SessionRecord | None:
+        return self._view().get((subject, session_identifier))
+
+    def touch(self, subject: str, session_identifier: str, seen_at: float) -> None:
+        raise AssertionError("not used")
+
+    def remove(self, subject: str, session_identifier: str) -> bool:
+        key = (subject, session_identifier)
+        if not self._open:
+            return self._shared.records.pop(key, None) is not None
+        found = key in self._view()
+        self._added.pop(key, None)
+        self._removed.add(key)
+        return found
+
+    def records(self, subject: str):  # type: ignore[no-untyped-def]
+        return tuple(old for (owner, _), old in self._view().items() if owner == subject)
+
+    def _after_commit(self, callback) -> bool:  # type: ignore[no-untyped-def]
+        if not self._open:
+            return False
+        self._callbacks.append(callback)
+        return True
+
+    def commit(self) -> None:
+        for key in self._removed:
+            self._shared.records.pop(key, None)
+        self._shared.records.update(self._added)
+        self._open = False
+        for callback in self._callbacks:
+            callback()
+
+
+def _together(action: str, count: int, *, settles: bool = True, limit: int = 1):
+    """``count`` sign-ins, each in its own transaction, that commit one after another."""
+
+    shared = _Committed()
+    requests, outcomes, reported = [], [], []
+    for index in range(count):
+        store = _InTransaction(shared, settles=settles)
+        book = ledger(store, max_sessions=limit, limit_action=action)
+        fresh = record(f"s{index}", established_at=NOW + index, last_seen_at=NOW + index)
+        try:
+            book.register(fresh, NOW + index, on_settled=reported.extend)
+            outcomes.append("ok")
+        except SessionLimitExceeded:
+            outcomes.append("refused")
+        requests.append(store)
+    for store in requests:
+        store.commit()
+    return shared, outcomes, [old.session_identifier for old in reported]
+
+
+def test_without_after_commit_a_transactional_store_goes_over_the_limit() -> None:
+    # What the protocol's documentation warns of, and why the hook exists.
+    shared, outcomes, _ = _together("refuse", 8, settles=False)
+    assert outcomes == ["ok"] * 8 and len(shared.records) == 8
+
+
+@pytest.mark.parametrize(
+    ("action", "kept", "ended"),
+    [
+        # They could not be refused, so the ones established last are ended.
+        ("refuse", ["s0"], [f"s{index}" for index in range(1, 8)]),
+        # As at a sign-in: the most recently seen stays.
+        ("evict_oldest", ["s7"], [f"s{index}" for index in range(6, -1, -1)]),
+    ],
+)
+def test_sign_ins_in_separate_transactions_are_settled_when_they_commit(
+    action: str, kept: list[str], ended: list[str]
+) -> None:
+    shared, outcomes, reported = _together(action, 8)
+
+    assert outcomes == ["ok"] * 8
+    assert sorted(identifier for _, identifier in shared.records) == kept
+    # Each ended session is reported once, for the audit trail.
+    assert sorted(reported) == sorted(ended)
+
+
+def test_under_refuse_the_next_sign_in_is_refused_and_the_limit_still_holds() -> None:
+    shared, _, _ = _together("refuse", 8)
+    book = ledger(_InTransaction(shared), max_sessions=1, limit_action="refuse")
+
+    with pytest.raises(SessionLimitExceeded):
+        book.register(record("later", established_at=NOW + 60, last_seen_at=NOW + 60), NOW + 60)
+    assert len(shared.records) == 1
+
+
+def test_settling_changes_nothing_within_the_limit_or_without_one() -> None:
+    shared, outcomes, reported = _together("refuse", 2, limit=2)
+    assert (outcomes, len(shared.records), reported) == (["ok", "ok"], 2, [])
+
+    store = InMemorySessionRegistry()
+    for index in range(3):
+        store.add(record(f"s{index}"))
+    assert ledger(store).settle("alice", NOW) == ()
+    assert ledger(store, max_sessions=3).settle("alice", NOW) == ()
+    ended = ledger(store, max_sessions=1, limit_action="refuse").settle("alice", NOW)
+    assert [old.session_identifier for old in ended] == ["s1", "s2"]
+
+
+def test_a_failure_while_settling_is_logged_and_does_not_reach_the_request(caplog) -> None:
+    shared = _Committed()
+    store = _InTransaction(shared)
+    book = ledger(store, max_sessions=1)
+    book.register(record("s0"), NOW, on_settled=lambda ended: 1 / 0)
+    shared.records[("alice", "other")] = record("other", last_seen_at=NOW + 1)
+
+    with caplog.at_level(logging.CRITICAL, logger="session_armor.registry"):
+        store.commit()  # does not raise
+    assert "could not be applied again" in caplog.text
+    # The limit was applied; only the report failed.
+    assert list(shared.records) == [("alice", "other")]
+
+
+def test_a_store_that_cannot_arrange_the_settling_registers_nothing() -> None:
+    store = InMemorySessionRegistry()
+
+    def broken(callback):  # type: ignore[no-untyped-def]
+        raise RuntimeError("no transaction manager")
+
+    store.after_commit = broken  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError):
+        ledger(store, max_sessions=1).register(record("s0"), NOW)
+    assert store.records("alice") == ()
