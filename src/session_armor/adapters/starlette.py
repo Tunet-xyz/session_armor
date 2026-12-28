@@ -29,7 +29,7 @@ from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .._primitives import path_is_exempt
+from .._primitives import clear_site_data_value, path_is_exempt
 from ..assurance import SessionAssurance
 from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
@@ -133,6 +133,7 @@ class SessionArmorMiddleware:
         no_store: bool = True,
         evaluate_in_thread: bool = False,
         on_binding_change: BindingChangeHandler | None = None,
+        clear_site_data: Iterable[str] = (),
     ) -> None:
         if not isinstance(guard, SessionGuard):
             raise SessionConfigurationError("guard must be a SessionGuard.")
@@ -152,6 +153,10 @@ class SessionArmorMiddleware:
         for name, flag in (("no_store", no_store), ("evaluate_in_thread", evaluate_in_thread)):
             if not isinstance(flag, bool):
                 raise SessionConfigurationError(f"{name} must be a boolean.")
+        try:
+            self._clear_site_data = clear_site_data_value(clear_site_data)
+        except ValueError as error:
+            raise SessionConfigurationError(str(error)) from None
         self.app = app
         self.guard = guard
         self.identity_resolver = identity_resolver
@@ -222,19 +227,28 @@ class SessionArmorMiddleware:
                     await told
             except Exception:
                 logger.exception("SessionArmor binding-change hook failed")
-        if websocket or not self.no_store:
+        clear = self._clear_site_data
+        if websocket or not (self.no_store or clear):
             await self.app(scope, receive, send)
             return
 
-        async def send_no_store(message: Message) -> None:
+        async def send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = list(message.get("headers") or ())
-                if not any(name.lower() == b"cache-control" for name, _value in headers):
+                names = {name.lower() for name, _value in headers}
+                if self.no_store and b"cache-control" not in names:
                     headers.append((b"cache-control", b"private, no-store"))
-                    message = {**message, "headers": headers}
+                if (
+                    clear
+                    and b"clear-site-data" not in names
+                    and "_sa_version" not in scope["session"]
+                ):
+                    # The request arrived with a verified session and leaves without one.
+                    headers.append((b"clear-site-data", clear.encode("ascii")))
+                message = {**message, "headers": headers}
             await send(message)
 
-        await self.app(scope, receive, send_no_store)
+        await self.app(scope, receive, send_with_headers)
 
     def context(self, connection: HTTPConnection) -> ClientContext:
         factors = None if self.client_factors is None else self.client_factors(connection)
@@ -255,12 +269,17 @@ class SessionArmorMiddleware:
                 logger.exception("SessionArmor violation hook failed")
             else:
                 if isinstance(custom, Response):
-                    return custom
+                    return self._cleared(custom)
                 if custom is not None:
                     logger.error("SessionArmor ignored an invalid violation-hook response")
         if self.login_url is not None:
-            return RedirectResponse(self.login_url, status_code=303)
-        return JSONResponse({"detail": "Session terminated."}, status_code=401)
+            return self._cleared(RedirectResponse(self.login_url, status_code=303))
+        return self._cleared(JSONResponse({"detail": "Session terminated."}, status_code=401))
+
+    def _cleared(self, response: Response) -> Response:
+        if self._clear_site_data is not None:
+            response.headers.setdefault("Clear-Site-Data", self._clear_site_data)
+        return response
 
 
 def _middleware(connection: HTTPConnection) -> SessionArmorMiddleware:

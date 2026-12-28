@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `SESSION_ARMOR_CLEAR_SITE_DATA` (`clear_site_data=` on the Starlette and
+  Flask adapters): a `Clear-Site-Data` header, such as `"cache", "storage"`,
+  on the response that signs a user out and on the response that ends a
+  terminated session, so a shared browser does not keep the session's cached
+  pages and stored data. Off by default. See `docs/sessions.md`.
 - Impersonation: support staff can use a session in a user's place without
   becoming indistinguishable from the user. `sessions.impersonate(request,
   user, reason=...)` and `sessions.end_impersonation(request, actor)` (Django,

@@ -30,6 +30,7 @@ from .session import (
     _binding_enforcement,
     _binding_prefixes,
     _boolean,
+    _clear_site_data,
     _fallback_keys,
     _key,
     _registry_settings,
@@ -258,6 +259,7 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
         _binding_prefixes,
         _user_agent_binding,
         _binding_enforcement,
+        _clear_site_data,
         # Validates the settings and then imports the registry, as a request does.
         _session_ledger,
     ]

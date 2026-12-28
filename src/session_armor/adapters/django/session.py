@@ -27,6 +27,7 @@ from ..._primitives import (
     _stored_timestamp,
     _subkey,
     binding_address,
+    clear_site_data_value,
     credential_name,
     ended_entry,
     impersonation_entry,
@@ -116,6 +117,14 @@ def _user_agent_binding() -> str:
             'SESSION_ARMOR_USER_AGENT_BINDING must be "exact" or "stable".'
         ) from None
     return str(value)
+
+
+def _clear_site_data() -> str | None:
+    value = getattr(settings, "SESSION_ARMOR_CLEAR_SITE_DATA", ())
+    try:
+        return clear_site_data_value(value, "SESSION_ARMOR_CLEAR_SITE_DATA")
+    except ValueError as error:
+        raise SessionConfigurationError(str(error)) from None
 
 
 def _binding_enforcement() -> str:
@@ -346,6 +355,7 @@ class SessionSecurityMiddleware:
             _binding_prefixes()
             _user_agent_binding()
             _binding_enforcement()
+            _clear_site_data()
             _session_ledger()
             resolution = (
                 _seconds("SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", 0, allow_zero=True)
@@ -425,7 +435,18 @@ class SessionSecurityMiddleware:
         response = self.get_response(request)
         if enforce_no_store:
             response.headers.setdefault("Cache-Control", "private, no-store")
+        if not is_authenticated(request):
+            # The request arrived signed in and leaves signed out.
+            self._clear_site_data(response)
         return response
+
+    @staticmethod
+    def _clear_site_data(response) -> None:
+        """Ask the browser to drop what SESSION_ARMOR_CLEAR_SITE_DATA names."""
+
+        value = _clear_site_data()
+        if value is not None and hasattr(response, "headers"):
+            response.headers.setdefault("Clear-Site-Data", value)
 
     def get_fingerprint_factors(self, request) -> Mapping[str, str]:
         """Return named continuity signals; override to add device or mTLS signals."""
@@ -1778,9 +1799,12 @@ class SessionSecurityMiddleware:
         self._audit_termination(request, user, reason, factors, impersonator)
         if custom is not None:
             if isinstance(custom, HttpResponseBase):
+                self._clear_site_data(custom)
                 return custom
             logger.error("SessionArmor ignored an invalid violation-hook response")
-        return redirect(login_url)
+        response = redirect(login_url)
+        self._clear_site_data(response)
+        return response
 
     def _audit_termination(
         self, request, user, reason: str, factors: object = None, impersonator: object = None

@@ -258,6 +258,7 @@ until the next sign-in. Do not rely on it as an exact licence counter.
 | `SESSION_ARMOR_NIST_AAL` | `None` | `1`, `2` or `3`: `manage.py check --deploy` then reports where the timeouts and the session cookie are outside NIST SP 800-63B-4 for that level. Changes nothing at run time. See [NIST SP 800-63B-4](nist-800-63b.md). |
 | `SESSION_ARMOR_USER_AGENT_BINDING` | `"exact"` | `"stable"` binds to the User-Agent without its version numbers, so a browser update does not end the session. See [User-Agent binding](#user-agent-binding). |
 | `SESSION_ARMOR_BINDING_ENFORCEMENT` | `"enforce"` | `"observe"` audits a binding change and keeps the session. See [Observing before you enforce](#observing-before-you-enforce). |
+| `SESSION_ARMOR_CLEAR_SITE_DATA` | `()` | *New after 1.2.* What the browser is asked to drop when a session ends, such as `("cache", "storage")`. See [Clearing the browser when a session ends](#clearing-the-browser-when-a-session-ends). |
 
 `manage.py check` reports an invalid value as `session_armor.E001`.
 `check --deploy` warns (`session_armor.W018`) when the registry is the
@@ -348,6 +349,59 @@ async def end_one(identifier: str, evidence=Depends(require_trusted_session())):
 
 The engine and the Django middleware accept each other's records when they
 share a state key and a registry.
+
+## Clearing the browser when a session ends
+
+*New after 1.2.*
+
+After a sign-out the browser still holds what the session left there: pages
+in its cache and its back-forward cache, and whatever your scripts stored
+(`localStorage`, IndexedDB, service worker caches). On a shared computer the
+next person can reach some of it. The `Clear-Site-Data` response header asks
+the browser to drop it:
+
+```python
+SESSION_ARMOR_CLEAR_SITE_DATA = ("cache", "storage")
+```
+
+SessionArmor then adds `Clear-Site-Data: "cache", "storage"` to two kinds of
+response, and to no other:
+
+- the response of a request that arrived with a verified session and leaves
+  signed out: your logout view, whatever it does;
+- the response that ends a session SessionArmor terminated (a timeout, a
+  changed client, a revocation), including one your `on_violation` hook
+  returned.
+
+A response that already carries the header keeps its own.
+
+The names are those of the header: `cache`, `storage`, `cookies`,
+`executionContexts`, `clientHints`, `prefetchCache`, `prerenderCache`, or
+`*` alone for all of them. The setting is a list or tuple of names; a string
+is refused, and so is a name the header does not have
+(`session_armor.E001`).
+
+What to know before turning it on:
+
+- `cookies` removes every cookie of the site, including those of its other
+  subdomains: language choices, consent, another application's session. Name
+  it only when the whole registrable domain is yours to sign out.
+- `cache` and `storage` are also for the whole origin. If two applications
+  share an origin, one's sign-out clears the other's stored data.
+- Browsers honour the header only on HTTPS, and not all of them honour every
+  name. Clearing a large cache can delay the response's page load.
+- It is a request to the browser that receives it. It does nothing about a
+  copy of the session held elsewhere: ending the session on the server does
+  that, and `SESSION_ARMOR_NO_STORE` keeps signed-in pages out of shared
+  caches in the first place.
+- A session that only times out is cleared when its next request arrives,
+  not when the time passes. Nothing is sent to a browser that never returns.
+
+With the engine's adapters the option is `clear_site_data=("cache",
+"storage")` on `SessionArmorMiddleware` and `FlaskSessionArmor`. They send it
+with a violation response, and when a request that arrived with a verified
+session ends without SessionArmor's state in the session: after
+`sign_out_session()` or `sign_out()`, or after the session was cleared.
 
 ## Audit events
 

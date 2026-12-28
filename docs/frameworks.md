@@ -137,6 +137,10 @@ What the middleware does on each HTTP request:
    different response.
 4. Adds `Cache-Control: private, no-store` to the response of a verified
    request unless the application set its own (`no_store=False` turns it off).
+5. *New after 1.2.* With `clear_site_data=("cache", "storage")`, adds a
+   `Clear-Site-Data` header to a violation response and to the response of a
+   request that signed the user out
+   ([what it clears](sessions.md#clearing-the-browser-when-a-session-ends)).
 
 `require_trusted_session(max_age=..., binding_factors=..., claims_bound=...)`
 is a dependency for sensitive routes. A request with no trusted session gets
@@ -215,8 +219,8 @@ def create_api_key():
 `init_app` places the check ahead of every other `before_request` function,
 including ones registered earlier, so no hook or view sees a session that has
 not been verified. The evidence is `flask.g.session_assurance`. Violations,
-`exempt_paths`, `on_violation(reason)`, `client_factors()` and `no_store` work
-as in the Starlette adapter. Behind Werkzeug's `ProxyFix`, leave
+`exempt_paths`, `on_violation(reason)`, `client_factors()`, `no_store` and
+`clear_site_data` work as in the Starlette adapter. Behind Werkzeug's `ProxyFix`, leave
 `trusted_proxy_depth=0`. With `client_ip_header`, do not use `ProxyFix` for
 the client address ([behind a CDN](sessions.md#behind-a-cdn)).
 

@@ -128,6 +128,9 @@ SESSION_ARMOR_CLOCK_SKEW = 60
 SESSION_ARMOR_LAST_ACTIVE_RESOLUTION = 0
 SESSION_ARMOR_IMPERSONATION_LIFETIME = 900  # the longest sessions.impersonate() lasts
 SESSION_ARMOR_NO_STORE = True
+# New after 1.2. What the browser is asked to drop when a session ends, e.g.
+# ("cache", "storage"); () sends no Clear-Site-Data header (docs/sessions.md).
+SESSION_ARMOR_CLEAR_SITE_DATA = ()
 SESSION_ARMOR_STATE_KEY = SECRET_KEY
 SESSION_ARMOR_STATE_KEY_FALLBACKS = None  # None: follow SECRET_KEY_FALLBACKS
 SESSION_ARMOR_AUDIT_PEPPER = SECRET_KEY

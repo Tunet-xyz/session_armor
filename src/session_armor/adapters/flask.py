@@ -25,7 +25,7 @@ from flask import Flask, abort, current_app, g, redirect, request, session
 from flask.wrappers import Response as FlaskResponse
 from werkzeug.wrappers import Response
 
-from .._primitives import path_is_exempt
+from .._primitives import clear_site_data_value, path_is_exempt
 from ..assurance import SessionAssurance
 from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
@@ -75,6 +75,7 @@ class FlaskSessionArmor:
         client_factors: FactorsResolver | None = None,
         no_store: bool = True,
         on_binding_change: BindingChangeHandler | None = None,
+        clear_site_data: Iterable[str] = (),
     ) -> None:
         if not isinstance(guard, SessionGuard):
             raise SessionConfigurationError("guard must be a SessionGuard.")
@@ -93,6 +94,10 @@ class FlaskSessionArmor:
             raise SessionConfigurationError("login_url must be a non-empty string or None.")
         if not isinstance(no_store, bool):
             raise SessionConfigurationError("no_store must be a boolean.")
+        try:
+            self._clear_site_data = clear_site_data_value(clear_site_data)
+        except ValueError as error:
+            raise SessionConfigurationError(str(error)) from None
         self.guard = guard
         self.identity_resolver = identity_resolver
         self.exempt_paths = tuple(exempt_paths)
@@ -334,8 +339,18 @@ class FlaskSessionArmor:
         return self._violation_response(verdict.violation)
 
     def _after_request(self, response: FlaskResponse) -> FlaskResponse:
-        if self.no_store and g.get(_VERIFIED_FLAG, False):
+        if not g.get(_VERIFIED_FLAG, False):
+            return response
+        if self.no_store:
             response.headers.setdefault("Cache-Control", "private, no-store")
+        if self._clear_site_data is not None and "_sa_version" not in session:
+            # The request arrived with a verified session and leaves without one.
+            response.headers.setdefault("Clear-Site-Data", self._clear_site_data)
+        return response
+
+    def _cleared(self, response: Response) -> Response:
+        if self._clear_site_data is not None:
+            response.headers.setdefault("Clear-Site-Data", self._clear_site_data)
         return response
 
     def _violation_response(self, reason: str) -> Response:
@@ -346,11 +361,13 @@ class FlaskSessionArmor:
                 logger.exception("SessionArmor violation hook failed")
             else:
                 if isinstance(custom, Response):
-                    return custom
+                    return self._cleared(custom)
                 if custom is not None:
                     logger.error("SessionArmor ignored an invalid violation-hook response")
         if self.login_url is not None:
-            return redirect(self.login_url, code=303)
-        return current_app.response_class(
-            '{"detail":"Session terminated."}\n', status=401, mimetype="application/json"
+            return self._cleared(redirect(self.login_url, code=303))
+        return self._cleared(
+            current_app.response_class(
+                '{"detail":"Session terminated."}\n', status=401, mimetype="application/json"
+            )
         )

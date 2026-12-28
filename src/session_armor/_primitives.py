@@ -300,6 +300,44 @@ _PROXY_SECRET = re.compile(r"[!-+\--~]{32,512}", re.ASCII)
 _MAX_PROXY_SECRETS = 8
 
 
+#: What a ``Clear-Site-Data`` response header may name.
+CLEAR_SITE_DATA_DIRECTIVES = (
+    "cache",
+    "clientHints",
+    "cookies",
+    "executionContexts",
+    "prefetchCache",
+    "prerenderCache",
+    "storage",
+    "*",
+)
+
+
+def clear_site_data_value(directives: object, name: str = "clear_site_data") -> str | None:
+    """Return the ``Clear-Site-Data`` header value for ``directives``, or None for none.
+
+    ``directives`` is a sequence of directive names such as ``("cache",
+    "storage")``. A string is refused: ``"cache"`` would otherwise be read
+    as five directives, and a pre-quoted header value as one.
+    """
+
+    if directives is None:
+        return None
+    if isinstance(directives, (str, bytes)) or not isinstance(directives, (tuple, list)):
+        raise ValueError(f"{name} must be a list or tuple of directive names.")
+    if not directives:
+        return None
+    for directive in directives:
+        if not isinstance(directive, str) or directive not in CLEAR_SITE_DATA_DIRECTIVES:
+            known = ", ".join(CLEAR_SITE_DATA_DIRECTIVES)
+            raise ValueError(f"{name} may only name: {known}.")
+    if len(set(directives)) != len(directives):
+        raise ValueError(f"{name} names a directive twice.")
+    if "*" in directives and len(directives) > 1:
+        raise ValueError(f'{name} names "*" together with what it already includes.')
+    return ", ".join(f'"{directive}"' for directive in directives)
+
+
 _CREDENTIAL_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
