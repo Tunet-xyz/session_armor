@@ -250,6 +250,10 @@ class SessionArmorConfig:
         # Not compared with the absolute timeout: an impersonated session never
         # outlives its actor's own, whatever this says.
         _seconds(self.impersonation_lifetime, "impersonation_lifetime")
+        if self.impersonation_lifetime > _impersonation.MAX_LIFETIME:
+            raise SessionConfigurationError(
+                "impersonation_lifetime must be no greater than one day."
+            )
 
 
 @dataclass(frozen=True, slots=True)

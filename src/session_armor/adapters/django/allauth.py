@@ -26,6 +26,7 @@ code from an authenticator means.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from collections.abc import Iterable, Mapping, Sequence
@@ -72,10 +73,18 @@ def _records(request: Any, user: Any) -> list[Any]:
     from allauth.account.authentication import get_authentication_records
 
     try:
-        records = get_authentication_records(request, user)
-    except TypeError:
-        # Releases before the records were tied to a user take the request alone.
-        records = get_authentication_records(request)
+        takes_user = len(inspect.signature(get_authentication_records).parameters) >= 2
+    except (TypeError, ValueError):
+        takes_user = False
+    if not takes_user:
+        # A release whose records are not tied to a user: after a cancelled or
+        # abandoned login they can be another account's. Nothing is read.
+        logger.warning(
+            "SessionArmor read no authentication methods: this django-allauth release "
+            "does not tie its authentication records to a user. Upgrade django-allauth."
+        )
+        return []
+    records = get_authentication_records(request, user)
     return records if isinstance(records, list) else []
 
 

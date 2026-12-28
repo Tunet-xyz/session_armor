@@ -193,12 +193,16 @@ def test_observed_binding_is_not_bound_evidence_for_access_gate(settings) -> Non
     not hasattr(access_gate, "impersonator"),
     reason="the installed AccessGate predates impersonated sessions",
 )
-def test_access_gate_sees_an_impersonated_session_for_what_it_is(settings):
+def test_access_gate_sees_an_impersonated_session_for_what_it_is(settings, monkeypatch):
     from session_armor.adapters.django import sessions
     from tests.test_session import FakeUser
 
     settings.SESSION_ARMOR_REQUIRE_ESTABLISH = True
     signing_in = make_request()
+    # The actor is in no database: it is found here.
+    monkeypatch.setattr(
+        SessionSecurityMiddleware, "get_impersonator", lambda self, actor: signing_in.user
+    )
     with patch(CLOCK, return_value=1_000.0):
         SessionSecurityMiddleware(ok_response).establish(signing_in)
     staff = evaluated(now=1_000.0, session=signing_in.session)  # the actor's own, as user-123

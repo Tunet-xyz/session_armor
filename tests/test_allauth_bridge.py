@@ -237,17 +237,33 @@ def test_the_window_defaults_to_allauths_login_timeout(alice, settings) -> None:
 
 
 @pytest.mark.django_db
-def test_an_older_allauth_that_takes_the_request_alone_is_read_too(alice) -> None:
+def test_records_that_are_not_tied_to_a_user_are_not_read(alice, caplog) -> None:
+    # Found in review. A release whose function takes the request alone keeps
+    # the records of a login that was cancelled: they can be another account's.
     request = request_for(alice)
     record_authentication(request, alice, method="password")
+    assert authentication_methods(request, alice, max_age=60) == ("pwd",)
 
     def older(request):
         return request.session.get("account_authentication_methods")
 
-    with patch("allauth.account.authentication.get_authentication_records", older):
-        assert authentication_methods(request, alice, max_age=60) == ("pwd",)
-    with patch("allauth.account.authentication.get_authentication_records", lambda r: None):
-        assert authentication_methods(request, alice, max_age=60) == ()
+    with caplog.at_level(logging.WARNING, logger="session_armor.session"):
+        with patch("allauth.account.authentication.get_authentication_records", older):
+            assert authentication_methods(request, alice, max_age=60) == ()
+    assert "does not tie its authentication records to a user" in caplog.text
+
+
+@pytest.mark.django_db
+def test_a_type_error_inside_allauth_is_not_mistaken_for_an_older_release(alice) -> None:
+    request = request_for(alice)
+    record_authentication(request, alice, method="password")
+
+    def broken(request, user):
+        raise TypeError("a bug of its own")
+
+    with patch("allauth.account.authentication.get_authentication_records", broken):
+        with pytest.raises(TypeError, match="a bug of its own"):
+            authentication_methods(request, alice, max_age=60)
 
 
 # --- the receiver -----------------------------------------------------------------------------

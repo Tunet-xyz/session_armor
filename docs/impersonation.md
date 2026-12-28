@@ -107,8 +107,9 @@ own session (a password, a one-time code) is not the user's, so
 `authentication_methods` is empty and `record_authentication()` is refused.
 
 **It ends.** After `SESSION_ARMOR_IMPERSONATION_LIFETIME` seconds (900 by
-default), or the shorter `lifetime=` given for one impersonation, and never
-later than the actor's own session would have ended. The request after that is
+default, and never set above 86400, a day), or the shorter `lifetime=` given
+for one impersonation, and never later than the actor's own session would
+have ended. The request after that is
 refused and the session terminated with `impersonation_expired`; the actor
 signs in again. To come back to their own session instead, they end the
 impersonation before that.
@@ -116,13 +117,31 @@ impersonation before that.
 **It cannot impersonate.** An impersonated session cannot start another, and
 nobody impersonates themselves.
 
-**It cannot be established.** `establish()` on an impersonated session raises
-`PermissionError` and changes nothing, because it would produce an ordinary
-session of the user with no actor and no deadline. A view that signs the
-current user in again (Django's `login(request, request.user)`, as some do
-after a password change) therefore leaves the session impersonated: the
-`establish_on_login` receiver logs a warning and binds nothing. The only way
-back is `end_impersonation()`, or signing out.
+**It cannot be established.** `establish()` on a request that arrived with
+an impersonated session raises `PermissionError`, because it would produce an
+ordinary session with no actor and no deadline. The `establish_on_login`
+receiver logs a warning and binds nothing. What that leaves depends on what
+Django's `login()` did before it:
+
+- The same user, the same password: the session is kept as it is, still
+  impersonated.
+- A password that changed in this request, or another user: `login()` flushed
+  the session, markers included. The new session is bound to nobody, so its
+  next request is refused (`session_not_established`) and the person signs in
+  again. The actor's record is removed and `session.impersonation_ended` is
+  audited.
+
+Django decides this from what the request arrived with, not from the session,
+which the flush has emptied by then. The only way back to the actor's session
+is `end_impersonation()`; to sign in as anyone else, sign out first.
+
+**It ends with its actor.** On every request the actor is looked up
+(`get_impersonator(actor)`, by primary key unless you override it). The
+session is terminated with `session_revoked` when that user no longer exists,
+is not active, or `get_sessions_valid_after()` revokes the session the actor
+started from. If `get_subject_identifier()` names users by anything other
+than the primary key, override `get_impersonator()` as well: an actor who
+cannot be found ends the session.
 
 ## What an impersonator cannot reach
 
@@ -202,7 +221,7 @@ ended early from the server: it ends when its time is up.
 | Event | When | Fields |
 | --- | --- | --- |
 | `session.impersonation_started` | `impersonate()` succeeded | `uid` (the user), `actor`, `sid` (first 16 characters of the session identifier), `why` (the reason), `expires_at`, `ip_hash` |
-| `session.impersonation_ended` | `end_impersonation()` ended the impersonation. If the actor's own session is over, a `session.terminated` for the actor follows | the same |
+| `session.impersonation_ended` | `end_impersonation()` ended the impersonation, or (Django) the view signed out or signed someone in, which dropped the session. If the actor's own session is over, a `session.terminated` for the actor follows | the same |
 | `session.impersonation_failed` (a warning, `AUDIT_DENIED`) | Django: the switch did not complete, and the session was ended | the same |
 | `session.terminated` | An impersonated session was terminated, for example with `impersonation_expired` | the usual fields, and `actor` |
 

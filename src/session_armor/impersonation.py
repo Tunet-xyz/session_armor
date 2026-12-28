@@ -28,6 +28,8 @@ __all__ = [
 
 #: How long an impersonated session lasts unless the configuration says otherwise.
 DEFAULT_LIFETIME = 900
+#: The longest an impersonation may be configured to last: a day.
+MAX_LIFETIME = 86_400
 #: The longest reason a session records.
 MAX_REASON = 200
 

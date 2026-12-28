@@ -47,6 +47,28 @@ def relogin(request):
     return HttpResponse("signed in again")
 
 
+def change_password_and_relogin(request):
+    """A password change that signs the user in again: Django flushes the session first."""
+
+    user = request.user
+    user.set_password("a-new-password-1")
+    user.save()
+    login(request, user, backend=BACKEND)
+    return HttpResponse("changed")
+
+
+def login_someone_else(request, username):
+    """A sign-in as another user, on whatever session the request came with."""
+
+    login(request, get_user_model().objects.get(username=username), backend=BACKEND)
+    return HttpResponse("signed in as " + username)
+
+
+def sign_out(request):
+    logout(request)
+    return HttpResponse("signed out")
+
+
 def login_as_after_logout(request, username):
     customer = get_user_model().objects.get(username=username)
     with sessions.impersonate(request, customer, reason="ticket 4711"):
@@ -83,6 +105,9 @@ urlpatterns = [
     path("login-as/<str:username>/", login_as),
     path("back/", back),
     path("relogin/", relogin),
+    path("sign-out/", sign_out),
+    path("change-password-and-relogin/", change_password_and_relogin),
+    path("login-someone-else/<str:username>/", login_someone_else),
     path("login-as-after-logout/<str:username>/", login_as_after_logout),
     path("login-as-caught/<str:username>/", login_as_caught),
     path("change-password/", change_password),

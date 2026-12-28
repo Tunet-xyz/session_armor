@@ -53,6 +53,19 @@ STAFF, ALICE, BOB = FakeUser("staff-7"), FakeUser("alice"), FakeUser("bob")
 
 
 @pytest.fixture(autouse=True)
+def _directory(monkeypatch):
+    """The fake users are in no database: they are found here, anyone else as usual."""
+
+    people = {user.sub: user for user in (STAFF, ALICE, BOB)}
+    default = SessionSecurityMiddleware.get_impersonator
+
+    def lookup(self, actor):
+        return people.get(actor) or default(self, actor)
+
+    monkeypatch.setattr(SessionSecurityMiddleware, "get_impersonator", lookup)
+
+
+@pytest.fixture(autouse=True)
 def _settings():
     with override_settings(SESSION_ARMOR_STATE_KEY=KEY, SESSION_ARMOR_REQUIRE_ESTABLISH=True):
         yield
@@ -794,3 +807,148 @@ def test_a_login_given_the_wrapped_request_is_still_inside_the_block(registry) -
 
     assert visit(ALICE, session, now=NOW + 20)[0].session_assurance.impersonator == "staff-7"
     assert list(registry.records("alice")) == [] and len(registry.records("staff-7")) == 1
+
+
+# --- found in a second review -------------------------------------------------------------------
+
+
+def started(site) -> tuple[Client, object, object]:
+    staff, customer = site
+    http = Client(HTTP_USER_AGENT="Desk/1.0", REMOTE_ADDR="10.0.0.9")
+    force_login(http, staff, remote_addr="10.0.0.9", user_agent="Desk/1.0")
+    assert http.post("/login-as/customer/", {"reason": "ticket 4711"}).status_code == 200
+    assert http.get("/evidence/").json()["impersonator"] == str(staff.pk)
+    return http, staff, customer
+
+
+def test_a_login_that_flushes_the_session_does_not_make_it_an_ordinary_one(site, caplog) -> None:
+    # Django's login() flushes the session when the password hash changed, and
+    # the markers with it. What the request arrived with still decides.
+    http, staff, customer = started(site)
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        assert http.post("/change-password-and-relogin/").content == b"changed"
+
+    # Not a session of the customer without an actor: an unbound one, which is refused.
+    after = http.get("/evidence/")
+    assert after.status_code == 302
+    assert http.get("/evidence/").json()["status"] == "unverified"
+    registry = site_registry()
+    assert list(registry.records(str(customer.pk))) == []
+    assert list(registry.records(str(staff.pk))) == []
+    ended = [event for event in audit(caplog) if event["event"] == "session.impersonation_ended"]
+    assert [(event["uid"], event["actor"]) for event in ended] == [
+        (str(customer.pk), str(staff.pk))
+    ]
+
+
+def test_a_login_as_someone_else_does_not_come_out_of_an_impersonation(site) -> None:
+    http, staff, customer = started(site)
+
+    assert http.post("/login-someone-else/staff/").status_code == 200
+
+    # To come back, end_impersonation(); to sign in afresh, sign out first.
+    assert http.get("/evidence/").status_code == 302
+    registry = site_registry()
+    assert list(registry.records(str(staff.pk))) == []
+    assert list(registry.records(str(customer.pk))) == []
+
+
+def test_signing_out_ends_the_impersonation_and_says_so(site, caplog) -> None:
+    http, staff, customer = started(site)
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        assert http.post("/sign-out/").content == b"signed out"
+
+    assert http.get("/evidence/").json()["status"] == "unverified"
+    # The record was the actor's; no logout receiver is connected in this test.
+    assert list(site_registry().records(str(staff.pk))) == []
+    events = [event["event"] for event in audit(caplog)]
+    assert events.count("session.impersonation_ended") == 1
+
+
+def test_ending_it_properly_is_audited_once(site, caplog) -> None:
+    http, staff, _customer = started(site)
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        assert http.post("/back/").content == b"back"
+
+    assert http.get("/evidence/").json()["user"] == "staff"
+    events = [event["event"] for event in audit(caplog)]
+    assert events.count("session.impersonation_ended") == 1
+    assert len(site_registry().records(str(staff.pk))) == 1
+
+
+@pytest.mark.parametrize("what", ["deactivated", "deleted"])
+def test_it_ends_when_the_actor_no_longer_stands(site, caplog, what: str) -> None:
+    http, staff, customer = started(site)
+    actor = str(staff.pk)
+
+    if what == "deactivated":
+        staff.is_active = False
+        staff.save()
+    else:
+        staff.delete()
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        response = http.get("/evidence/")
+
+    assert response.status_code == 302
+    (terminated,) = [e for e in audit(caplog) if e["event"] == "session.terminated"]
+    assert terminated["reason"] == "session_revoked"
+    assert (terminated["uid"], terminated["actor"]) == (str(customer.pk), actor)
+
+
+def test_it_ends_when_the_actors_sessions_are_revoked(registry) -> None:
+    revoked: dict[str, float] = {}
+
+    class Revocable(SessionSecurityMiddleware):
+        def get_sessions_valid_after(self, user):
+            return revoked.get(user.sub)
+
+    session = impersonating()
+
+    def visit_at(now: float):
+        request = request_for(ALICE, session)
+        with at(now):
+            return request, Revocable(ok)(request)
+
+    assert visit_at(NOW + 20)[1].status_code == 200
+    # The user's own sessions were revoked before this one began: it is not among them.
+    revoked["alice"] = NOW + 5
+    assert visit_at(NOW + 30)[1].status_code == 200
+    # The actor signed in at NOW; revoking those sessions ends what they started.
+    revoked["staff-7"] = NOW + 1
+    request, response = visit_at(NOW + 40)
+    assert response.status_code == 302
+    assert request.session_assurance.reason == "session_revoked"
+    assert list(registry.records("staff-7")) == []
+
+
+def test_an_actor_who_cannot_be_found_ends_the_session(db, monkeypatch, caplog) -> None:
+    session = impersonating()
+    monkeypatch.undo()  # the default lookup: by primary key, which "staff-7" is not
+
+    with override_settings(SESSION_ARMOR_STATE_KEY=KEY, SESSION_ARMOR_REQUIRE_ESTABLISH=True):
+        with caplog.at_level(logging.WARNING, logger="session_armor.session"):
+            request, response = visit(ALICE, session, now=NOW + 20)
+
+    assert response.status_code == 302
+    assert request.session_assurance.reason == "session_revoked"
+    assert "override get_impersonator()" in caplog.text
+
+
+@pytest.mark.parametrize("lifetime", [86_401, 31_536_000])
+def test_an_impersonation_is_never_configured_for_longer_than_a_day(lifetime: int) -> None:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+
+    with override_settings(SESSION_ARMOR_IMPERSONATION_LIFETIME=lifetime):
+        with pytest.raises(SessionConfigurationError, match="no greater than one day"):
+            with at(NOW + 10), sessions.impersonate(request, ALICE, reason="ticket 4711"):
+                request.user = ALICE
+        assert "session_armor.E001" in [message.id for message in checks.check_configuration()]
+    with pytest.raises(SessionConfigurationError, match="no greater than one day"):
+        SessionArmorConfig(state_key=KEY, impersonation_lifetime=lifetime)
+    with override_settings(SESSION_ARMOR_IMPERSONATION_LIFETIME=86_400):
+        with at(NOW + 10), sessions.impersonate(request, ALICE, reason="ticket 4711"):
+            request.user = ALICE

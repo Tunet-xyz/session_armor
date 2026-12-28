@@ -34,8 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `session.impersonation_failed`. Impersonation requires
   `SESSION_ARMOR_REQUIRE_ESTABLISH = True` (`require_establish=True`), and
   `establish()` refuses an impersonated session, so a second sign-in cannot
-  turn one into an ordinary session of the user. SessionArmor does not decide
-  who may impersonate whom. See `docs/impersonation.md`.
+  turn one into an ordinary session of the user, including when Django's
+  `login()` flushes the session first. The session ends with its actor: it
+  is terminated when the actor is revoked, deactivated or removed
+  (`get_impersonator()`), and the lifetime is never configured above a day.
+  SessionArmor does not decide who may impersonate whom. See
+  `docs/impersonation.md`.
 - `StepUpRequirement` and every `require_trusted_session` take
   `allow_impersonation`. By default an impersonated session meets no
   requirement about how or when the user authenticated (`max_age`,
@@ -130,7 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `connect()` establishes every login with them and records a
   re-authentication through allauth's views when it happens. A code sent by
   e-mail or SMS is recorded as `code`, never as `otp`. See "With
-  django-allauth" in `docs/step-up.md`.
+  django-allauth" in `docs/step-up.md`. Methods are read only from a django-allauth
+  release that ties its authentication records to a user; with an older one
+  the bridge reads none and logs a warning.
 - `SESSION_ARMOR_CLIENT_IP_HEADER` (`client_ip_header` on `SessionArmorConfig`)
   names a header in which a CDN writes the one client address, such as
   `CF-Connecting-IP`, as an alternative to counting `X-Forwarded-For` hops.
