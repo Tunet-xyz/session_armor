@@ -54,14 +54,14 @@
       "data": {
         "middleware": ["session_armor.adapters.django.SessionSecurityMiddleware", "session_armor.adapters.django.AuditMiddleware", "session_armor.adapters.django.GateMiddleware"],
         "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode", "AuditSealer", "AuditLogReport", "StepUpRequirement", "SessionGuard", "SessionArmorConfig", "SessionIdentity", "ClientContext", "SessionVerdict", "SessionRecord", "SessionRegistry", "InMemorySessionRegistry", "SessionLimitExceeded"],
-        "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY", "SESSION_ARMOR_BIND_IPV4_PREFIX", "SESSION_ARMOR_BIND_IPV6_PREFIX", "SESSION_ARMOR_REGISTRY", "SESSION_ARMOR_MAX_SESSIONS", "SESSION_ARMOR_SESSION_LIMIT_ACTION", "SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL", "SESSION_ARMOR_USER_AGENT_BINDING", "SESSION_ARMOR_BINDING_ENFORCEMENT", "SESSION_ARMOR_CLIENT_IP_HEADER", "SESSION_ARMOR_PROXY_SECRET_HEADER", "SESSION_ARMOR_PROXY_SECRETS"],
+        "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY", "SESSION_ARMOR_BIND_IPV4_PREFIX", "SESSION_ARMOR_BIND_IPV6_PREFIX", "SESSION_ARMOR_REGISTRY", "SESSION_ARMOR_MAX_SESSIONS", "SESSION_ARMOR_SESSION_LIMIT_ACTION", "SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL", "SESSION_ARMOR_USER_AGENT_BINDING", "SESSION_ARMOR_BINDING_ENFORCEMENT", "SESSION_ARMOR_CLIENT_IP_HEADER", "SESSION_ARMOR_PROXY_SECRET_HEADER", "SESSION_ARMOR_PROXY_SECRETS", "SESSION_ARMOR_NIST_AAL"],
         "extensionPoints": ["exempt_paths", "get_fingerprint_factors(request)", "binding_digests(request)", "get_critical_claims(user)", "rebaseline_claims(request, user=None, *, refresh_assurance=False)", "refresh_assurance(request, user=None)", "establish(request, user=None)", "SessionSecurityMiddleware.establish_on_login (user_logged_in receiver)", "get_sessions_valid_after(user)", "get_login_url(request)", "SessionSecurityMiddleware.has_state(session)", "SessionSecurityMiddleware.discard_state(session)", "get_user_identity(request)", "AuditMiddleware.get_audit_path(request)", "GateMiddleware.check(request) -> GateDecision", "GateMiddleware.on_reject(request, decision)", "GateMiddleware.get_state_version(request)", "GateMiddleware.get_cached_decision(request)", "GateMiddleware.error_cache_ttl", "GateMiddleware.follow_session_exemptions"],
         "agentAccess": {
           "canUse": ["public README", "installed package imports", "user-provided settings snippets", "redacted audit examples"],
           "cannotUse": ["private source code", "production sessions", "raw personal data", "unapproved security policy changes"]
         },
         "djangoApp": "session_armor.adapters.django (optional; registers the system checks)",
-        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019", "session_armor.W020"],
+        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.E007", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019", "session_armor.W020", "session_armor.W021", "session_armor.W022", "session_armor.W023", "session_armor.W024"],
         "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "session_ended", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"],
         "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"],
         "viewDecorators": ["session_armor.adapters.django.require_trusted_session"],
@@ -214,6 +214,12 @@
           "goal": "Make IP binding see the client behind a CDN that writes the client address in one header: set SESSION_ARMOR_CLIENT_IP_HEADER and the CDN's networks (recipe behind_a_cdn).",
           "modes": ["mcp-tools", "python-api"],
           "approval": "required: the header is trusted from the listed networks, so the user must confirm the origin is closed to everything but their own CDN configuration"
+        },
+        {
+          "id": "compare_with_nist_800_63b",
+          "goal": "Show where a Django deployment's session timeouts and session cookie are outside NIST SP 800-63B-4 for an assurance level: set SESSION_ARMOR_NIST_AAL and read session_armor.W021 to W024 from manage.py check --deploy; outside Django call session_armor.nist.timeout_findings(aal, absolute_timeout=..., idle_timeout=...). docs/nist-800-63b.md maps each session requirement.",
+          "modes": ["mcp-tools", "library"],
+          "approval": "required before changing SESSION_COOKIE_NAME (every user is signed out once) or a timeout; never tell the user the application meets an assurance level: the checks compare settings, and the level depends on how users authenticate"
         }
       ]
     },
@@ -455,6 +461,12 @@
             "effect": "The values accepted in SESSION_ARMOR_PROXY_SECRET_HEADER, compared in constant time.",
             "guidance": "Read them from a secret manager or the environment, never from the repository. List the new and the old value while the CDN is being changed over, then remove the old one."
           },
+          "SESSION_ARMOR_NIST_AAL": {
+            "default": null,
+            "type": "1, 2, 3 or None",
+            "effect": "The NIST SP 800-63B-4 authenticator assurance level that manage.py check --deploy compares the deployment with: timeouts over the level's limits (session_armor.W021) and the session cookie's prefix, lifetime and contents (W022 to W024). It changes nothing at run time.",
+            "guidance": "Set it only to the level the user says the application must meet. A clean check shows that these settings are within the level's limits; it does not show that the application meets the level, which depends on how users authenticate. See docs/nist-800-63b.md."
+          },
           "SESSION_ARMOR_STATE_KEY": {
             "default": "SECRET_KEY",
             "type": "string or bytes, at least 16 bytes",
@@ -657,6 +669,31 @@
             "meaning": "SESSION_ARMOR_REQUIRE_BINDING is False.",
             "fix": "Set it to True and keep at least one binding factor."
           },
+          "session_armor.E007": {
+            "level": "error",
+            "meaning": "SESSION_ARMOR_NIST_AAL is not 1, 2, 3 or None.",
+            "fix": "Set it to the NIST SP 800-63B-4 assurance level the deployment is compared with, or remove it."
+          },
+          "session_armor.W021": {
+            "level": "warning (deploy)",
+            "meaning": "Only with SESSION_ARMOR_NIST_AAL set: SESSION_ARMOR_ABSOLUTE_TIMEOUT or SESSION_ARMOR_IDLE_TIMEOUT is longer than NIST SP 800-63B-4 gives that level (AAL1: 30 days overall; AAL2: 24 hours and 1 hour; AAL3: 12 hours, a requirement, and 15 minutes).",
+            "fix": "Lower the timeout, or document why the application differs."
+          },
+          "session_armor.W022": {
+            "level": "warning (deploy)",
+            "meaning": "Only with SESSION_ARMOR_NIST_AAL set: SESSION_COOKIE_NAME has no __Host- prefix, or has it with SESSION_COOKIE_PATH other than '/' or a SESSION_COOKIE_DOMAIN, which makes browsers refuse the cookie.",
+            "fix": "Set SESSION_COOKIE_NAME = '__Host-sessionid' with SESSION_COOKIE_SECURE = True, SESSION_COOKIE_PATH = '/' and no SESSION_COOKIE_DOMAIN. Renaming the cookie signs every user out once, so tell the user before changing it."
+          },
+          "session_armor.W023": {
+            "level": "warning (deploy)",
+            "meaning": "Only with SESSION_ARMOR_NIST_AAL set: SESSION_COOKIE_AGE is longer than SESSION_ARMOR_ABSOLUTE_TIMEOUT, so the browser keeps the cookie after the session has ended. The timeout is enforced on the server either way.",
+            "fix": "Set SESSION_COOKIE_AGE to SESSION_ARMOR_ABSOLUTE_TIMEOUT."
+          },
+          "session_armor.W024": {
+            "level": "warning (deploy)",
+            "meaning": "Only with SESSION_ARMOR_NIST_AAL set: sessions are stored in signed cookies, which hold the session's data signed but readable.",
+            "fix": "Use a server-side session backend, or make sure nothing personal is stored in the session."
+          },
           "session_armor.W020": {
             "level": "warning (deploy)",
             "meaning": "SESSION_ARMOR_CLIENT_IP_HEADER is set, a trusted network is public and no SESSION_ARMOR_PROXY_SECRET_HEADER is set: a CDN's addresses are shared by its other customers, so the address alone does not show the request came through the user's configuration.",
@@ -738,7 +775,7 @@
     {
       "name": "review_settings",
       "title": "Review Session Settings",
-      "description": "Return each finding, with its ID and fix, of SessionArmor's own Django system checks (the deployment ones included) run over settings you pass. Accepts SESSION_ARMOR_* settings, MIDDLEWARE, SESSION_ENGINE, the SESSION_COOKIE_* flags, SECRET_KEY, SECRET_KEY_FALLBACKS, SECURE_PROXY_SSL_HEADER and USE_X_FORWARDED_HOST. Replace every key with a placeholder of the same length; values are never returned. Needs Django installed.",
+      "description": "Return each finding, with its ID and fix, of SessionArmor's own Django system checks (the deployment ones included) run over settings you pass. Accepts SESSION_ARMOR_* settings, MIDDLEWARE, SESSION_ENGINE, the SESSION_COOKIE_* settings, SESSION_EXPIRE_AT_BROWSER_CLOSE, SECRET_KEY, SECRET_KEY_FALLBACKS, SECURE_PROXY_SSL_HEADER and USE_X_FORWARDED_HOST. Replace every key with a placeholder of the same length; values are never returned. Needs Django installed.",
       "executionMode": "local-read",
       "inputSchema": {
         "type": "object",

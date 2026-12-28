@@ -24,6 +24,12 @@ DJANGO_REVIEW_SETTINGS = frozenset(
         "SESSION_COOKIE_SECURE",
         "SESSION_COOKIE_HTTPONLY",
         "SESSION_COOKIE_SAMESITE",
+        # Read only with SESSION_ARMOR_NIST_AAL, for the cookie's prefix and lifetime.
+        "SESSION_COOKIE_NAME",
+        "SESSION_COOKIE_PATH",
+        "SESSION_COOKIE_DOMAIN",
+        "SESSION_COOKIE_AGE",
+        "SESSION_EXPIRE_AT_BROWSER_CLOSE",
         "SECURE_PROXY_SSL_HEADER",
         "USE_X_FORWARDED_HOST",
     }
@@ -384,9 +390,10 @@ def _review_result(contract: Mapping[str, Any], arguments: dict[str, Any]) -> di
             from ..registry import InMemorySessionRegistry
 
             values["SESSION_ARMOR_REGISTRY"] = InMemorySessionRegistry()
-        elif isinstance(values.get("SESSION_ARMOR_REGISTRY"), str) and values[
-            "SESSION_ARMOR_REGISTRY"
-        ]:
+        elif (
+            isinstance(values.get("SESSION_ARMOR_REGISTRY"), str)
+            and values["SESSION_ARMOR_REGISTRY"]
+        ):
             # A dotted path would be imported by the checks. Review the other
             # registry settings against a stand-in instead.
             from ..registry import SessionRecord

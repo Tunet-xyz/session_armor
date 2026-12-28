@@ -221,6 +221,7 @@ until the next sign-in. Do not rely on it as an exact licence counter.
 | `SESSION_ARMOR_CLIENT_IP_HEADER` | `None` | A header in which your CDN writes the one client address. Read only from `SESSION_ARMOR_TRUSTED_PROXY_CIDRS`, with the proxy depth at `0`. See [Behind a CDN](#behind-a-cdn). |
 | `SESSION_ARMOR_PROXY_SECRET_HEADER` | `None` | A header in which your CDN or proxy sends a secret to the origin. A request from `SESSION_ARMOR_TRUSTED_PROXY_CIDRS` without one of the secrets has no client address. With the client-address header or a proxy depth. See [A secret from your CDN](#a-secret-from-your-cdn). |
 | `SESSION_ARMOR_PROXY_SECRETS` | `()` | The accepted values: one to eight strings of 32 to 512 visible ASCII characters, without a comma. Read them from a secret manager. |
+| `SESSION_ARMOR_NIST_AAL` | `None` | `1`, `2` or `3`: `manage.py check --deploy` then reports where the timeouts and the session cookie are outside NIST SP 800-63B-4 for that level. Changes nothing at run time. See [NIST SP 800-63B-4](nist-800-63b.md). |
 | `SESSION_ARMOR_USER_AGENT_BINDING` | `"exact"` | `"stable"` binds to the User-Agent without its version numbers, so a browser update does not end the session. See [User-Agent binding](#user-agent-binding). |
 | `SESSION_ARMOR_BINDING_ENFORCEMENT` | `"enforce"` | `"observe"` audits a binding change and keeps the session. See [Observing before you enforce](#observing-before-you-enforce). |
 

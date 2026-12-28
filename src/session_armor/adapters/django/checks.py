@@ -22,6 +22,7 @@ from django.utils.module_loading import import_string
 
 from ...binding import OBSERVE
 from ...exceptions import SessionConfigurationError
+from ...nist import AAL_LIMITS, timeout_findings
 from ...registry import InMemorySessionRegistry
 from .gate import GateMiddleware
 from .session import (
@@ -50,6 +51,96 @@ _AUTH_MIDDLEWARE = "django.contrib.auth.middleware.AuthenticationMiddleware"
 _SIGNED_COOKIES = "django.contrib.sessions.backends.signed_cookies"
 _DATABASE_REGISTRY_MODULE = "session_armor.adapters.django.registry.store"
 _DATABASE_REGISTRY = _DATABASE_REGISTRY_MODULE + ".DatabaseSessionRegistry"
+
+
+def _nist_aal() -> int | None:
+    """The level ``check --deploy`` compares the deployment with, or None."""
+
+    value = getattr(settings, "SESSION_ARMOR_NIST_AAL", None)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value not in AAL_LIMITS:
+        raise SessionConfigurationError("SESSION_ARMOR_NIST_AAL must be 1, 2, 3 or None.")
+    return value
+
+
+def _nist_warnings(aal: int) -> list[CheckMessage]:
+    """Where the deployment is outside NIST SP 800-63B-4 for ``aal``."""
+
+    messages: list[CheckMessage] = []
+    absolute_timeout = _seconds("SESSION_ARMOR_ABSOLUTE_TIMEOUT", 28_800)
+    for finding in timeout_findings(
+        aal,
+        absolute_timeout=absolute_timeout,
+        idle_timeout=_seconds("SESSION_ARMOR_IDLE_TIMEOUT", 1_800),
+    ):
+        messages.append(
+            Warning(
+                f"{finding.message} (NIST SP 800-63B-4, section {finding.section}; "
+                f"SESSION_ARMOR_NIST_AAL = {aal}.)",
+                hint="Lower SESSION_ARMOR_ABSOLUTE_TIMEOUT or SESSION_ARMOR_IDLE_TIMEOUT, "
+                "or document why the application differs.",
+                id="session_armor.W021",
+            )
+        )
+    name = getattr(settings, "SESSION_COOKIE_NAME", "sessionid")
+    path = getattr(settings, "SESSION_COOKIE_PATH", "/")
+    domain = getattr(settings, "SESSION_COOKIE_DOMAIN", None)
+    prefixed = isinstance(name, str) and name.startswith("__Host-")
+    if not prefixed:
+        messages.append(
+            Warning(
+                "SESSION_COOKIE_NAME does not start with '__Host-', so a sibling "
+                "subdomain or a plain-HTTP response can set a session cookie for this "
+                "site. NIST SP 800-63B-4 (section 5.1.1) says session cookies should "
+                "have the prefix.",
+                hint="Set SESSION_COOKIE_NAME = '__Host-sessionid', with "
+                "SESSION_COOKIE_SECURE = True, SESSION_COOKIE_PATH = '/' and no "
+                "SESSION_COOKIE_DOMAIN. Renaming the cookie signs every user out once.",
+                id="session_armor.W022",
+            )
+        )
+    elif path != "/" or domain:
+        messages.append(
+            Warning(
+                "SESSION_COOKIE_NAME starts with '__Host-', but SESSION_COOKIE_PATH is "
+                "not '/' or SESSION_COOKIE_DOMAIN is set: browsers refuse such a "
+                "cookie, so nobody can stay signed in.",
+                hint="Set SESSION_COOKIE_PATH = '/' and SESSION_COOKIE_DOMAIN = None.",
+                id="session_armor.W022",
+            )
+        )
+    age = getattr(settings, "SESSION_COOKIE_AGE", 1_209_600)
+    if (
+        not getattr(settings, "SESSION_EXPIRE_AT_BROWSER_CLOSE", False)
+        and isinstance(age, int)
+        and age > absolute_timeout
+    ):
+        messages.append(
+            Warning(
+                f"SESSION_COOKIE_AGE ({age} seconds) is longer than "
+                f"SESSION_ARMOR_ABSOLUTE_TIMEOUT ({absolute_timeout} seconds), so the "
+                "browser keeps the cookie after the session has ended. NIST SP "
+                "800-63B-4 (section 5.1.1) says the cookie should expire at or soon "
+                "after the session does. The timeout itself is enforced on the server "
+                "either way.",
+                hint="Set SESSION_COOKIE_AGE to SESSION_ARMOR_ABSOLUTE_TIMEOUT.",
+                id="session_armor.W023",
+            )
+        )
+    if getattr(settings, "SESSION_ENGINE", "") == _SIGNED_COOKIES:
+        messages.append(
+            Warning(
+                "Sessions are stored in signed cookies: the cookie holds the session's "
+                "data, signed but readable by anyone who has it. NIST SP 800-63B-4 "
+                "(section 5.1.1) says a session cookie should hold only an opaque "
+                "string and shall not hold personal information in cleartext.",
+                hint="Use a server-side session backend, or make sure nothing personal "
+                "is stored in the session.",
+                id="session_armor.W024",
+            )
+        )
+    return messages
 
 
 def _forgets_on_logout() -> bool:
@@ -305,6 +396,17 @@ def check_configuration(app_configs: object = None, **kwargs: object) -> list[Ch
         )
     armor, middleware = installed or (None, SessionSecurityMiddleware)
     messages.extend(_setting_errors(middleware))
+    try:
+        _nist_aal()
+    except SessionConfigurationError as error:
+        messages.append(
+            Error(
+                str(error),
+                hint="It names the NIST SP 800-63B-4 assurance level that "
+                "manage.py check --deploy compares this deployment with.",
+                id="session_armor.E007",
+            )
+        )
     messages.extend(_order_errors(entries, armor))
     return messages
 
@@ -360,6 +462,8 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
         proxy_networks = _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ()))
         registry = _registry_settings()[0]
         observing = _binding_enforcement() == OBSERVE
+        nist_aal = _nist_aal()
+        nist = [] if nist_aal is None else _nist_warnings(nist_aal)
     except SessionConfigurationError:
         # check_configuration() reports the invalid setting itself.
         return messages
@@ -485,4 +589,5 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
                 id="session_armor.W019",
             )
         )
+    messages.extend(nist)
     return messages

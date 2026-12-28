@@ -122,9 +122,7 @@ def test_an_empty_review_reports_the_defaults() -> None:
 
 def test_a_dedicated_state_key_is_reviewed_without_a_secret_key() -> None:
     for secret_key in ("", None):
-        result = review(
-            {**HARDENED, "SECRET_KEY": secret_key, "SESSION_ARMOR_STATE_KEY": "s" * 16}
-        )
+        result = review({**HARDENED, "SECRET_KEY": secret_key, "SESSION_ARMOR_STATE_KEY": "s" * 16})
 
         assert finding_ids(result) == ["session_armor.W013"]
         (finding,) = result["structuredContent"]["findings"]
@@ -155,7 +153,14 @@ def test_only_django_and_session_armor_middleware_is_imported(
     result = review(
         {
             **HARDENED,
-            "MIDDLEWARE": [SESSIONS, "antigravity.Middleware", AUTH, 7, "myapp.security.Gate", ARMOR],
+            "MIDDLEWARE": [
+                SESSIONS,
+                "antigravity.Middleware",
+                AUTH,
+                7,
+                "myapp.security.Gate",
+                ARMOR,
+            ],
         }
     )
 
@@ -198,6 +203,24 @@ def test_every_setting_the_package_reads_can_be_reviewed() -> None:
 
     assert result["isError"] is False or "could not be reviewed" in result["content"][0]["text"]
     assert "not settings SessionArmor reads" not in result["content"][0]["text"]
+
+
+def test_a_nist_level_adds_its_findings_to_the_review() -> None:
+    assert finding_ids(review(HARDENED)) == []
+
+    found = finding_ids(review({**HARDENED, "SESSION_ARMOR_NIST_AAL": 3}))
+    # Thirty idle minutes against fifteen, no cookie prefix, and Django's two-week cookie.
+    assert found == ["session_armor.W021", "session_armor.W022", "session_armor.W023"]
+
+    aligned = {
+        **HARDENED,
+        "SESSION_ARMOR_NIST_AAL": 3,
+        "SESSION_ARMOR_IDLE_TIMEOUT": 900,
+        "SESSION_COOKIE_NAME": "__Host-sessionid",
+        "SESSION_COOKIE_AGE": 28_800,
+    }
+    assert finding_ids(review(aligned)) == []
+    assert finding_ids(review({**aligned, "SESSION_ARMOR_NIST_AAL": 4})) == ["session_armor.E007"]
 
 
 @pytest.mark.parametrize("middleware", ["not-a-list", {"a": 1}, 5])
@@ -285,8 +308,9 @@ def test_a_recipe_is_returned_as_its_summary_and_code_and_text_as_text() -> None
     assert reference("recipes", "revoke_sessions")["content"][0]["text"] == (
         f"{recipe['summary']}\n\n{recipe['code']}"
     )
-    assert reference("quantum-readiness", "what_to_do")["content"][0]["text"] == (
-        REFERENCE["quantum-readiness"]["what_to_do"]
+    assert (
+        reference("quantum-readiness", "what_to_do")["content"][0]["text"]
+        == (REFERENCE["quantum-readiness"]["what_to_do"])
     )
 
 

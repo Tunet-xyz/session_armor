@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- NIST SP 800-63B-4: `docs/nist-800-63b.md` lines up the publication's session
+  requirements with what SessionArmor does and what stays with the
+  application. `SESSION_ARMOR_NIST_AAL = 1`, `2` or `3` makes
+  `manage.py check --deploy` report a timeout longer than that level's limit
+  (`session_armor.W021`), a session cookie without the `__Host-` prefix
+  (`W022`), a cookie that outlives the session (`W023`) and session data held
+  in a signed cookie (`W024`); an invalid value is `session_armor.E007`. The
+  setting is off by default and changes nothing at run time.
+  `session_armor.nist.timeout_findings()` makes the timeout comparison for
+  any framework.
 - `SessionGuard`, the session checks as a framework-neutral engine: binding to
   the client and the user's critical claims, idle and absolute timeouts,
   server-side revocation, key rotation, and a `session.terminated` audit event

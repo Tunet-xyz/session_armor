@@ -92,7 +92,8 @@ authentication and protects no session) and the warning `session_armor.W015`
   checked, and no setting value is ever returned.
 - Only `SESSION_ARMOR_*` settings, `MIDDLEWARE`, `SESSION_ENGINE`,
   `SESSION_COOKIE_SECURE`, `SESSION_COOKIE_HTTPONLY`, `SESSION_COOKIE_SAMESITE`,
-  `SECRET_KEY`, `SECRET_KEY_FALLBACKS`, `SECURE_PROXY_SSL_HEADER`, and
+  `SESSION_COOKIE_NAME`, `SESSION_COOKIE_PATH`, `SESSION_COOKIE_DOMAIN`,
+  `SESSION_COOKIE_AGE`, `SESSION_EXPIRE_AT_BROWSER_CLOSE`, `SECRET_KEY`, `SECRET_KEY_FALLBACKS`, `SECURE_PROXY_SSL_HEADER`, and
   `USE_X_FORWARDED_HOST` are accepted. Any other name is refused, which also
   catches a misspelled `SESSION_ARMOR_*` setting.
 - Settings left out take their defaults. Without `MIDDLEWARE` the order is not

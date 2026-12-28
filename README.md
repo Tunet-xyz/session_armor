@@ -134,6 +134,10 @@ SESSION_ARMOR_CLIENT_IP_HEADER = None  # e.g. "CF-Connecting-IP"
 # from its shared addresses is shown to come through your configuration.
 SESSION_ARMOR_PROXY_SECRET_HEADER = None  # e.g. "X-Origin-Auth"
 SESSION_ARMOR_PROXY_SECRETS = ()          # from a secret manager
+# New after 1.2. 1, 2 or 3: check --deploy then reports where the timeouts and
+# the session cookie are outside NIST SP 800-63B-4 for that assurance level.
+# It changes nothing at run time (docs/nist-800-63b.md).
+SESSION_ARMOR_NIST_AAL = None
 
 # 1.3 or later (docs/sessions.md)
 SESSION_ARMOR_BIND_IPV4_PREFIX = 32   # 24 to 32; 32 binds the exact address
@@ -220,6 +224,8 @@ arrives.
 | `session_armor.W019` | `SESSION_ARMOR_BINDING_ENFORCEMENT` is `"observe"`: a binding change is audited and the session is not ended |
 | `session_armor.W020` | `SESSION_ARMOR_CLIENT_IP_HEADER` is believed from public networks and no `SESSION_ARMOR_PROXY_SECRET_HEADER` is set |
 | `session_armor.E006` | `SESSION_ARMOR_REGISTRY` is the database registry, but its app is not in `INSTALLED_APPS` |
+| `session_armor.E007` | `SESSION_ARMOR_NIST_AAL` is not `1`, `2`, `3` or `None` |
+| `session_armor.W021` to `W024` | Only with `SESSION_ARMOR_NIST_AAL` set: a timeout over the level's limit, a session cookie without the `__Host-` prefix, a cookie that outlives the session, session data held in the cookie ([NIST SP 800-63B-4](https://github.com/Tunet-xyz/session_armor/blob/main/docs/nist-800-63b.md)) |
 
 Silence one you have decided to accept with Django's `SILENCED_SYSTEM_CHECKS`.
 Order checks need the middleware to be importable and compare against Django's
