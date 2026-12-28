@@ -239,9 +239,18 @@ cannot fill the store.
 filling their sessions. Prefer `"evict_oldest"` unless a rule you must follow
 requires the other.
 
-The limit is checked when a session is established. Two sign-ins that arrive at
-the same moment can both pass the check, leaving the user one over the limit
-until the next sign-in. Do not rely on it as an exact licence counter.
+The limit is checked when a session is established, and again once its record
+is stored. Two sign-ins that arrive at the same moment can both pass the first
+check; at the second, each can see the other's record. With `"evict_oldest"`
+the stalest beyond the limit are then ended, which can be one of the two: its
+next request is refused with `session_ended`. With `"refuse"` a sign-in that
+sees the other's is refused, which can refuse both.
+
+That needs a registry whose writes are visible to the next read from another
+server. With the database registry inside a transaction that is still open
+(`ATOMIC_REQUESTS`), neither sign-in sees the other's record, and the user can
+be one over the limit until the next sign-in. Do not rely on it as an exact
+licence counter.
 
 ## Settings
 

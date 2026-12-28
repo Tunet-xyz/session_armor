@@ -1003,10 +1003,15 @@ class SessionGuard:
         identifier = self._identifier(nonce, subject)
         if ledger.check(subject, identifier, now):
             return True
-        return any(
+        if not self._fallbacks:
+            return False
+        if any(
             ledger.migrate(subject, self._identifier(nonce, subject, key), identifier)
             for key in self._fallbacks
-        )
+        ):
+            return True
+        # Another request of this session may have moved the record just now.
+        return ledger.check(subject, identifier, now)
 
     def _link_subject(self, target: str, key: bytes | None = None) -> str:
         """The subject an impersonation of ``target`` keeps its link under."""

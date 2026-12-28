@@ -239,6 +239,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first. Such a line, and an audit line whose event is cut short or is
   not JSON, is now reported as altered (`invalid`) instead of verified or
   ignored. `parse_audit_line()` returns `None` for them.
+- The session limit is applied again once a new session's record is stored.
+  Two sign-ins at the same moment could each see room and leave the user
+  over `SESSION_ARMOR_MAX_SESSIONS` until the next sign-in; now the stalest
+  beyond the limit are ended (`evict_oldest`) or the sign-in is refused
+  (`refuse`). Records seen at the same time are listed in one order on every
+  server, and an evicted session is reported once. The database registry
+  inside an open transaction is the remaining case, and is documented.
 
 ### Changed
 

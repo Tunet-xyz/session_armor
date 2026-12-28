@@ -960,12 +960,18 @@ class SessionSecurityMiddleware:
         identifier = _mac("session-armor:identifier:v1", (nonce, subject))
         if ledger.check(subject, identifier, now):
             return True
-        return any(
+        fallbacks = _fallback_keys()
+        if not fallbacks:
+            return False
+        if any(
             ledger.migrate(
                 subject, _mac("session-armor:identifier:v1", (nonce, subject), key=key), identifier
             )
-            for key in _fallback_keys()
-        )
+            for key in fallbacks
+        ):
+            return True
+        # Another request of this session may have moved the record just now.
+        return ledger.check(subject, identifier, now)
 
     def _register(self, request, user, now: float) -> None:
         ledger = _session_ledger()

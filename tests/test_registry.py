@@ -969,3 +969,113 @@ def test_ending_a_session_needs_text_identifiers() -> None:
         engine.end_session("alice", ["s1"])  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="must be strings"):
         engine.end_session(5, "s1")  # type: ignore[arg-type]
+
+
+# --- found in review: sign-ins at the same moment and the limit --------------------------------
+
+
+class _Racing(InMemorySessionRegistry):
+    """Two sign-ins read the subject's records before either stores its own."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._together = threading.Barrier(2, timeout=5)
+        self._seen = threading.local()
+
+    def records(self, subject: str):  # type: ignore[no-untyped-def]
+        found = super().records(subject)
+        if not getattr(self._seen, "once", False):
+            self._seen.once = True
+            self._together.wait()
+        return found
+
+
+def _race(action: str, *, existing: int) -> tuple[list[tuple[str, str, list[str]]], list[str]]:
+    registry = _Racing()
+    book = ledger(registry, max_sessions=1, limit_action=action)
+    for index in range(existing):
+        InMemorySessionRegistry.add(registry, record(f"old{index}", last_seen_at=NOW))
+    outcomes: list[tuple[str, str, list[str]]] = []
+
+    def sign_in(name: str) -> None:
+        try:
+            fresh = record(name, established_at=NOW + 5, last_seen_at=NOW + 5)
+            ended = book.register(fresh, NOW + 5)
+            outcomes.append((name, "ok", [old.session_identifier for old in ended]))
+        except SessionLimitExceeded:
+            outcomes.append((name, "refused", []))
+
+    threads = [threading.Thread(target=sign_in, args=(name,)) for name in ("a", "b")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    live = sorted(
+        entry.session_identifier for entry in InMemorySessionRegistry.records(registry, "alice")
+    )
+    return sorted(outcomes), live
+
+
+def test_two_sign_ins_at_the_same_moment_do_not_exceed_the_limit() -> None:
+    outcomes, live = _race("evict_oldest", existing=1)
+
+    # One session lives, and every session that was ended is reported once.
+    assert live == ["b"]
+    assert [status for _name, status, _ended in outcomes] == ["ok", "ok"]
+    assert sorted(ended for _name, _status, gone in outcomes for ended in gone) == ["a", "old0"]
+
+
+def test_two_sign_ins_at_the_same_moment_are_never_both_kept_when_one_is_refused() -> None:
+    for _ in range(20):
+        outcomes, live = _race("refuse", existing=0)
+
+        # At most the one the limit allows; a sign-in that saw the other's is refused.
+        kept = [name for name, status, _ended in outcomes if status == "ok"]
+        assert len(live) <= 1 and live == kept
+
+
+def test_a_sign_in_alone_is_not_affected_by_the_second_look() -> None:
+    book = ledger(max_sessions=2)
+    assert book.register(record("s1"), NOW) == ()
+    assert book.register(record("s2", established_at=NOW + 1, last_seen_at=NOW + 1), NOW + 1) == ()
+    (ended,) = book.register(record("s3", established_at=NOW + 2, last_seen_at=NOW + 2), NOW + 2)
+    assert ended.session_identifier == "s1"
+
+    refusing = ledger(max_sessions=1, limit_action="refuse")
+    refusing.register(record("s1"), NOW)
+    with pytest.raises(SessionLimitExceeded):
+        refusing.register(record("s2"), NOW)
+    assert [entry.session_identifier for entry in refusing.live("alice", NOW)] == ["s1"]
+
+
+def test_records_seen_at_the_same_time_are_listed_in_one_order_everywhere() -> None:
+    for order in (("s1", "s2", "s3"), ("s3", "s1", "s2")):
+        book = ledger()
+        for name in order:
+            book.registry.add(record(name))
+        listed = [entry.session_identifier for entry in book.live("alice", NOW)]
+        assert listed == ["s3", "s2", "s1"]
+
+
+def test_a_record_another_request_just_moved_is_found_after_a_rotation() -> None:
+    store = InMemorySessionRegistry()
+    old = guard(store)
+    session = sign_in(old, LAPTOP, now=NOW)
+    rotated = SessionGuard(
+        SessionArmorConfig(state_key="n" * 32, state_key_fallbacks=[KEY], require_establish=True),
+        registry=store,
+    )
+    nonce = str(session["_sa_nonce"])
+    current = rotated._identifier(nonce, "alice")
+    checks = iter([False])
+    real_check = rotated._ledger.check
+
+    def check(subject: str, identifier: str, now: float) -> bool:
+        # The first look comes before the other request has stored the record.
+        return next(checks, None) is None and real_check(subject, identifier, now)
+
+    rotated._ledger.check = check  # type: ignore[method-assign]
+    # The other request of the same session has moved the record already.
+    assert rotated._ledger.migrate("alice", old._identifier(nonce, "alice"), current)
+
+    assert rotated._registered(nonce, "alice", NOW + 1)

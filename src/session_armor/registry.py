@@ -259,7 +259,16 @@ class SessionLedger:
                 self.registry.remove(subject, record.session_identifier)
             else:
                 live.append(record)
-        live.sort(key=lambda record: (record.last_seen_at, record.established_at), reverse=True)
+        # The identifier settles a tie, so that two servers that look at the
+        # same records agree on which is the stalest.
+        live.sort(
+            key=lambda record: (
+                record.last_seen_at,
+                record.established_at,
+                record.session_identifier,
+            ),
+            reverse=True,
+        )
         return tuple(live)
 
     def register(self, record: SessionRecord, now: float) -> tuple[SessionRecord, ...]:
@@ -267,9 +276,16 @@ class SessionLedger:
 
         Returns the sessions that were ended to make room. Raises
         :class:`SessionLimitExceeded`, having stored nothing, when the limit
-        refuses the session. Two sign-ins at the same moment can each see room
-        and leave the subject one over the limit until the next sign-in; a
-        registry that needs an exact limit must enforce it in its store.
+        refuses the session.
+
+        Two sign-ins at the same moment can each see room. So the limit is
+        applied again once the record is stored, when each can see the
+        other's: with ``evict_oldest`` the stalest beyond the limit are ended,
+        which can be one of the two, and with ``refuse`` this session is
+        refused, which can refuse both. That holds for a registry whose
+        writes are visible to the next read from another server; one that
+        writes inside a transaction still open can leave the subject over the
+        limit until the next sign-in.
         """
 
         others = [
@@ -286,11 +302,27 @@ class SessionLedger:
         elif len(others) >= MAX_SESSIONS_PER_SUBJECT:
             evicted = others[MAX_SESSIONS_PER_SUBJECT - 1 :]
         # Make room first: if a record cannot be removed, nothing is added and
-        # no record is left without a session.
-        for old in evicted:
-            self.registry.remove(old.subject, old.session_identifier)
+        # no record is left without a session. One that another sign-in
+        # already removed is that sign-in's to report.
+        ended = [
+            old
+            for old in evicted
+            if self.registry.remove(old.subject, old.session_identifier)
+        ]
         self.registry.add(record)
-        return tuple(evicted)
+        if self._max_sessions is not None:
+            after = self.live(record.subject, now)
+            if len(after) > self._max_sessions:
+                # Stored by another sign-in between the reading and the writing.
+                if self._limit_action == LIMIT_REFUSE:
+                    self.registry.remove(record.subject, record.session_identifier)
+                    raise SessionLimitExceeded("The subject has too many sessions.")
+                ended.extend(
+                    old
+                    for old in after[self._max_sessions :]
+                    if self.registry.remove(old.subject, old.session_identifier)
+                )
+        return tuple(ended)
 
     def attach(self, record: SessionRecord, now: float) -> None:
         """Store a record that the session limit does not count.
