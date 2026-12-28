@@ -300,6 +300,40 @@ _PROXY_SECRET = re.compile(r"[!-+\--~]{32,512}", re.ASCII)
 _MAX_PROXY_SECRETS = 8
 
 
+_CREDENTIAL_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def credential_name(value: object) -> str:
+    """A short name for the credential that changed, as audit events carry it."""
+
+    if not isinstance(value, str) or not _CREDENTIAL_NAME.fullmatch(value):
+        raise ValueError(
+            "credential must be a short lower-case name, such as 'password' or 'mfa_removed'."
+        )
+    return value
+
+
+def ended_entry(
+    subject: str,
+    session_identifier: str | None,
+    reason: str,
+    count: int,
+    credential: str | None,
+) -> dict[str, object]:
+    """The ``session.ended`` audit event, the same from the engine and from Django."""
+
+    entry: dict[str, object] = {
+        "event": "session.ended",
+        "reason": reason,
+        "uid": sanitize_for_log(subject, max_length=500) or None,
+        "sid": None if session_identifier is None else session_identifier[:16],
+        "count": count,
+    }
+    if credential is not None:
+        entry["credential"] = credential
+    return entry
+
+
 def validate_proxy_secret(
     header: object, secrets: object, client_ip_header: str | None
 ) -> tuple[str | None, tuple[bytes, ...]]:

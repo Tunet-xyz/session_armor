@@ -122,8 +122,42 @@ def end_others(request):
     return redirect("my-sessions")
 ```
 
+### When a password or a second factor changes
+
+Whoever knew the old password, or signed in before the second factor existed,
+should not stay signed in. Call `credential_changed()` in the view that made
+the change, after it is saved:
+
+```python
+@require_POST
+def change_password(request):
+    form = PasswordChangeForm(request.user, request.POST)
+    if form.is_valid():
+        form.save()
+        update_session_auth_hash(request, form.user)
+        sessions.credential_changed(request, credential="password")
+    ...
+```
+
+Every other session of the user ends. This request's session is kept, with a
+new key, when it is an established session of that user. From a signed-out
+browser, as at the end of a password reset, or when an administrator changes
+another user's password (`sessions.credential_changed(request, that_user)`),
+there is no session to keep and all of them end. `keep_current=False` ends
+this one too. The audit event is `session.ended` with the reason
+`credential_changed` and the `credential` you named, a short lower-case name
+of your choosing.
+
+With django-allauth, `session_armor_allauth.connect()` does this by itself for
+a password that was changed, set or reset, and for second factors when asked
+([step-up guide](step-up.md)). Django's own password views send no signal, so
+there the call is yours to make. Django already signs other browsers out
+after a password change when the user model's session hash is in use; this
+call also removes their records from the registry, covers credentials Django
+does not know about, and leaves the audit event.
+
 `sessions.end_all_sessions(user)` ends every session of a user: for an
-administrator's action, or after a password change. Pass your subclass as
+administrator's action. Pass your subclass as
 `middleware=` to each function if `MIDDLEWARE` lists one.
 
 Protect these views like any other that changes an account: require a POST with
@@ -295,6 +329,7 @@ guard = SessionGuard(
 | `guard.end_session(subject, session_identifier)` | End one session |
 | `guard.end_other_sessions(subject, keep)` | End every session except `keep` |
 | `guard.end_all_sessions(subject)` | End every session |
+| `guard.credential_changed(subject, keep=None, credential="password")` | After a password or second factor changed: end every session except `keep`, audited as `credential_changed` |
 | `guard.sign_out(session, identity)` | At logout: remove the record and the state. `False` when the registry failed |
 
 The adapters wrap the last one: `sign_out_session(request, identity)` in
@@ -321,7 +356,8 @@ when an audit signing key is set:
 
 | Field | Value |
 | --- | --- |
-| `reason` | `ended_on_request` (a user or administrator ended it) or `session_limit` |
+| `reason` | `ended_on_request` (a user or administrator ended it), `session_limit`, or `credential_changed` |
+| `credential` | With `credential_changed`: what changed, as the application named it (`password`, `password_reset`, `mfa_removed`) |
 | `uid` | The subject |
 | `sid` | The first 16 characters of the session identifier, enough to match a record without naming the whole identifier |
 | `count` | With `ended_on_request` for several sessions at once: how many |

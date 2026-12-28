@@ -118,7 +118,9 @@ but is not this package's doing, and does not happen with every backend.
 **7.4.3 (level 2): after a change of an authentication factor, offer to end the
 other sessions.** `sessions.end_other_sessions(request)` keeps the session
 that made the change and ends the rest (*1.3*). The offer is a control on your
-page.
+page. `sessions.credential_changed(request)` does the same without an offer
+and names the credential in the audit event, and the django-allauth bridge
+calls it for a changed, set or reset password (*new after 1.2*).
 
 **7.4.4 (level 2): logout is visible on every signed-in page.** Yours.
 

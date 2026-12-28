@@ -28,7 +28,8 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from functools import partial
 from typing import Any
 
 from django.contrib.auth.signals import user_logged_in
@@ -37,7 +38,9 @@ from django.http.response import HttpResponseBase
 from .session import SessionSecurityMiddleware
 
 __all__ = [
+    "CREDENTIAL_CHANGES",
     "METHOD_NAMES",
+    "PASSWORD_CHANGES",
     "AllauthAuthenticationMethods",
     "AllauthSessionSecurityMiddleware",
     "authentication_methods",
@@ -182,7 +185,23 @@ class AllauthSessionSecurityMiddleware(AllauthAuthenticationMethods, SessionSecu
     """``SessionSecurityMiddleware`` that records the methods allauth verified."""
 
 
-def connect(middleware: type[Any] = AllauthSessionSecurityMiddleware) -> None:
+#: The credential changes allauth announces, by the name the audit event carries.
+CREDENTIAL_CHANGES = (
+    "password_changed",
+    "password_set",
+    "password_reset",
+    "mfa_added",
+    "mfa_removed",
+    "mfa_reset",
+)
+PASSWORD_CHANGES = CREDENTIAL_CHANGES[:3]
+
+
+def connect(
+    middleware: type[Any] = AllauthSessionSecurityMiddleware,
+    *,
+    end_other_sessions_on: Iterable[str] = PASSWORD_CHANGES,
+) -> None:
     """Connect ``middleware`` to Django's and allauth's signals. Call it once.
 
     Every login is then established with the methods allauth recorded
@@ -191,7 +210,22 @@ def connect(middleware: type[Any] = AllauthSessionSecurityMiddleware) -> None:
     needs allauth's ``authentication_step_completed`` signal, which older
     releases do not have: without it a warning is logged, logins are still
     recorded and re-authentications are not.
+
+    With a session registry, the user's other sessions are ended when allauth
+    announces one of ``end_other_sessions_on``: by default a password that
+    was changed, set or reset. Add ``"mfa_added"``, ``"mfa_removed"`` or
+    ``"mfa_reset"`` (recovery codes regenerated) to do the same for second
+    factors, which needs ``allauth.mfa``; pass ``()`` to end none. The session
+    that made the change is kept.
     """
+
+    changes = tuple(end_other_sessions_on)
+    unknown = [name for name in changes if name not in CREDENTIAL_CHANGES]
+    if unknown or isinstance(end_other_sessions_on, str):
+        raise ValueError(
+            "end_other_sessions_on takes names from "
+            f"{', '.join(CREDENTIAL_CHANGES)}; got {end_other_sessions_on!r}."
+        )
 
     if not (
         isinstance(middleware, type)
@@ -207,6 +241,24 @@ def connect(middleware: type[Any] = AllauthSessionSecurityMiddleware) -> None:
     )
     from allauth.account import signals
 
+    for name in changes:
+        if name.startswith("mfa_"):
+            try:
+                from allauth.mfa import signals as mfa_signals
+            except Exception as error:
+                raise ValueError(
+                    f"{name!r} needs allauth.mfa, with its requirements, in INSTALLED_APPS."
+                ) from error
+            signal = getattr(mfa_signals, "authenticator_" + name.removeprefix("mfa_"), None)
+        else:
+            signal = getattr(signals, name, None)
+        if signal is None:
+            raise ValueError(f"This django-allauth release has no signal for {name!r}.")
+        signal.connect(
+            partial(middleware.end_sessions_on_credential_change, credential=name),
+            weak=False,
+            dispatch_uid=f"session_armor.allauth.credential.{name}",
+        )
     step_completed = getattr(signals, "authentication_step_completed", None)
     if step_completed is None:
         logger.warning(

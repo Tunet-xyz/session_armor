@@ -180,6 +180,26 @@ re-authentication through allauth's views when it happens. With a middleware
 subclass of your own, add the `AllauthAuthenticationMethods` mixin to it and
 pass the class: `connect(AccountSessionMiddleware)`.
 
+With a [session registry](sessions.md), `connect()` also ends the user's other
+sessions when allauth announces a password that was changed, set or reset
+(*new after 1.2*). The session that made the change is kept; after a reset
+from a signed-out browser every session ends. Second factors are opt-in and
+need `allauth.mfa`:
+
+```python
+session_armor_allauth.connect(
+    end_other_sessions_on=[
+        *session_armor_allauth.PASSWORD_CHANGES,
+        "mfa_added",
+        "mfa_removed",
+        "mfa_reset",  # recovery codes regenerated
+    ]
+)
+```
+
+`end_other_sessions_on=()` ends none. A failure to end them is logged as an
+error and never fails the change that allauth has already saved.
+
 | allauth's step | Recorded as |
 | --- | --- |
 | `password` | `pwd` |

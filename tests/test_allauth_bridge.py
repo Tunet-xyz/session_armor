@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from unittest.mock import patch
@@ -27,6 +28,7 @@ from session_armor.adapters.django.allauth import (  # noqa: E402
     connect,
 )
 from session_armor.adapters.django.session import SessionSecurityMiddleware  # noqa: E402
+from session_armor.registry import InMemorySessionRegistry  # noqa: E402
 
 PASSWORD = "correct horse battery staple"
 MIDDLEWARE = [
@@ -70,6 +72,14 @@ def site(settings):
     allauth_signals.authentication_step_completed.disconnect(
         dispatch_uid="session_armor.allauth.step"
     )
+    disconnect_credential_changes()
+
+
+def disconnect_credential_changes() -> None:
+    for name in bridge.PASSWORD_CHANGES:
+        getattr(allauth_signals, name).disconnect(
+            dispatch_uid=f"session_armor.allauth.credential.{name}"
+        )
 
 
 @pytest.fixture
@@ -221,7 +231,9 @@ def test_the_window_defaults_to_allauths_login_timeout(alice, settings) -> None:
         allauth_method_names = {"password": "password"}
 
     with patch("session_armor.adapters.django.allauth.time.time", return_value=time.time() + 1):
-        assert Short(lambda request: HttpResponse()).get_authentication_methods(request, alice) == ()
+        assert (
+            Short(lambda request: HttpResponse()).get_authentication_methods(request, alice) == ()
+        )
 
 
 @pytest.mark.django_db
@@ -301,3 +313,115 @@ def test_connect_without_the_signal_still_establishes_logins(caplog) -> None:
         assert user_logged_in.has_listeners()
     finally:
         user_logged_in.disconnect(dispatch_uid="session_armor.allauth.establish")
+
+
+# --- a changed credential ends the other sessions ---------------------------------------------
+
+
+@pytest.fixture
+def registry(settings):
+    settings.SESSION_ARMOR_REGISTRY = InMemorySessionRegistry()
+    return settings.SESSION_ARMOR_REGISTRY
+
+
+def audit_events(caplog) -> list[dict]:
+    return [
+        json.loads(record.getMessage().split(" ", 1)[1])
+        for record in caplog.records
+        if record.name == "security.audit"
+    ]
+
+
+@pytest.mark.django_db
+def test_a_password_changed_through_allauth_ends_the_other_sessions(
+    registry, site, alice, caplog
+) -> None:
+    laptop, phone = browser(), Client(HTTP_USER_AGENT="Phone/1.0", REMOTE_ADDR="10.0.0.2")
+    sign_in(laptop)
+    sign_in(phone)
+    assert len(registry.records(str(alice.pk))) == 2
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        response = laptop.post(
+            "/accounts/password/change/",
+            {
+                "oldpassword": PASSWORD,
+                "password1": "a new horse 4 staple",
+                "password2": "a new horse 4 staple",
+            },
+        )
+
+    assert response.status_code == 302, response.content[:300]
+    # The record of the other session is gone, not only its Django login.
+    assert len(registry.records(str(alice.pk))) == 1
+    assert laptop.get("/evidence/").json()["status"] == "trusted"
+    # Django signs the phone out as well, because the password's hash changed.
+    assert phone.get("/evidence/").json()["status"] == "unverified"
+    (ended,) = [e for e in audit_events(caplog) if e["event"] == "session.ended"]
+    assert (ended["reason"], ended["credential"], ended["count"]) == (
+        "credential_changed",
+        "password_changed",
+        1,
+    )
+
+
+@pytest.mark.django_db
+def test_a_password_reset_from_a_signed_out_browser_ends_every_session(
+    registry, site, alice
+) -> None:
+    laptop = browser()
+    sign_in(laptop)
+    reset = RequestFactory().post("/accounts/password/reset/key/")
+    reset.session = SessionStore()
+    reset.user = alice
+
+    allauth_signals.password_reset.send(sender=type(alice), request=reset, user=alice)
+
+    assert list(registry.records(str(alice.pk))) == []
+    # This time only SessionArmor acts: the signal alone changed no password hash.
+    assert laptop.get("/evidence/").status_code == 302
+
+
+@pytest.mark.django_db
+def test_connecting_no_credential_change_leaves_the_other_sessions(registry, site, alice) -> None:
+    disconnect_credential_changes()
+    connect(end_other_sessions_on=())
+    laptop, phone = browser(), Client(HTTP_USER_AGENT="Phone/1.0", REMOTE_ADDR="10.0.0.2")
+    sign_in(laptop)
+    sign_in(phone)
+
+    allauth_signals.password_changed.send(
+        sender=type(alice), request=laptop.get("/evidence/").wsgi_request, user=alice
+    )
+
+    assert len(registry.records(str(alice.pk))) == 2
+
+
+def test_connect_takes_only_the_changes_allauth_announces() -> None:
+    for wrong in (["password"], ["password_changed", "sms_changed"], "password_changed"):
+        with pytest.raises(ValueError, match="end_other_sessions_on takes names from"):
+            connect(end_other_sessions_on=wrong)
+    assert bridge.PASSWORD_CHANGES == ("password_changed", "password_set", "password_reset")
+    assert set(bridge.PASSWORD_CHANGES) < set(bridge.CREDENTIAL_CHANGES)
+
+
+def test_a_second_factor_change_needs_allauths_mfa_application() -> None:
+    try:
+        from allauth.mfa import signals as mfa_signals
+    except Exception:
+        with pytest.raises(ValueError, match="needs allauth.mfa"):
+            connect(end_other_sessions_on=["mfa_removed"])
+    else:
+        connect(end_other_sessions_on=["mfa_added", "mfa_removed", "mfa_reset"])
+        try:
+            for name in ("added", "removed", "reset"):
+                assert getattr(mfa_signals, f"authenticator_{name}").has_listeners()
+        finally:
+            for name in ("added", "removed", "reset"):
+                getattr(mfa_signals, f"authenticator_{name}").disconnect(
+                    dispatch_uid=f"session_armor.allauth.credential.mfa_{name}"
+                )
+    user_logged_in.disconnect(dispatch_uid="session_armor.allauth.establish")
+    allauth_signals.authentication_step_completed.disconnect(
+        dispatch_uid="session_armor.allauth.step"
+    )

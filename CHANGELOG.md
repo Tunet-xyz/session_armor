@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A changed credential ends the user's other sessions.
+  `sessions.credential_changed(request, credential="password")` (Django) and
+  `SessionGuard.credential_changed(subject, keep=...)` end every other
+  session of the user, keep the one that made the change with a new key, and
+  write a `session.ended` audit event with the reason `credential_changed`
+  and the credential's name. From a signed-out browser, as after a password
+  reset, every session ends. The django-allauth bridge's `connect()` now does
+  this when allauth announces a password that was changed, set or reset, and
+  for second factors with `end_other_sessions_on=[..., "mfa_added",
+  "mfa_removed"]`; `end_other_sessions_on=()` turns it off. It needs a
+  session registry and does nothing without one.
 - NIST SP 800-63B-4: `docs/nist-800-63b.md` lines up the publication's session
   requirements with what SessionArmor does and what stays with the
   application. `SESSION_ARMOR_NIST_AAL = 1`, `2` or `3` makes

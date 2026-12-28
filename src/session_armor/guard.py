@@ -31,6 +31,8 @@ from ._primitives import (
     _stored_timestamp,
     _subkey,
     binding_address,
+    credential_name,
+    ended_entry,
     forwarded_client_ip,
     header_client_ip,
     keyed_hash,
@@ -544,6 +546,26 @@ class SessionGuard:
 
         return self._end_all(subject, None)
 
+    def credential_changed(
+        self, subject: str, *, keep: str | None = None, credential: str = "password"
+    ) -> int:
+        """End the subject's sessions because a credential changed. Returns how many.
+
+        Call it when a password was changed, set or reset, or a second factor
+        was added or removed: whoever knew the old credential, or signed in
+        before the new one existed, is signed out. ``keep`` is the identifier
+        of the session that made the change (``session_identifier()``), or
+        ``None`` to end them all, as after a reset from a signed-out browser.
+        ``credential`` names what changed in the ``session.ended`` audit
+        event, whose reason is ``credential_changed``.
+        """
+
+        if keep is not None and (not isinstance(keep, str) or not keep):
+            raise ValueError("keep must be a session identifier or None.")
+        return self._end_all(
+            subject, keep, reason="credential_changed", credential=credential_name(credential)
+        )
+
     def sign_out(self, session: MutableMapping[str, object], identity: SessionIdentity) -> bool:
         """Remove this session's record and its state. Call it at logout.
 
@@ -680,14 +702,23 @@ class SessionGuard:
             for key in self._fallbacks
         )
 
-    def _end_all(self, subject: str, keep: str | None) -> int:
+    def _end_all(
+        self,
+        subject: str,
+        keep: str | None,
+        *,
+        reason: str = "ended_on_request",
+        credential: str | None = None,
+    ) -> int:
         ended: list[str] = []
         try:
             return self._registry_ledger().end_all(subject, keep=keep, ended=ended)
         finally:
             # Also when the registry failed part of the way: those are ended.
             if ended:
-                self._audit_ended(subject, None, "ended_on_request", count=len(ended))
+                self._audit_ended(
+                    subject, None, reason, count=len(ended), credential=credential
+                )
 
     def _forget(
         self,
@@ -1159,20 +1190,21 @@ class SessionGuard:
         self._audit(entry, routine=True, what="a recorded authentication")
 
     def _audit_ended(
-        self, subject: str, session_identifier: str | None, reason: str, *, count: int = 1
+        self,
+        subject: str,
+        session_identifier: str | None,
+        reason: str,
+        *,
+        count: int = 1,
+        credential: str | None = None,
     ) -> None:
         """Record sessions ended through the registry: by the user, an
-        administrator or the session limit. ``sid`` is a prefix of the session
-        identifier, enough to match evidence without being the whole value."""
+        administrator, the session limit or a changed credential. ``sid`` is a
+        prefix of the session identifier, enough to match evidence without
+        being the whole value."""
 
         def entry() -> Mapping[str, object]:
-            return {
-                "event": "session.ended",
-                "reason": reason,
-                "uid": sanitize_for_log(subject, max_length=500) or None,
-                "sid": None if session_identifier is None else session_identifier[:16],
-                "count": count,
-            }
+            return ended_entry(subject, session_identifier, reason, count, credential)
 
         self._audit(entry, routine=True, what="an ended session")
 

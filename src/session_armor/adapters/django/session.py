@@ -25,6 +25,8 @@ from ..._primitives import (
     _stored_timestamp,
     _subkey,
     binding_address,
+    credential_name,
+    ended_entry,
     validate_binding_prefixes,
 )
 from ...assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
@@ -537,6 +539,57 @@ class SessionSecurityMiddleware:
 
         return self._end_all(self._subject(user), None)
 
+    def credential_changed(
+        self, request, user=None, *, credential: str = "password", keep_current: bool = True
+    ) -> int:
+        """End ``user``'s other sessions because a credential changed. Returns how many.
+
+        Call it when a password was changed, set or reset, or a second factor
+        was added or removed. The session of this request is kept when it is
+        an established session of that user, and its key is cycled; from a
+        signed-out browser (a password reset) or for another user (an
+        administrator's change) there is none to keep and every session ends.
+        ``keep_current=False`` ends this one as well. ``credential`` names
+        what changed in the ``session.ended`` audit event, whose reason is
+        ``credential_changed``.
+        """
+
+        owner = request.user if user is None else user
+        credential = credential_name(credential)
+        subject = self._subject(owner)
+        keep = self.session_identifier(request, owner) if keep_current else None
+        count = self._end_all(subject, keep, reason="credential_changed", credential=credential)
+        if keep is not None:
+            request.session.cycle_key()
+        return count
+
+    @classmethod
+    def end_sessions_on_credential_change(
+        cls, sender=None, *, request=None, user=None, credential: str = "password", **kwargs
+    ) -> None:
+        """Signal receiver that calls :meth:`credential_changed`.
+
+        For signals that send ``request`` and ``user`` when a credential has
+        changed, such as django-allauth's ``password_changed``. It never fails
+        the change that was just saved: a problem is logged as an error.
+        Without a registry there is nothing to end, and it does nothing.
+        """
+
+        del sender, kwargs
+        if request is None or user is None or not hasattr(request, "session"):
+            return
+        try:
+            if _session_ledger() is None:
+                return
+            cls(lambda _request: HttpResponseBase()).credential_changed(
+                request, user, credential=credential
+            )
+        except Exception:
+            logger.error(
+                "SessionArmor could not end the other sessions after a credential changed",
+                exc_info=True,
+            )
+
     @classmethod
     def forget_on_logout(cls, sender=None, *, request=None, user=None, **kwargs) -> None:
         """Signal receiver that removes the session's record at logout.
@@ -573,14 +626,23 @@ class SessionSecurityMiddleware:
             raise ValueError("The user has no subject identifier.")
         return subject
 
-    def _end_all(self, subject: str, keep: str | None) -> int:
+    def _end_all(
+        self,
+        subject: str,
+        keep: str | None,
+        *,
+        reason: str = "ended_on_request",
+        credential: str | None = None,
+    ) -> int:
         ended: list[str] = []
         try:
             return self._ledger().end_all(subject, keep=keep, ended=ended)
         finally:
             # Also when the registry failed part of the way: those are ended.
             if ended:
-                self._audit_ended(subject, None, "ended_on_request", count=len(ended))
+                self._audit_ended(
+                    subject, None, reason, count=len(ended), credential=credential
+                )
 
     def _forget(self, request, user, *, level: int = logging.WARNING) -> bool:
         """Remove the record of a session that is ending. A registry failure
@@ -1358,21 +1420,24 @@ class SessionSecurityMiddleware:
             )
 
     def _audit_ended(
-        self, subject: str, session_identifier: str | None, reason: str, *, count: int = 1
+        self,
+        subject: str,
+        session_identifier: str | None,
+        reason: str,
+        *,
+        count: int = 1,
+        credential: str | None = None,
     ) -> None:
         """Record sessions ended through the registry: by the user, an
-        administrator or the session limit. ``sid`` is a prefix of the session
-        identifier, enough to match evidence without being the whole value."""
+        administrator, the session limit or a changed credential. ``sid`` is a
+        prefix of the session identifier, enough to match evidence without
+        being the whole value."""
 
         audit = logging.getLogger(self.audit_logger_name)
         try:
-            entry: Mapping[str, object] = {
-                "event": "session.ended",
-                "reason": reason,
-                "uid": sanitize_for_log(subject, max_length=500) or None,
-                "sid": None if session_identifier is None else session_identifier[:16],
-                "count": count,
-            }
+            entry: Mapping[str, object] = ended_entry(
+                subject, session_identifier, reason, count, credential
+            )
             sealer = _audit_sealer()
             if sealer is not None:
                 if not audit.isEnabledFor(logging.INFO):

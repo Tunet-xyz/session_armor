@@ -77,11 +77,11 @@
         "testHelpers": ["session_armor.testing.trusted_assurance", "session_armor.testing.unverified_assurance", "session_armor.testing.attach_assurance", "session_armor.testing.make_test_guard", "session_armor.testing.established_session", "session_armor.adapters.django.testing.force_login"],
         "examples": ["examples/notes in the repository: a runnable Django project that uses SessionArmor and AccessGate together"],
         "sessionRecords": {
-          "engine": "SessionGuard(config, registry=...): sessions(subject), end_session(subject, id), end_other_sessions(subject, keep), end_all_sessions(subject), sign_out(session, identity) -> False when the record could not be removed, session_identifier(session, identity); requires require_establish=True",
-          "django": "SESSION_ARMOR_REGISTRY with SESSION_ARMOR_REQUIRE_ESTABLISH = True; session_armor.adapters.django.sessions (session_records, current_session_identifier, end_session, end_other_sessions, end_all_sessions); SessionSecurityMiddleware.forget_on_logout",
+          "engine": "SessionGuard(config, registry=...): sessions(subject), end_session(subject, id), end_other_sessions(subject, keep), end_all_sessions(subject), credential_changed(subject, keep=None, credential='password') after a password or second factor changed, sign_out(session, identity) -> False when the record could not be removed, session_identifier(session, identity); requires require_establish=True",
+          "django": "SESSION_ARMOR_REGISTRY with SESSION_ARMOR_REQUIRE_ESTABLISH = True; session_armor.adapters.django.sessions (session_records, current_session_identifier, end_session, end_other_sessions, end_all_sessions, credential_changed(request, user=None, credential='password', keep_current=True)); SessionSecurityMiddleware.forget_on_logout; the django-allauth bridge's connect() calls credential_changed for a changed, set or reset password, and for second factors with end_other_sessions_on",
           "djangoDatabaseRegistry": "app session_armor.adapters.django.registry (table session_armor_session, admin, manage.py prune_session_records); class session_armor.adapters.django.registry.store.DatabaseSessionRegistry",
           "ownStore": "implement session_armor.SessionRegistry: add, get, touch, remove, records",
-          "auditEvent": "session.ended with reason ended_on_request or session_limit, uid, sid (first 16 characters of the session identifier) and count"
+          "auditEvent": "session.ended with reason ended_on_request, session_limit or credential_changed (then with credential, the name the application gave), uid, sid (first 16 characters of the session identifier) and count"
         },
         "authenticationMethods": {
           "what": "Which authentication methods a session has proven and when, as the application recorded them. SessionArmor verifies no method; it binds the record to the session and user (HMAC with the state key) and reports it in evidence.",

@@ -35,6 +35,7 @@ from ...registry import SessionRecord
 from .session import SessionSecurityMiddleware
 
 __all__ = [
+    "credential_changed",
     "current_session_identifier",
     "end_all_sessions",
     "end_other_sessions",
@@ -106,6 +107,35 @@ def record_authentication(
     """
 
     return _instance(middleware).record_authentication(request, methods)
+
+
+def credential_changed(
+    request: Any,
+    user: Any = None,
+    *,
+    credential: str = "password",
+    keep_current: bool = True,
+    middleware: _Middleware = SessionSecurityMiddleware,
+) -> int:
+    """End the user's other sessions because a credential changed. Returns how many.
+
+    Call it in the view that changed a password or a second factor, after the
+    change is saved::
+
+        form.save()
+        update_session_auth_hash(request, form.user)
+        sessions.credential_changed(request, credential="password")
+
+    ``user`` defaults to the signed-in user; pass the account that changed
+    when it is another one. This request's session is kept, with a new key,
+    when it is an established session of that user; otherwise every session
+    of the user ends. The audit event is ``session.ended`` with the reason
+    ``credential_changed`` and the ``credential`` you name.
+    """
+
+    return _instance(middleware).credential_changed(
+        request, user, credential=credential, keep_current=keep_current
+    )
 
 
 def end_all_sessions(user: Any, *, middleware: _Middleware = SessionSecurityMiddleware) -> int:
