@@ -430,8 +430,8 @@ def test_with_a_registry_it_lives_on_the_actors_record() -> None:
     assert len(engine.sessions("staff-7", now=NOW + 20)) == 1
     assert engine.evaluate(session, ALICE, DESK, now=NOW + 20).ok
 
-    # Ending the user's sessions does not reach it; ending the actor's does.
-    assert engine.end_all_sessions("alice") == 1
+    # Left alone only when asked; ending the actor's sessions ends it.
+    assert engine.end_all_sessions("alice", end_impersonations=False) == 1
     assert engine.evaluate(session, ALICE, DESK, now=NOW + 30).ok
     assert engine.end_all_sessions("staff-7") == 1
     assert engine.evaluate(session, ALICE, DESK, now=NOW + 40).violation == "session_ended"
@@ -612,3 +612,157 @@ def test_a_switch_that_fails_half_way_leaves_no_session_and_no_record(monkeypatc
         assert engine.evaluate(dict(session), identity, DESK, now=NOW + 21).violation == (
             "session_not_established"
         )
+
+
+# --- found in review: ending the user's sessions ends an impersonation of the user -------------
+
+
+def test_ending_the_users_sessions_ends_an_impersonation_of_the_user(caplog) -> None:
+    engine = guard(registry=True)
+    users: dict = {}
+    engine.establish(users, ALICE, ELSEWHERE, now=NOW)
+    session = impersonating(engine)
+    assert engine.evaluate(session, ALICE, DESK, now=NOW + 20).ok
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        # The number is of the user's own sessions.
+        assert engine.end_all_sessions("alice") == 1
+
+    assert engine.evaluate(session, ALICE, DESK, now=NOW + 30).violation == "session_ended"
+    (ended,) = [entry for entry in audit(caplog) if entry["event"] == "session.ended"]
+    assert (ended["uid"], ended["count"], ended["impersonations"]) == ("alice", 1, 1)
+    # The actor's record went with the session, and nothing is left under the link.
+    assert engine.sessions("staff-7", now=NOW + 40) == ()
+    assert not engine._ledger.registry.records(engine._link_subject("alice"))
+
+
+def test_a_changed_credential_signs_the_impersonator_out(caplog) -> None:
+    engine = guard(registry=True)
+    users: dict = {}
+    engine.establish(users, ALICE, ELSEWHERE, now=NOW)
+    session = impersonating(engine)
+    keep = engine.session_identifier(users, ALICE)
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        assert engine.credential_changed("alice", keep=keep) == 0
+
+    assert engine.evaluate(users, ALICE, ELSEWHERE, now=NOW + 20).ok
+    assert engine.evaluate(session, ALICE, DESK, now=NOW + 20).violation == "session_ended"
+    (ended,) = [entry for entry in audit(caplog) if entry["event"] == "session.ended"]
+    assert (ended["reason"], ended["count"], ended["impersonations"]) == (
+        "credential_changed",
+        0,
+        1,
+    )
+
+
+def test_an_impersonated_session_that_makes_the_change_is_kept() -> None:
+    engine = guard(registry=True)
+    session = impersonating(engine)
+    other = impersonating(engine)
+    keep = engine.session_identifier(session, ALICE)
+
+    assert engine.credential_changed("alice", keep=keep) == 0
+    assert engine.end_other_sessions("alice", keep) == 0
+
+    assert engine.evaluate(session, ALICE, DESK, now=NOW + 20).ok
+    assert engine.evaluate(other, ALICE, DESK, now=NOW + 20).violation == "session_ended"
+
+
+def test_an_impersonation_of_someone_else_is_not_touched() -> None:
+    engine = guard(registry=True)
+    session = impersonating(engine)
+
+    assert engine.end_all_sessions("bob") == 0
+    assert engine.end_all_sessions("alice", end_impersonations=False) == 0
+
+    assert engine.evaluate(session, ALICE, DESK, now=NOW + 20).ok
+
+
+def test_the_link_goes_when_the_impersonation_does() -> None:
+    engine = guard(registry=True)
+    link = engine._link_subject("alice")
+    records = engine._ledger.registry.records
+
+    session = impersonating(engine)
+    assert len(records(link)) == 1
+    assert engine.end_impersonation(session, ALICE, STAFF, DESK, now=NOW + 20).ok
+    assert not records(link)
+    # Ending the user's sessions afterwards does not reach the actor's own.
+    assert engine.end_all_sessions("alice") == 0
+    assert engine.evaluate(session, STAFF, DESK, now=NOW + 30).ok
+
+    session = impersonating(engine)
+    assert engine.sign_out(session, ALICE)
+    assert not records(link)
+
+    session = impersonating(engine)
+    assert engine.evaluate(session, ALICE, DESK, now=NOW + 5_000).violation is not None
+    assert not records(link)
+
+
+def test_a_link_does_not_count_towards_the_users_limit_or_list() -> None:
+    engine = guard(registry=True, max_sessions=1)
+    users: dict = {}
+    engine.establish(users, ALICE, ELSEWHERE, now=NOW)
+    first = impersonating(engine)
+    colleague = SessionIdentity("staff-8")
+    second: dict = {}
+    engine.establish(second, colleague, DESK, now=NOW)
+    engine.impersonate(second, colleague, ALICE, DESK, reason="ticket 4712", now=NOW + 10)
+
+    # Two impersonations of one user, whose own limit is one session.
+    assert engine.evaluate(users, ALICE, ELSEWHERE, now=NOW + 20).ok
+    assert engine.evaluate(first, ALICE, DESK, now=NOW + 20).ok
+    assert engine.evaluate(second, ALICE, DESK, now=NOW + 20).ok
+    assert len(engine.sessions("alice", now=NOW + 20)) == 1
+
+
+def test_a_rotated_state_key_keeps_the_link_and_it_still_ends() -> None:
+    store = InMemorySessionRegistry()
+    old = SessionGuard(SessionArmorConfig(state_key=KEY, require_establish=True), registry=store)
+    session = impersonating(old)
+    rotated = SessionGuard(
+        SessionArmorConfig(state_key="n" * 32, state_key_fallbacks=[KEY], require_establish=True),
+        registry=store,
+    )
+
+    assert rotated.evaluate(session, ALICE, DESK, now=NOW + 20).ok
+    # Named with the current key now, and the retired one's is gone.
+    assert len(store.records(rotated._link_subject("alice"))) == 1
+    assert not store.records(old._link_subject("alice"))
+    assert rotated.end_all_sessions("alice") == 0
+    assert rotated.evaluate(session, ALICE, DESK, now=NOW + 30).violation == "session_ended"
+
+
+def test_a_link_stored_with_a_retired_key_is_ended_too() -> None:
+    store = InMemorySessionRegistry()
+    old = SessionGuard(SessionArmorConfig(state_key=KEY, require_establish=True), registry=store)
+    session = impersonating(old)
+    rotated = SessionGuard(
+        SessionArmorConfig(state_key="n" * 32, state_key_fallbacks=[KEY], require_establish=True),
+        registry=store,
+    )
+
+    # Before the session's next request: its link still has the retired key's name.
+    assert rotated.end_all_sessions("alice") == 0
+    assert rotated.evaluate(session, ALICE, DESK, now=NOW + 20).violation == "session_ended"
+
+
+def test_a_registry_that_fails_while_linking_leaves_no_session() -> None:
+    engine = guard(registry=True)
+    session = staff_session(engine)
+    registry = engine._ledger.registry
+    add = registry.add
+
+    def failing(record):
+        if record.subject == engine._link_subject("alice"):
+            raise RuntimeError("down")
+        add(record)
+
+    registry.add = failing  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError):
+        engine.impersonate(session, STAFF, ALICE, DESK, reason="x", now=NOW + 10)
+
+    assert not SessionGuard.has_state(session)
+    assert engine.sessions("staff-7", now=NOW + 20) == ()

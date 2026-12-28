@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `login()` flushes the session first. The session ends with its actor: it
   is terminated when the actor is revoked, deactivated or removed
   (`get_impersonator()`), and the lifetime is never configured above a day.
+  It also ends with the user's own sessions: `end_all_sessions(user)`,
+  `credential_changed()` and `end_other_sessions()` sign out whoever is
+  impersonating that user (`end_impersonations=False` leaves them), and the
+  `session.ended` event counts them as `impersonations`.
   SessionArmor does not decide who may impersonate whom. See
   `docs/impersonation.md`.
 - `StepUpRequirement` and every `require_trusted_session` take

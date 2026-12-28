@@ -36,6 +36,14 @@ MAX_REASON = 200
 STATE_KEY = "_sa_imp"
 MAC_KEY = "_sa_imp_mac"
 MAC_PURPOSE = "session-armor:impersonation:v1"
+# An impersonated session's record is its actor's. A second record, the link,
+# is kept under a subject derived with this purpose from the user it is of,
+# so that ending that user's sessions can find and end the impersonation.
+LINK_PURPOSE = "session-armor:impersonated:v1"
+# The link's own identifier, derived from the identifier of the session's
+# record: a registry may require identifiers to be unique across subjects.
+LINK_IDENTIFIER_PURPOSE = "session-armor:impersonated-link:v1"
+LINK_LABEL = "link of an impersonated session"
 
 EXPIRED = "impersonation_expired"
 

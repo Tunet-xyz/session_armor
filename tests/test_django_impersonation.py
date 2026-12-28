@@ -442,7 +442,8 @@ def test_with_a_registry_it_lives_on_the_actors_record(registry) -> None:
         assert len(registry.records("alice")) == 1 and len(registry.records("staff-7")) == 1
         assert visit(ALICE, session, now=NOW + 20)[1].status_code == 200
 
-        assert sessions.end_all_sessions(ALICE) == 1
+        # Left alone only when asked: see the tests of ending a user's sessions.
+        assert sessions.end_all_sessions(ALICE, end_impersonations=False) == 1
         assert visit(ALICE, session, now=NOW + 30)[1].status_code == 200
         assert sessions.end_all_sessions(STAFF) == 1
         request, response = visit(ALICE, session, now=NOW + 40)
@@ -952,3 +953,185 @@ def test_an_impersonation_is_never_configured_for_longer_than_a_day(lifetime: in
     with override_settings(SESSION_ARMOR_IMPERSONATION_LIFETIME=86_400):
         with at(NOW + 10), sessions.impersonate(request, ALICE, reason="ticket 4711"):
             request.user = ALICE
+
+
+# --- found in review: ending the user's sessions ends an impersonation of the user -------------
+
+
+def link_records(registry, user) -> int:
+    return len(registry.records(SessionSecurityMiddleware._link_subject(user.sub)))
+
+
+def test_the_link_has_an_identifier_of_its_own(registry) -> None:
+    # A registry may require identifiers to be unique across subjects.
+    impersonating()
+
+    (record,) = registry.records("staff-7")
+    (link,) = registry.records(SessionSecurityMiddleware._link_subject("alice"))
+    assert link.session_identifier != record.session_identifier
+    assert link.client_label == "link of an impersonated session" and link.ip_hash is None
+
+
+def test_ending_the_users_sessions_ends_an_impersonation_of_the_user(registry, caplog) -> None:
+    users = sign_in(ALICE, ip="10.0.0.1", agent="Laptop/1.0")
+    session = impersonating()
+    assert visit(ALICE, session, now=NOW + 20)[1].status_code == 200
+    assert link_records(registry, ALICE) == 1
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        # The number is of the user's own sessions.
+        assert sessions.end_all_sessions(ALICE) == 1
+    (ended,) = [entry for entry in audit(caplog) if entry["event"] == "session.ended"]
+    assert (ended["uid"], ended["count"], ended["impersonations"]) == ("alice", 1, 1)
+
+    request, response = visit(ALICE, session, now=NOW + 30)
+    assert response.status_code == 302
+    assert request.session_assurance.reason == "session_ended"
+    assert visit(ALICE, users, now=NOW + 30, ip="10.0.0.1", agent="Laptop/1.0")[1].status_code == (
+        302
+    )
+    # The actor's record of the session went with it.
+    assert list(registry.records("staff-7")) == [] and link_records(registry, ALICE) == 0
+
+
+def test_a_changed_password_signs_the_impersonator_out(registry, caplog) -> None:
+    users = sign_in(ALICE, ip="10.0.0.1", agent="Laptop/1.0")
+    session = impersonating()
+    request, _ = visit(ALICE, users, now=NOW + 20, ip="10.0.0.1", agent="Laptop/1.0")
+
+    with at(NOW + 20), caplog.at_level(logging.INFO, logger="security.audit"):
+        assert sessions.credential_changed(request) == 0
+
+    (ended,) = [entry for entry in audit(caplog) if entry["event"] == "session.ended"]
+    assert (ended["reason"], ended["count"], ended["impersonations"]) == (
+        "credential_changed",
+        0,
+        1,
+    )
+    assert visit(ALICE, users, now=NOW + 30, ip="10.0.0.1", agent="Laptop/1.0")[1].status_code == (
+        200
+    )
+    assert visit(ALICE, session, now=NOW + 30)[0].session_assurance.reason == "session_ended"
+
+
+def test_the_user_ending_their_other_sessions_ends_it_too(registry) -> None:
+    users = sign_in(ALICE, ip="10.0.0.1", agent="Laptop/1.0")
+    session = impersonating()
+    request, _ = visit(ALICE, users, now=NOW + 20, ip="10.0.0.1", agent="Laptop/1.0")
+
+    assert sessions.end_other_sessions(request) == 0
+
+    assert visit(ALICE, session, now=NOW + 30)[0].session_assurance.reason == "session_ended"
+
+
+def test_an_impersonated_session_that_changes_the_password_is_kept(registry) -> None:
+    # Support resets the password while impersonating: the user's own
+    # sessions end, and so does any other impersonation, but not this one.
+    users = sign_in(ALICE, ip="10.0.0.1", agent="Laptop/1.0")
+    session = impersonating()
+    other = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+
+    with at(NOW + 20):
+        assert sessions.credential_changed(request) == 1
+
+    assert visit(ALICE, session, now=NOW + 30)[1].status_code == 200
+    assert visit(ALICE, other, now=NOW + 30)[0].session_assurance.reason == "session_ended"
+    assert visit(ALICE, users, now=NOW + 30, ip="10.0.0.1", agent="Laptop/1.0")[1].status_code == (
+        302
+    )
+
+
+def test_impersonations_are_left_when_asked_and_others_are_never_touched(registry) -> None:
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+
+    assert sessions.end_all_sessions(BOB) == 0
+    assert sessions.end_all_sessions(ALICE, end_impersonations=False) == 0
+    with at(NOW + 20):
+        assert sessions.credential_changed(request, end_impersonations=False) == 0
+
+    assert visit(ALICE, session, now=NOW + 30)[1].status_code == 200
+
+
+def test_the_link_goes_when_the_impersonation_does(registry) -> None:
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+    assert link_records(registry, ALICE) == 1
+    with at(NOW + 30), sessions.end_impersonation(request, STAFF):
+        request.user = STAFF
+    assert link_records(registry, ALICE) == 0
+    # Ending the user's sessions afterwards does not reach the actor's own.
+    assert sessions.end_all_sessions(ALICE) == 0
+    assert visit(STAFF, session, now=NOW + 40)[1].status_code == 200
+
+    session = impersonating()
+    assert visit(ALICE, session, now=NOW + 5_000)[1].status_code == 302
+    assert link_records(registry, ALICE) == 0
+
+
+def test_a_block_that_fails_leaves_no_link(registry) -> None:
+    session = sign_in(STAFF)
+    request, _ = visit(STAFF, session, now=NOW + 10)
+
+    with pytest.raises(SessionConfigurationError):
+        with at(NOW + 10), sessions.impersonate(request, ALICE, reason="x"):
+            request.user = BOB
+
+    assert link_records(registry, ALICE) == 0 and list(registry.records("staff-7")) == []
+
+
+def test_a_rotated_state_key_keeps_the_link_and_it_still_ends(registry) -> None:
+    session = impersonating()
+    old = SessionSecurityMiddleware._link_subject("alice")
+
+    with override_settings(
+        SESSION_ARMOR_STATE_KEY="n" * 32, SESSION_ARMOR_STATE_KEY_FALLBACKS=[KEY]
+    ):
+        assert visit(ALICE, session, now=NOW + 20)[1].status_code == 200
+        # Named with the current key now, and the retired one's is gone.
+        assert link_records(registry, ALICE) == 1 and list(registry.records(old)) == []
+        assert sessions.end_all_sessions(ALICE) == 0
+        assert visit(ALICE, session, now=NOW + 30)[0].session_assurance.reason == "session_ended"
+
+
+def test_a_link_stored_with_a_retired_key_is_ended_too(registry) -> None:
+    session = impersonating()
+
+    with override_settings(
+        SESSION_ARMOR_STATE_KEY="n" * 32, SESSION_ARMOR_STATE_KEY_FALLBACKS=[KEY]
+    ):
+        assert sessions.end_all_sessions(ALICE) == 0
+        assert visit(ALICE, session, now=NOW + 20)[0].session_assurance.reason == "session_ended"
+
+
+def test_a_real_password_change_ends_a_support_session(site) -> None:
+    http, staff, customer = started(site)
+    registry = site_registry()
+    assert len(registry.records(SessionSecurityMiddleware._link_subject(str(customer.pk)))) == 1
+
+    # The customer changes their password elsewhere, from no kept session.
+    assert sessions.end_all_sessions(customer) == 0
+
+    assert http.get("/evidence/").status_code == 302
+    assert list(registry.records(str(staff.pk))) == []
+
+
+def test_with_the_database_registry_a_password_change_ends_a_support_session(
+    site, settings
+) -> None:
+    from session_armor.adapters.django.registry.models import SessionEntry
+
+    settings.SESSION_ARMOR_REGISTRY = (
+        "session_armor.adapters.django.registry.store.DatabaseSessionRegistry"
+    )
+    http, staff, customer = started(site)
+    # The staff member's record and the link, which no user's list shows.
+    assert SessionEntry.objects.count() == 2
+    listed = SessionSecurityMiddleware(ok).list_sessions
+    assert listed(customer) == () and len(listed(staff)) == 1
+
+    assert sessions.end_all_sessions(customer) == 0
+
+    assert http.get("/evidence/").status_code == 302
+    assert SessionEntry.objects.count() == 0

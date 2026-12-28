@@ -88,11 +88,20 @@ def end_session(
 
 
 def end_other_sessions(
-    request: Any, *, middleware: _Middleware = SessionSecurityMiddleware
+    request: Any,
+    *,
+    end_impersonations: bool = True,
+    middleware: _Middleware = SessionSecurityMiddleware,
 ) -> int:
-    """End every session of the signed-in user except this one. Returns how many."""
+    """End every session of the signed-in user except this one. Returns how many.
 
-    return _instance(middleware).end_other_sessions(request)
+    Impersonated sessions of the user end as well, and are not in the number
+    returned; ``end_impersonations=False`` leaves them.
+    """
+
+    return _instance(middleware).end_other_sessions(
+        request, end_impersonations=end_impersonations
+    )
 
 
 def record_authentication(
@@ -119,6 +128,7 @@ def credential_changed(
     *,
     credential: str = "password",
     keep_current: bool = True,
+    end_impersonations: bool = True,
     middleware: _Middleware = SessionSecurityMiddleware,
 ) -> int:
     """End the user's other sessions because a credential changed. Returns how many.
@@ -134,19 +144,34 @@ def credential_changed(
     when it is another one. This request's session is kept, with a new key,
     when it is an established session of that user; otherwise every session
     of the user ends. The audit event is ``session.ended`` with the reason
-    ``credential_changed`` and the ``credential`` you name.
+    ``credential_changed`` and the ``credential`` you name. Whoever is
+    impersonating the user is signed out too, unless ``end_impersonations``
+    is false.
     """
 
     return _instance(middleware).credential_changed(
-        request, user, credential=credential, keep_current=keep_current
+        request,
+        user,
+        credential=credential,
+        keep_current=keep_current,
+        end_impersonations=end_impersonations,
     )
 
 
-def end_all_sessions(user: Any, *, middleware: _Middleware = SessionSecurityMiddleware) -> int:
+def end_all_sessions(
+    user: Any,
+    *,
+    end_impersonations: bool = True,
+    middleware: _Middleware = SessionSecurityMiddleware,
+) -> int:
     """End every session of ``user``: for an administrator, or after a password
-    change. Follow it with ``establish()`` to keep the session that made the change."""
+    change. Follow it with ``establish()`` to keep the session that made the change.
 
-    return _instance(middleware).end_all_sessions(user)
+    Impersonated sessions of the user end as well, and are not in the number
+    returned; ``end_impersonations=False`` leaves them.
+    """
+
+    return _instance(middleware).end_all_sessions(user, end_impersonations=end_impersonations)
 
 
 def impersonate(

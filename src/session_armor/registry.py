@@ -292,6 +292,23 @@ class SessionLedger:
         self.registry.add(record)
         return tuple(evicted)
 
+    def attach(self, record: SessionRecord, now: float) -> None:
+        """Store a record that the session limit does not count.
+
+        For the link an impersonated session keeps under the user it is of.
+        Dead records of the subject are removed, and the stalest beyond
+        ``MAX_SESSIONS_PER_SUBJECT``, so the store stays bounded.
+        """
+
+        others = [
+            other
+            for other in self.live(record.subject, now)
+            if other.session_identifier != record.session_identifier
+        ]
+        for old in others[MAX_SESSIONS_PER_SUBJECT - 1 :]:
+            self.registry.remove(old.subject, old.session_identifier)
+        self.registry.add(record)
+
     def migrate(self, subject: str, old_identifier: str, new_identifier: str) -> bool:
         """Move a record to a new identifier, as after a state-key rotation.
 

@@ -146,7 +146,8 @@ another user's password (`sessions.credential_changed(request, that_user)`),
 there is no session to keep and all of them end. `keep_current=False` ends
 this one too. The audit event is `session.ended` with the reason
 `credential_changed` and the `credential` you named, a short lower-case name
-of your choosing.
+of your choosing. Whoever is [impersonating](impersonation.md) the user is
+signed out as well, unless you pass `end_impersonations=False`.
 
 With django-allauth, `session_armor_allauth.connect()` does this by itself for
 a password that was changed, set or reset, and for second factors when asked
@@ -415,6 +416,7 @@ when an audit signing key is set:
 | `uid` | The subject |
 | `sid` | The first 16 characters of the session identifier, enough to match a record without naming the whole identifier |
 | `count` | With `ended_on_request` for several sessions at once: how many |
+| `impersonations` | Present when impersonated sessions of the subject were ended as well: how many. They are not in `count` |
 
 The ended session's own next request is then recorded as `session.terminated`
 with the reason `session_ended`. When ending several sessions fails part of the

@@ -203,18 +203,35 @@ user:
   record. To end one impersonation, end that session of the actor:
   `SessionSecurityMiddleware.end_session(actor, identifier)` or
   `guard.end_session(actor_subject, identifier)`.
-- Ending the user's sessions does not end it. It ends by its own time limit.
+- **Ending the user's sessions ends it too.** `end_all_sessions(user)`,
+  `credential_changed()` and `end_other_sessions()` sign out whoever is
+  impersonating that user: a user who changes their password, or signs out
+  everywhere, is then alone in their account. The impersonated session's next
+  request is refused with `session_ended`. The number these calls return is
+  of the user's own sessions; the `session.ended` audit event carries the
+  number of impersonations as `impersonations`. Pass
+  `end_impersonations=False` to leave them, for example when support is
+  walking the user through the change.
 - `end_other_sessions()` and `credential_changed()` called from an impersonated
-  request act on the user: they end all of the user's own sessions, since the
-  impersonated one is not among them. Close such views to impersonators with
+  request act on the user: they end all of the user's own sessions and every
+  other impersonation of the user, and keep the impersonated session that
+  made the call. Close such views to impersonators with
   `allow_impersonation=False` unless that is what support should be able to do.
+- For this the session keeps a second record, a link, under a subject derived
+  with the state key from the user's, with an identifier of its own. It is no
+  session of the user: it is not listed and not counted. A custom registry
+  stores it like any other record. In the Django admin of the database
+  registry it is a row whose subject is 64 hexadecimal characters and whose
+  client label is `link of an impersonated session`; deleting that row ends
+  the impersonation.
 - The record moves to a new identifier when the impersonation starts and again
   when it ends, so a copy of the state that was replaced stops working. That
   matters with sessions held in a signed cookie, where an old cookie would
   otherwise stay valid.
 
 Without a registry, an impersonated session held in a signed cookie cannot be
-ended early from the server: it ends when its time is up.
+ended early from the server by these calls: it ends when its time is up, or
+when `get_sessions_valid_after()` revokes the user's or the actor's sessions.
 
 ## Audit events
 

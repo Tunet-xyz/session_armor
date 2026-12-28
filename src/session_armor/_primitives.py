@@ -357,8 +357,13 @@ def ended_entry(
     reason: str,
     count: int,
     credential: str | None,
+    impersonations: int = 0,
 ) -> dict[str, object]:
-    """The ``session.ended`` audit event, the same from the engine and from Django."""
+    """The ``session.ended`` audit event, the same from the engine and from Django.
+
+    ``impersonations`` is how many impersonated sessions of the subject were
+    ended as well; they are not in ``count``.
+    """
 
     entry: dict[str, object] = {
         "event": "session.ended",
@@ -369,6 +374,8 @@ def ended_entry(
     }
     if credential is not None:
         entry["credential"] = credential
+    if impersonations:
+        entry["impersonations"] = impersonations
     return entry
 
 
