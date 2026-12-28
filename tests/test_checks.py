@@ -119,6 +119,16 @@ def test_missing_middleware_is_reported(middleware) -> None:
         {"SESSION_ARMOR_TRUSTED_PROXY_CIDRS": ["not-a-network"]},
         {"SESSION_ARMOR_TRUSTED_PROXY_CIDRS": ["0.0.0.0/0"]},
         {"SESSION_ARMOR_TRUSTED_PROXY_DEPTH": 1},
+        {"SESSION_ARMOR_CLIENT_IP_HEADER": "X-Forwarded-For"},
+        {"SESSION_ARMOR_CLIENT_IP_HEADER": "not a header"},
+        {"SESSION_ARMOR_CLIENT_IP_HEADER": "Host"},
+        {"SESSION_ARMOR_TRUSTED_PROXY_CIDRS": ["0.0.0.0/1", "128.0.0.0/1"]},
+        {"SESSION_ARMOR_CLIENT_IP_HEADER": "CF-Connecting-IP"},  # no trusted networks
+        {
+            "SESSION_ARMOR_CLIENT_IP_HEADER": "CF-Connecting-IP",
+            "SESSION_ARMOR_TRUSTED_PROXY_CIDRS": ["198.51.100.0/24"],
+            "SESSION_ARMOR_TRUSTED_PROXY_DEPTH": 1,
+        },
         {"SESSION_ARMOR_BIND_IP": "yes"},
         {"SESSION_ARMOR_BIND_USER_AGENT": 1},
         {"SESSION_ARMOR_USER_AGENT_BINDING": "family"},
@@ -346,3 +356,15 @@ def test_the_optional_app_registers_the_checks_and_loads_cleanly() -> None:
         assert isinstance(config, SessionArmorConfig)
         assert config.name == "session_armor.adapters.django"
         assert config.verbose_name == "SessionArmor"
+
+
+def test_a_client_address_header_is_a_configured_proxy_topology() -> None:
+    proxied = {"SECURE_PROXY_SSL_HEADER": ("HTTP_X_FORWARDED_PROTO", "https")}
+    header = {
+        "SESSION_ARMOR_CLIENT_IP_HEADER": "CF-Connecting-IP",
+        "SESSION_ARMOR_TRUSTED_PROXY_CIDRS": ["198.51.100.0/24"],
+    }
+
+    assert configuration(**header) == []
+    assert "session_armor.W016" in deployment(**proxied)
+    assert "session_armor.W016" not in deployment(**proxied, **header)

@@ -58,14 +58,19 @@ BindingChangeHandler = Callable[[HTTPConnection, "tuple[str, ...]"], "Awaitable[
 
 
 def client_context(
-    connection: HTTPConnection, *, factors: Mapping[str, str] | None = None
+    connection: HTTPConnection,
+    *,
+    factors: Mapping[str, str] | None = None,
+    client_ip_header: str | None = None,
 ) -> ClientContext:
     """Read where a request came from: the socket peer, forwarded chain and User-Agent.
 
     The forwarded chain is only used when the guard's ``trusted_proxy_depth``
     is set. Leave it at ``0`` if the server already rewrites the client
     address (uvicorn's ``--proxy-headers``): trusting the chain twice would
-    read a client-supplied entry.
+    read a client-supplied entry. ``client_ip_header`` is the guard's
+    ``client_ip_header``, when it has one; a header sent more than once is
+    read as a list, which the guard refuses.
     """
 
     client = connection.scope.get("client")
@@ -76,6 +81,9 @@ def client_context(
         forwarded_for=forwarded,
         user_agent=connection.headers.get("user-agent", ""),
         factors=factors,
+        proxy_client_ip=(
+            ",".join(connection.headers.getlist(client_ip_header)) if client_ip_header else ""
+        ),
     )
 
 
@@ -223,7 +231,9 @@ class SessionArmorMiddleware:
 
     def context(self, connection: HTTPConnection) -> ClientContext:
         factors = None if self.client_factors is None else self.client_factors(connection)
-        return client_context(connection, factors=factors)
+        return client_context(
+            connection, factors=factors, client_ip_header=self.guard.config.client_ip_header
+        )
 
     async def _violation_response(self, connection: HTTPConnection, reason: str) -> Response:
         if self.on_violation is not None:

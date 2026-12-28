@@ -66,6 +66,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another browser, platform or kind of device still does. The default stays
   `"exact"`. Sessions bound to the exact header are accepted from it and
   re-bound, so the change signs nobody out once every instance has it.
+- `SESSION_ARMOR_CLIENT_IP_HEADER` (`client_ip_header` on `SessionArmorConfig`)
+  names a header in which a CDN writes the one client address, such as
+  `CF-Connecting-IP`, as an alternative to counting `X-Forwarded-For` hops.
+  It is read only when the connecting address is inside
+  `SESSION_ARMOR_TRUSTED_PROXY_CIDRS` and must hold exactly one address: a
+  list, a repeated or missing header is refused, as is the header from any
+  other address. `X-Forwarded-For` and `Forwarded` are refused as its name,
+  as are standard request headers such as `Host`, and it cannot be combined
+  with a proxy depth. `ClientContext` gains
+  `proxy_client_ip` for adapters of other frameworks. Read "Behind a CDN" in
+  `docs/sessions.md` for what the origin must guarantee before you set it.
 - `SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"` (`binding_enforcement`)
   keeps a session whose client changed, writes a `session.binding_changed`
   audit event, re-binds the session and calls `on_binding_change` (a method of
@@ -132,6 +143,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching, address parsing, MAC framing) moved to a private framework-neutral
   module. The Django adapter's behaviour and its importable names are
   unchanged.
+- A trusted proxy network broader than /8 (IPv4) or /16 (IPv6) is refused in
+  `SESSION_ARMOR_TRUSTED_PROXY_CIDRS` and `trusted_proxy_cidrs`, as a
+  catch-all already was: two halves of the address space are a catch-all in
+  parts. List your proxies' real ranges.
 
 ## [1.2.0] - 2026-12-26
 

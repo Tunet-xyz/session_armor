@@ -19,9 +19,12 @@ from ..._primitives import (
     _proxy_network,
     _secret_bytes,
     forwarded_client_ip,
+    header_client_ip,
     keyed_hash,
     path_is_exempt,
+    proxy_network_is_too_broad,
     sanitize_for_log,
+    validate_client_ip_header,
 )
 from ...audit_integrity import MINIMUM_SEAL_KEY_BYTES, AuditSealer
 from ...exceptions import SessionConfigurationError
@@ -135,6 +138,10 @@ def _proxy_networks(values: Iterable[str]) -> tuple[ipaddress.IPv4Network | ipad
         ) from error
     if any(network.prefixlen == 0 for network in networks):
         raise SessionConfigurationError("A catch-all trusted proxy CIDR is not permitted.")
+    if any(proxy_network_is_too_broad(network) for network in networks):
+        raise SessionConfigurationError(
+            "A trusted proxy CIDR broader than /8 (IPv4) or /16 (IPv6) is not permitted."
+        )
     return networks
 
 
@@ -145,6 +152,13 @@ def _proxy_depth() -> int:
             "SESSION_ARMOR_TRUSTED_PROXY_DEPTH must be an integer between 0 and 16."
         )
     return depth
+
+
+def _client_ip_header() -> str | None:
+    try:
+        return validate_client_ip_header(getattr(settings, "SESSION_ARMOR_CLIENT_IP_HEADER", None))
+    except ValueError as error:
+        raise SessionConfigurationError(f"SESSION_ARMOR_CLIENT_IP_HEADER {error}") from None
 
 
 def get_client_ip(request) -> str:
@@ -169,6 +183,14 @@ def get_client_ip(request) -> str:
     Forwarded entries may carry a port (``a.b.c.d:port`` or ``[v6]:port``).
     IPv4-mapped IPv6 addresses are returned, and matched, in IPv4 form.
 
+    ``SESSION_ARMOR_CLIENT_IP_HEADER`` names a header in which a CDN or proxy
+    writes the one client address (``CF-Connecting-IP``, ``True-Client-IP``,
+    ``X-Real-IP``) and replaces the chain: the depth must then be ``0``. The
+    header is read only when ``REMOTE_ADDR`` is inside
+    ``SESSION_ARMOR_TRUSTED_PROXY_CIDRS`` and must hold exactly one address,
+    or the result is ``""``. From any other peer a request with the header
+    gets ``""`` and one without it gets ``REMOTE_ADDR``.
+
     Examples with ``CIDRS = ("10.0.0.0/8",)`` and ``REMOTE_ADDR = "10.0.0.5"``.
     The default ``DEPTH = 0`` ignores the header::
 
@@ -189,6 +211,21 @@ def get_client_ip(request) -> str:
     depth = _proxy_depth()
     forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
     remote = _ip(request.META.get("REMOTE_ADDR", ""))
+    header = _client_ip_header()
+    if header is not None:
+        if depth:
+            raise SessionConfigurationError(
+                "SESSION_ARMOR_CLIENT_IP_HEADER and SESSION_ARMOR_TRUSTED_PROXY_DEPTH are two "
+                "ways to find the client address: set one of them."
+            )
+        networks = _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ()))
+        if not networks:
+            raise SessionConfigurationError(
+                "Trusted proxy CIDRs are required when SESSION_ARMOR_CLIENT_IP_HEADER is set."
+            )
+        # A header sent twice reaches Django as a list, which is refused.
+        value = request.META.get("HTTP_" + header.upper().replace("-", "_"), "")
+        return header_client_ip(remote, value, networks)
 
     # Secure default: with no trusted proxy topology configured, forwarded
     # headers are ignored completely.

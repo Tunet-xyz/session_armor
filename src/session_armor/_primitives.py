@@ -220,6 +220,110 @@ def forwarded_client_ip(
     return str(addresses[-depth - 1])
 
 
+_HEADER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}", re.ASCII)
+# Chains of addresses, read by counting trusted hops and never as one address.
+_CHAIN_HEADERS = frozenset({"x-forwarded-for", "forwarded"})
+# Standard request headers, which the client writes and a proxy passes on. The
+# list cannot be complete: it stops a mistake, not a decision to trust a header.
+_CLIENT_HEADERS = frozenset(
+    {
+        "accept",
+        "accept-charset",
+        "accept-encoding",
+        "accept-language",
+        "authorization",
+        "cache-control",
+        "connection",
+        "content-encoding",
+        "content-length",
+        "content-type",
+        "cookie",
+        "date",
+        "expect",
+        "from",
+        "host",
+        "if-match",
+        "if-modified-since",
+        "if-none-match",
+        "if-range",
+        "if-unmodified-since",
+        "max-forwards",
+        "origin",
+        "pragma",
+        "proxy-authorization",
+        "range",
+        "referer",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "user-agent",
+        "via",
+        "x-forwarded-host",
+        "x-forwarded-port",
+        "x-forwarded-proto",
+        "x-requested-with",
+    }
+)
+# Broader than any proxy tier: a list of such networks is a catch-all in parts.
+_MIN_PROXY_PREFIX = {4: 8, 6: 16}
+
+
+def proxy_network_is_too_broad(network: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    """True for a trusted network wider than /8 (IPv4) or /16 (IPv6)."""
+
+    return 0 < network.prefixlen < _MIN_PROXY_PREFIX[network.version]
+
+
+def validate_client_ip_header(name: object) -> str | None:
+    """Return the configured client-address header name, or None when there is none."""
+
+    if name is None:
+        return None
+    if not isinstance(name, str) or not _HEADER_NAME.fullmatch(name):
+        raise ValueError("must be an HTTP header name of letters, digits and hyphens, or None.")
+    if name.lower() in _CHAIN_HEADERS:
+        raise ValueError(
+            "cannot be X-Forwarded-For or Forwarded, which hold a chain: set the trusted "
+            "proxy depth for those."
+        )
+    if name.lower() in _CLIENT_HEADERS:
+        raise ValueError(
+            "cannot be a standard request header, which the client writes: name the "
+            "header your CDN documents for the client address."
+        )
+    return name
+
+
+def header_client_ip(
+    remote: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    value: object,
+    networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> str:
+    """Return the client address a trusted proxy wrote in a one-address header, or ``""``.
+
+    The header is read only when the socket peer is inside ``networks``, and
+    must then hold exactly one address: a missing header, a list, a port or
+    anything else is ``""``, because binding every user to the proxy's own
+    address would tell no two of them apart. From any other peer the header is
+    the caller's claim: with it the result is ``""``, and without it the peer
+    is the client, as for any direct connection.
+    """
+
+    if remote is None:
+        return ""
+    if not any(remote in network for network in networks):
+        return "" if value else str(remote)
+    if not isinstance(value, str):
+        return ""
+    text = value.strip(" \t")
+    # One plain address: no zone ("fe80::1%eth0"), and no other white space.
+    if "%" in text or text != text.strip():
+        return ""
+    address = _ip(text)
+    return "" if address is None else str(address)
+
+
 def validate_binding_prefixes(ipv4: object, ipv6: object) -> None:
     """Check the address-binding prefix lengths. Raises ``ValueError``.
 

@@ -218,6 +218,7 @@ until the next sign-in. Do not rely on it as an exact licence counter.
 | `SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL` | `60` | Write `last_seen_at` at most this often, in seconds. `0` writes on every request. |
 | `SESSION_ARMOR_BIND_IPV4_PREFIX` | `32` | Bind to an IPv4 network of this prefix length, 24 to 32. `32` is the exact address. |
 | `SESSION_ARMOR_BIND_IPV6_PREFIX` | `128` | Bind to an IPv6 network of this prefix length, 48 to 128. `128` is the exact address. |
+| `SESSION_ARMOR_CLIENT_IP_HEADER` | `None` | A header in which your CDN writes the one client address. Read only from `SESSION_ARMOR_TRUSTED_PROXY_CIDRS`, with the proxy depth at `0`. See [Behind a CDN](#behind-a-cdn). |
 | `SESSION_ARMOR_USER_AGENT_BINDING` | `"exact"` | `"stable"` binds to the User-Agent without its version numbers, so a browser update does not end the session. See [User-Agent binding](#user-agent-binding). |
 | `SESSION_ARMOR_BINDING_ENFORCEMENT` | `"enforce"` | `"observe"` audits a binding change and keeps the session. See [Observing before you enforce](#observing-before-you-enforce). |
 
@@ -365,6 +366,77 @@ network at any IPv6 prefix of 96 or shorter.
 
 The address in audit events (`ip_hash`) stays the pseudonym of the exact
 address, whatever the prefix.
+
+## Behind a CDN
+
+A CDN or a proxy that writes the client's address in a header of its own
+(`CF-Connecting-IP` or `True-Client-IP`, for example) does not need a hop
+count. Your provider's documentation names the header, and says whether a
+client can influence what it holds: use one only if it cannot. Name the header
+and the networks the CDN connects from:
+
+```python
+SESSION_ARMOR_CLIENT_IP_HEADER = "CF-Connecting-IP"
+SESSION_ARMOR_TRUSTED_PROXY_CIDRS = ["198.51.100.0/24", "2001:db8:cd::/48"]  # your CDN's
+SESSION_ARMOR_TRUSTED_PROXY_DEPTH = 0   # the header replaces the chain
+```
+
+With the engine, the options are `client_ip_header` and `trusted_proxy_cidrs`.
+
+| The request comes from | The header | The client address |
+| --- | --- | --- |
+| A listed network | Exactly one address | That address |
+| A listed network | Missing, a list, sent twice, with a port, or not an address | None |
+| Any other address | Present | None |
+| Any other address | Absent | The connecting address, as for a direct connection |
+
+Without a client address a signed-in session is ended with
+`session_evaluation_error`, and no session is established, as for a forwarded
+chain that cannot be trusted. Its audit event has no `ip_hash`: the address
+that connected is in your server's access log, not in the event. A request
+from the CDN without a usable header is never bound to the CDN's own address:
+that address is the same for every user. Requests without a signed-in user are
+not checked, and neither is the address when `SESSION_ARMOR_BIND_IP` is off.
+
+The header is as trustworthy as the path to your application, and no more:
+
+- **Only your CDN may reach the application.** A CDN's published ranges are
+  shared by all of its customers. On some CDNs another customer can point a
+  configuration of their own at your origin and choose what the header says.
+  Close the origin to everything but your own CDN configuration with what the
+  provider offers for it (mutual TLS to the origin, a private connection, or a
+  secret header that your proxy checks), and keep the list of ranges current:
+  a range that is missing refuses every request from it. If a load balancer of
+  your own sits between the CDN and the application, list its network instead:
+  the application then trusts whatever reaches that balancer, so the balancer
+  must accept only the CDN.
+- **The CDN must replace the header, not pass it on.** Confirm in the
+  provider's documentation that a value sent by the client never reaches you.
+- **The server must drop header names with underscores.** WSGI (Django and
+  Flask under gunicorn, uWSGI or mod_wsgi) turns `CF-Connecting-IP` and
+  `CF_Connecting_IP` into the same name, so a client could send the second
+  through the CDN. Django's development server and its ASGI handler drop such
+  headers in current releases, and so does Werkzeug's development server;
+  Python's plain `wsgiref` server does not. Do not assume it of your
+  production server or of an older release: send a request with
+  `CF_Connecting_IP: 192.0.2.1` through the whole path and confirm that the
+  session is not bound to that address. Starlette and FastAPI read the exact
+  name.
+- **Do not let the server rewrite the connecting address** (uvicorn's
+  `--proxy-headers`, Werkzeug's `ProxyFix`, or the like).
+  The check that the request came from the CDN reads that address. Once a
+  server has replaced it with an `X-Forwarded-For` entry, a client that
+  reaches the application directly writes one of the CDN's addresses there
+  and the header is believed. The Flask adapter reads the address `ProxyFix`
+  replaced; nothing can do that for a server that has already rewritten it.
+
+`X-Forwarded-For` and `Forwarded` are refused as the header's name: they hold
+a chain that the client can extend, and are read by counting hops
+(`SESSION_ARMOR_TRUSTED_PROXY_DEPTH`). Standard request headers such as `Host`
+and `Cookie`, which the client writes, are refused too. The two settings are
+alternatives and `manage.py check` reports both together as
+`session_armor.E001`. Changing from one to the other signs out only the users
+whose address reads differently afterwards.
 
 ## User-Agent binding
 

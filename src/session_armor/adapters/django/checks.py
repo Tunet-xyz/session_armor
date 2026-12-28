@@ -36,7 +36,13 @@ from .session import (
     _session_ledger,
     _user_agent_binding,
 )
-from .utils import _audit_pepper, _audit_sealer, _proxy_depth, _proxy_networks
+from .utils import (
+    _audit_pepper,
+    _audit_sealer,
+    _client_ip_header,
+    _proxy_depth,
+    _proxy_networks,
+)
 
 _SESSION_MIDDLEWARE = "django.contrib.sessions.middleware.SessionMiddleware"
 _AUTH_MIDDLEWARE = "django.contrib.auth.middleware.AuthenticationMiddleware"
@@ -135,6 +141,7 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
         _audit_sealer,
         _proxy_depth,
         lambda: _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ())),
+        _client_ip_header,
         _binding_prefixes,
         _user_agent_binding,
         _binding_enforcement,
@@ -188,6 +195,27 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
                 id="session_armor.E001",
             )
         )
+    if _client_ip_header() is not None:
+        if _proxy_depth():
+            errors.append(
+                Error(
+                    "SESSION_ARMOR_CLIENT_IP_HEADER and SESSION_ARMOR_TRUSTED_PROXY_DEPTH are "
+                    "two ways to find the client address.",
+                    hint="Set the header for a CDN that writes one client address, or the "
+                    "depth for an X-Forwarded-For chain, not both.",
+                    id="session_armor.E001",
+                )
+            )
+        elif not getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ()):
+            errors.append(
+                Error(
+                    "SESSION_ARMOR_TRUSTED_PROXY_CIDRS is required when "
+                    "SESSION_ARMOR_CLIENT_IP_HEADER is set.",
+                    hint="List the networks the CDN or proxy connects from. The header is "
+                    "read only from those.",
+                    id="session_armor.E001",
+                )
+            )
     return errors
 
 
@@ -314,6 +342,7 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
         binding_required = _boolean("SESSION_ARMOR_REQUIRE_BINDING", True)
         bind_ip = _boolean("SESSION_ARMOR_BIND_IP", True)
         proxy_depth = _proxy_depth()
+        client_ip_header = _client_ip_header()
         registry = _registry_settings()[0]
         observing = _binding_enforcement() == OBSERVE
     except SessionConfigurationError:
@@ -389,7 +418,7 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
     behind_proxy = bool(getattr(settings, "SECURE_PROXY_SSL_HEADER", None)) or bool(
         getattr(settings, "USE_X_FORWARDED_HOST", False)
     )
-    if behind_proxy and bind_ip and proxy_depth == 0:
+    if behind_proxy and bind_ip and proxy_depth == 0 and client_ip_header is None:
         messages.append(
             Warning(
                 "Django is configured to run behind a proxy, but "
@@ -397,7 +426,8 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
                 "proxy's address, so IP binding tells no two clients apart.",
                 hint="Set SESSION_ARMOR_TRUSTED_PROXY_DEPTH and "
                 "SESSION_ARMOR_TRUSTED_PROXY_CIDRS to match the proxies in front of "
-                "the application.",
+                "the application, or SESSION_ARMOR_CLIENT_IP_HEADER for a CDN that "
+                "writes the client address in a header of its own.",
                 id="session_armor.W016",
             )
         )

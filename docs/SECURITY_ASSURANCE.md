@@ -16,6 +16,7 @@ certification, and it does not establish that every deployment is secure.
 | No authenticated request skips the middleware by its user type or a dot-segment path | `adapters/django/utils.py` | `tests/test_utils.py`, `tests/test_session.py`, `tests/test_audit.py` |
 | Malformed state and extension failures fail closed | session and gate middleware | `tests/test_fail_closed_paths.py` |
 | Forwarded headers are trusted only through configured hops and CIDRs | `adapters/django/utils.py` | `tests/test_utils.py`, `tests/test_fail_closed_paths.py` |
+| A client-address header is read only from the listed networks, must hold exactly one address, is refused from any other peer and is never replaced by the proxy's address | `_primitives.py` (`header_client_ip`), `guard.py`, `adapters/django/utils.py` | `tests/test_client_ip_header.py`, `tests/test_checks.py` |
 | Gate decisions are typed, identity-bound, and bounded in time; only SessionArmor evidence is a trusted session | `adapters/django/gate.py`, `decisions.py` | `tests/test_gate.py` |
 | Audit events are structured and sanitized | `adapters/django/audit.py` | `tests/test_audit.py`, `tests/test_utils.py` |
 | Each terminated session is audited, whatever the middleware order | `adapters/django/session.py` | `tests/test_session.py` |

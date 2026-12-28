@@ -127,6 +127,9 @@ SESSION_ARMOR_AUDIT_PEPPER = SECRET_KEY
 # Forwarded headers are ignored at depth 0; a non-zero depth also needs CIDRs.
 SESSION_ARMOR_TRUSTED_PROXY_DEPTH = 0
 SESSION_ARMOR_TRUSTED_PROXY_CIDRS = ()
+# New after 1.2. Instead of a depth, for a CDN that writes one client address
+# in a header of its own; read only from the CIDRs above (docs/sessions.md).
+SESSION_ARMOR_CLIENT_IP_HEADER = None  # e.g. "CF-Connecting-IP"
 
 # 1.3 or later (docs/sessions.md)
 SESSION_ARMOR_BIND_IPV4_PREFIX = 32   # 24 to 32; 32 binds the exact address
@@ -157,8 +160,13 @@ SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL = 60
 > `X-Forwarded-For`. To use it, configure both the exact number of proxy hops
 > and their CIDR ranges. Each trusted hop is checked from the socket peer back
 > toward the client; a malformed client entry or hop and catch-all trusted
-> networks are rejected. Entries left of the client are never read, and
-> forwarded entries may carry a port.
+> networks (new after 1.2: any broader than /8 or, for IPv6, /16) are rejected. Entries left of the client are never read, and
+> forwarded entries may carry a port. Behind a CDN that writes the client
+> address in one header of its own, name that header with
+> `SESSION_ARMOR_CLIENT_IP_HEADER` instead (new after 1.2): it is read only
+> from the CDN's networks and must hold exactly one address. See
+> [Behind a CDN](docs/sessions.md#behind-a-cdn) for what the origin must
+> guarantee first.
 
 ## Checking your setup
 
@@ -200,7 +208,7 @@ arrives.
 | `session_armor.W013` | The state key or audit pepper is shorter than 32 bytes |
 | `session_armor.W014` | Signed-cookie sessions cannot be ended at sign-out: no `get_sessions_valid_after()`, and no session registry with `forget_on_logout` connected |
 | `session_armor.W015` | `SESSION_ARMOR_REQUIRE_ESTABLISH` is `False` (first use binds the session) |
-| `session_armor.W016` | Django is behind a proxy but `SESSION_ARMOR_TRUSTED_PROXY_DEPTH` is `0` |
+| `session_armor.W016` | Django is behind a proxy but `SESSION_ARMOR_TRUSTED_PROXY_DEPTH` is `0` and no `SESSION_ARMOR_CLIENT_IP_HEADER` is set |
 | `session_armor.W017` | `SESSION_ARMOR_REQUIRE_BINDING` is `False` |
 | `session_armor.W018` | `SESSION_ARMOR_REGISTRY` is the in-memory registry, which worker processes do not share |
 | `session_armor.W019` | `SESSION_ARMOR_BINDING_ENFORCEMENT` is `"observe"`: a binding change is audited and the session is not ended |

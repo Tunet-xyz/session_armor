@@ -32,9 +32,12 @@ from ._primitives import (
     _subkey,
     binding_address,
     forwarded_client_ip,
+    header_client_ip,
     keyed_hash,
+    proxy_network_is_too_broad,
     sanitize_for_log,
     validate_binding_prefixes,
+    validate_client_ip_header,
 )
 from .assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
 from .audit_integrity import AuditSealer
@@ -132,6 +135,7 @@ class SessionArmorConfig:
     detect_claim_drift: bool = True
     trusted_proxy_depth: int = 0
     trusted_proxy_cidrs: Sequence[str] = ()
+    client_ip_header: str | None = None
     audit_pepper: bytes | str | None = None
     audit_signing_key: bytes | str | None = None
     audit_logger_name: str = "security.audit"
@@ -180,9 +184,26 @@ class SessionArmorConfig:
             ) from error
         if any(network.prefixlen == 0 for network in networks):
             raise SessionConfigurationError("A catch-all trusted proxy CIDR is not permitted.")
+        if any(proxy_network_is_too_broad(network) for network in networks):
+            raise SessionConfigurationError(
+                "A trusted proxy CIDR broader than /8 (IPv4) or /16 (IPv6) is not permitted."
+            )
         if depth and not networks:
             raise SessionConfigurationError(
                 "trusted_proxy_cidrs is required when trusted_proxy_depth is non-zero."
+            )
+        try:
+            header = validate_client_ip_header(self.client_ip_header)
+        except ValueError as error:
+            raise SessionConfigurationError(f"client_ip_header {error}") from None
+        if header is not None and depth:
+            raise SessionConfigurationError(
+                "client_ip_header and trusted_proxy_depth are two ways to find the client "
+                "address: set one of them."
+            )
+        if header is not None and not networks:
+            raise SessionConfigurationError(
+                "trusted_proxy_cidrs is required when client_ip_header is set."
             )
         object.__setattr__(self, "trusted_proxy_cidrs", tuple(cidrs))
         if self.audit_pepper is not None:
@@ -207,7 +228,8 @@ class ClientContext:
 
     ``remote_addr`` is the socket peer. ``forwarded_for`` is the raw
     ``X-Forwarded-For`` header; it is ignored unless ``trusted_proxy_depth`` is
-    set. ``factors`` adds named continuity signals of your own, such as a
+    set. ``proxy_client_ip`` is the raw value of the header that
+    ``client_ip_header`` names; it is ignored unless that is set. ``factors`` adds named continuity signals of your own, such as a
     device identifier or an mTLS certificate fingerprint.
     """
 
@@ -215,6 +237,8 @@ class ClientContext:
     forwarded_for: str = ""
     user_agent: str = ""
     factors: Mapping[str, str] | None = None
+    #: The raw value of the header named by ``client_ip_header``, if one is set.
+    proxy_client_ip: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,10 +364,14 @@ class SessionGuard:
         With ``trusted_proxy_depth = 0`` the socket peer is the client and
         ``X-Forwarded-For`` is ignored. With a depth of N, the peer and the
         N - 1 rightmost forwarded entries must be trusted proxies and the
-        client is the entry to their left.
+        client is the entry to their left. With ``client_ip_header`` set, a
+        peer inside ``trusted_proxy_cidrs`` must supply exactly one address in
+        that header, and from any other peer the header is refused.
         """
 
         remote = _ip(client.remote_addr)
+        if self.config.client_ip_header is not None:
+            return header_client_ip(remote, client.proxy_client_ip, self._networks)
         depth = self.config.trusted_proxy_depth
         if depth == 0 or not client.forwarded_for:
             return "" if remote is None else str(remote)

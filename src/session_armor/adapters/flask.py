@@ -119,15 +119,28 @@ class FlaskSessionArmor:
 
         The forwarded chain is only used when the guard's
         ``trusted_proxy_depth`` is set. Leave it at ``0`` behind Werkzeug's
-        ``ProxyFix``, which already rewrites the client address.
+        ``ProxyFix``, which already rewrites the client address. With the
+        guard's ``client_ip_header``, the address that connected is used even
+        behind ``ProxyFix``: the address it puts in its place comes from
+        ``X-Forwarded-For``, which a client that reaches the application
+        directly can write.
         """
 
         factors = None if self.client_factors is None else self.client_factors()
+        header = self.guard.config.client_ip_header
+        remote = request.remote_addr or ""
+        if header:
+            original = request.environ.get("werkzeug.proxy_fix.orig")
+            if isinstance(original, dict):
+                peer = original.get("REMOTE_ADDR")
+                remote = peer if isinstance(peer, str) else ""
         return ClientContext(
-            remote_addr=request.remote_addr or "",
+            remote_addr=remote,
             forwarded_for=",".join(request.headers.getlist("X-Forwarded-For")),
             user_agent=request.headers.get("User-Agent", ""),
             factors=factors,
+            # A header sent more than once reads as a list, which the guard refuses.
+            proxy_client_ip=",".join(request.headers.getlist(header)) if header else "",
         )
 
     def establish(

@@ -117,6 +117,7 @@ the package and passes the recipes' settings through `review_settings`.
 | `compliance_gate` | A fail-closed `GateMiddleware` for trusted sessions |
 | `custom_binding_and_claims` | Custom continuity factors and critical claims |
 | `behind_a_proxy` | Trusted proxy depth and networks |
+| `behind_a_cdn` | A CDN's one-address client header, read only from the CDN's networks |
 | `sudo_mode_view` | A view that requires a login within the last N seconds |
 | `step_up_by_method` | Recording the authentication methods a session proved and requiring one, with its age, for a view |
 | `binding_that_fits_real_users` | A User-Agent binding that survives browser updates, and observing binding changes before enforcing |

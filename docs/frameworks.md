@@ -42,6 +42,7 @@ application at start-up, not on the first request.
 | `require_binding` | `True` | Refuse to run with no binding factor at all. |
 | `detect_claim_drift` | `True` | Terminate the session when the identity's claims change. |
 | `trusted_proxy_depth`, `trusted_proxy_cidrs` | `0`, `()` | How many reverse proxies are in front of the app, and their networks. With `0`, `X-Forwarded-For` is ignored. |
+| `client_ip_header` | `None` | A header in which your CDN writes the one client address, instead of a depth. Read only from `trusted_proxy_cidrs`. See [behind a CDN](sessions.md#behind-a-cdn). |
 | `bind_ipv4_prefix`, `bind_ipv6_prefix` | `32`, `128` | Bind to the client's network of this prefix length instead of its exact address. See [network binding](sessions.md#network-binding). |
 | `user_agent_binding` | `"exact"` | `"stable"` binds to the User-Agent without its version numbers, so a browser update does not end the session. See [User-Agent binding](sessions.md#user-agent-binding). |
 | `binding_enforcement` | `"enforce"` | `"observe"` audits a binding change, keeps the session and calls the adapter's `on_binding_change` hook; evidence then names no binding factors, and the guard logs a warning when it is created. See [observing before you enforce](sessions.md#observing-before-you-enforce). |
@@ -164,7 +165,9 @@ session ends.
 `--proxy-headers` with `--forwarded-allow-ips`) and leave
 `trusted_proxy_depth=0`, or leave the server alone and set
 `trusted_proxy_depth` and `trusted_proxy_cidrs`. Do not do both: the chain
-would be trusted twice.
+would be trusted twice. Behind a CDN that writes the client address in a
+header of its own, set `client_ip_header` and `trusted_proxy_cidrs` and leave
+the server alone ([behind a CDN](sessions.md#behind-a-cdn)).
 
 ## Flask
 
@@ -213,7 +216,8 @@ including ones registered earlier, so no hook or view sees a session that has
 not been verified. The evidence is `flask.g.session_assurance`. Violations,
 `exempt_paths`, `on_violation(reason)`, `client_factors()` and `no_store` work
 as in the Starlette adapter. Behind Werkzeug's `ProxyFix`, leave
-`trusted_proxy_depth=0`.
+`trusted_proxy_depth=0`. With `client_ip_header`, do not use `ProxyFix` for
+the client address ([behind a CDN](sessions.md#behind-a-cdn)).
 
 Flask runs `before_request` functions for static files too. If the application
 serves its own static files, add `exempt_paths=("/static",)` so they stay
