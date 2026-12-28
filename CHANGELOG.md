@@ -66,6 +66,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another browser, platform or kind of device still does. The default stays
   `"exact"`. Sessions bound to the exact header are accepted from it and
   re-bound, so the change signs nobody out once every instance has it.
+- `session_armor.adapters.django.allauth` (install `SessionArmor[allauth]`):
+  authentication methods from django-allauth with no application code.
+  `AllauthSessionSecurityMiddleware` reads the steps allauth recorded for a
+  login (`pwd`, `otp`, `webauthn`, `recovery_code`, `code`, `social`), and
+  `connect()` establishes every login with them and records a
+  re-authentication through allauth's views when it happens. A code sent by
+  e-mail or SMS is recorded as `code`, never as `otp`. See "With
+  django-allauth" in `docs/step-up.md`.
 - `SESSION_ARMOR_CLIENT_IP_HEADER` (`client_ip_header` on `SessionArmorConfig`)
   names a header in which a CDN writes the one client address, such as
   `CF-Connecting-IP`, as an alternative to counting `X-Forwarded-For` hops.

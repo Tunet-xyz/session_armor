@@ -1,0 +1,303 @@
+"""The django-allauth bridge, through allauth's own views, records and signal."""
+
+from __future__ import annotations
+
+import logging
+import time
+from unittest.mock import patch
+
+import pytest
+
+pytest.importorskip("allauth")
+
+from allauth.account import signals as allauth_signals  # noqa: E402
+from allauth.account.authentication import get_authentication_records  # noqa: E402
+from allauth.account.internal.flows.login import record_authentication  # noqa: E402
+from django.contrib.auth import get_user_model  # noqa: E402
+from django.contrib.auth.signals import user_logged_in  # noqa: E402
+from django.contrib.sessions.backends.db import SessionStore  # noqa: E402
+from django.http import HttpResponse  # noqa: E402
+from django.test import Client, RequestFactory  # noqa: E402
+
+from session_armor.adapters.django import allauth as bridge  # noqa: E402
+from session_armor.adapters.django.allauth import (  # noqa: E402
+    METHOD_NAMES,
+    AllauthSessionSecurityMiddleware,
+    authentication_methods,
+    connect,
+)
+from session_armor.adapters.django.session import SessionSecurityMiddleware  # noqa: E402
+
+PASSWORD = "correct horse battery staple"
+MIDDLEWARE = [
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "session_armor.adapters.django.allauth.AllauthSessionSecurityMiddleware",
+    "django.contrib.messages.middleware.MessageMiddleware",
+    "allauth.account.middleware.AccountMiddleware",
+]
+TEMPLATES = [
+    {
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.request",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
+            ]
+        },
+    }
+]
+
+
+@pytest.fixture
+def site(settings):
+    settings.ROOT_URLCONF = "tests.allauth_urls"
+    settings.MIDDLEWARE = MIDDLEWARE
+    settings.TEMPLATES = TEMPLATES
+    settings.INSTALLED_APPS = [*settings.INSTALLED_APPS, "django.contrib.messages"]
+    settings.AUTHENTICATION_BACKENDS = [
+        "django.contrib.auth.backends.ModelBackend",
+        "allauth.account.auth_backends.AuthenticationBackend",
+    ]
+    settings.ACCOUNT_EMAIL_VERIFICATION = "none"
+    settings.SESSION_ARMOR_REQUIRE_ESTABLISH = True
+    settings.LOGIN_REDIRECT_URL = "/evidence/"
+    connect()
+    yield settings
+    user_logged_in.disconnect(dispatch_uid="session_armor.allauth.establish")
+    allauth_signals.authentication_step_completed.disconnect(
+        dispatch_uid="session_armor.allauth.step"
+    )
+
+
+@pytest.fixture
+def alice(db):
+    return get_user_model().objects.create_user("alice", "alice@example.com", PASSWORD)
+
+
+def browser() -> Client:
+    return Client(HTTP_USER_AGENT="Browser/1.0", REMOTE_ADDR="10.0.0.1")
+
+
+def sign_in(http: Client) -> None:
+    response = http.post("/accounts/login/", {"login": "alice", "password": PASSWORD})
+    assert response.status_code == 302, response.content[:300]
+    assert response["Location"] == "/evidence/"
+
+
+@pytest.mark.django_db
+def test_a_login_through_allauth_is_established_with_the_password_method(site, alice) -> None:
+    http = browser()
+    sign_in(http)
+
+    evidence = http.get("/evidence/").json()
+
+    assert evidence["status"] == "trusted"
+    assert evidence["methods"] == ["pwd"]
+
+
+@pytest.mark.django_db
+def test_a_reauthentication_through_allauth_is_recorded_when_it_happens(site, alice) -> None:
+    http = browser()
+    with patch("session_armor.adapters.django.session.time.time", return_value=time.time() - 600):
+        sign_in(http)
+    before = http.get("/evidence/").json()
+    key = http.session.session_key
+
+    response = http.post("/accounts/reauthenticate/", {"password": PASSWORD})
+
+    assert response.status_code == 302, response.content[:300]
+    after = http.get("/evidence/").json()
+    assert after["status"] == "trusted"
+    assert after["methods"] == ["pwd"]
+    assert after["times"]["pwd"] >= before["times"]["pwd"] + 590
+    # A session that gains privileges gets a new key.
+    assert http.session.session_key != key
+
+
+@pytest.mark.django_db
+def test_a_wrong_password_records_nothing(site, alice) -> None:
+    http = browser()
+    sign_in(http)
+    before = http.get("/evidence/").json()
+
+    response = http.post("/accounts/reauthenticate/", {"password": "wrong"})
+
+    assert response.status_code == 200
+    assert http.get("/evidence/").json() == before
+
+
+# --- allauth's records, read directly ---------------------------------------------------------
+
+
+def request_for(user, session=None):
+    request = RequestFactory().get("/")
+    request.user = user
+    request.session = SessionStore() if session is None else session
+    request.META["REMOTE_ADDR"] = "10.0.0.1"
+    request.META["HTTP_USER_AGENT"] = "Browser/1.0"
+    return request
+
+
+@pytest.mark.django_db
+def test_every_allauth_step_has_its_own_name_and_a_mailed_code_is_not_an_otp(alice) -> None:
+    request = request_for(alice)
+    record_authentication(request, alice, method="password", username="alice")
+    record_authentication(request, alice, method="code", email="alice@example.com")
+    record_authentication(request, alice, method="socialaccount", provider="x", uid="1")
+    record_authentication(request, alice, method="mfa", id=1, type="totp")
+    record_authentication(request, alice, method="mfa", id=2, type="webauthn")
+    record_authentication(request, alice, method="mfa", id=3, type="recovery_codes")
+    record_authentication(request, alice, method="password_reset")
+    record_authentication(request, alice, method="mfa", id=4, type="something_new")
+    record_authentication(request, alice, method="a_future_method")
+
+    assert len(get_authentication_records(request, alice)) == 9
+    assert authentication_methods(request, alice, max_age=60) == (
+        "code",
+        "otp",
+        "pwd",
+        "recovery_code",
+        "social",
+        "webauthn",
+    )
+    assert authentication_methods(request, alice, max_age=60, names={"password": "password"}) == (
+        "password",
+    )
+    assert METHOD_NAMES["code"] != "otp" and METHOD_NAMES["password_reset"] is None
+
+
+@pytest.mark.django_db
+def test_only_steps_inside_the_window_and_of_this_user_count(alice) -> None:
+    request = request_for(alice)
+    record_authentication(request, alice, method="password")
+    moment = time.time()
+
+    assert authentication_methods(request, alice, max_age=900, now=moment + 899) == ("pwd",)
+    assert authentication_methods(request, alice, max_age=900, now=moment + 901) == ()
+    # A record dated after now is not believed.
+    assert authentication_methods(request, alice, max_age=900, now=moment - 5) == ()
+    other = get_user_model().objects.create_user("bob", "bob@example.com", PASSWORD)
+    assert authentication_methods(request, other, max_age=900) == ()
+
+
+@pytest.mark.django_db
+def test_records_that_are_not_what_allauth_writes_are_ignored(alice) -> None:
+    request = request_for(alice)
+    record_authentication(request, alice, method="password")
+    now = time.time()
+    request.session["account_authentication_methods"] = [
+        "password",
+        {"method": "password"},
+        {"method": "password", "at": "now"},
+        {"method": "password", "at": True},
+        {"method": 5, "at": now},
+        {"method": "mfa", "at": now},
+        {"method": "mfa", "type": 7, "at": now},
+        {"method": ["password"], "at": now},
+    ]
+
+    assert authentication_methods(request, alice, max_age=900) == ()
+    request.session["account_authentication_methods"] = "password"
+    assert authentication_methods(request, alice, max_age=900) == ()
+
+
+@pytest.mark.django_db
+def test_the_window_defaults_to_allauths_login_timeout(alice, settings) -> None:
+    request = request_for(alice)
+    record_authentication(request, alice, method="password")
+    middleware = AllauthSessionSecurityMiddleware(lambda request: HttpResponse())
+
+    assert middleware.get_authentication_methods(request, alice) == ("pwd",)
+    with patch("session_armor.adapters.django.allauth.time.time", return_value=time.time() + 600):
+        assert middleware.get_authentication_methods(request, alice) == ("pwd",)
+        settings.ACCOUNT_LOGIN_TIMEOUT = 300
+        assert middleware.get_authentication_methods(request, alice) == ()
+
+    class Short(AllauthSessionSecurityMiddleware):
+        allauth_login_window = 0.0
+        allauth_method_names = {"password": "password"}
+
+    with patch("session_armor.adapters.django.allauth.time.time", return_value=time.time() + 1):
+        assert Short(lambda request: HttpResponse()).get_authentication_methods(request, alice) == ()
+
+
+@pytest.mark.django_db
+def test_an_older_allauth_that_takes_the_request_alone_is_read_too(alice) -> None:
+    request = request_for(alice)
+    record_authentication(request, alice, method="password")
+
+    def older(request):
+        return request.session.get("account_authentication_methods")
+
+    with patch("allauth.account.authentication.get_authentication_records", older):
+        assert authentication_methods(request, alice, max_age=60) == ("pwd",)
+    with patch("allauth.account.authentication.get_authentication_records", lambda r: None):
+        assert authentication_methods(request, alice, max_age=60) == ()
+
+
+# --- the receiver -----------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+def test_a_step_of_a_login_in_progress_is_not_recorded_by_the_receiver(alice, caplog) -> None:
+    receiver = AllauthSessionSecurityMiddleware.record_allauth_step
+    request = request_for(alice)
+
+    with caplog.at_level(logging.WARNING, logger="session_armor.session"):
+        # No verified session on the request: nothing to add a method to.
+        receiver(sender=None, request=request, user=alice, method="password")
+        receiver(sender=None, request=None, user=alice, method="password")
+        receiver(sender=None, request=request, user=None, method="password")
+        receiver(sender=None, request=request, user=alice, method="password_reset")
+        receiver(sender=None, request=request, user=alice, method=None)
+
+    assert caplog.records == []
+    assert "_sa_auth" not in request.session
+
+
+@pytest.mark.django_db
+def test_the_receiver_records_only_for_the_signed_in_user_and_never_raises(alice, caplog) -> None:
+    middleware = AllauthSessionSecurityMiddleware(lambda request: HttpResponse())
+    login = request_for(alice)
+    middleware.establish(login, authentication_methods=["pwd"])
+    login.session.save()
+    request = request_for(alice, SessionStore(session_key=login.session.session_key))
+    AllauthSessionSecurityMiddleware(lambda request: HttpResponse())(request)
+    assert request.session_assurance.trusted
+    bob = get_user_model().objects.create_user("bob", "bob@example.com", PASSWORD)
+    receiver = AllauthSessionSecurityMiddleware.record_allauth_step
+
+    receiver(sender=None, request=request, user=bob, method="mfa", type="totp")
+    assert request.session_assurance.authentication_methods == ("pwd",)
+
+    receiver(sender=None, request=request, user=alice, method="mfa", type="totp", id=1)
+    assert request.session_assurance.authentication_methods == ("otp", "pwd")
+
+    with (
+        patch.object(SessionSecurityMiddleware, "record_authentication", side_effect=RuntimeError),
+        caplog.at_level(logging.WARNING, logger="session_armor.session"),
+    ):
+        receiver(sender=None, request=request, user=alice, method="password")
+    assert len(caplog.records) == 1
+
+
+def test_connect_needs_a_middleware_with_the_mixin() -> None:
+    for wrong in (SessionSecurityMiddleware, bridge.AllauthAuthenticationMethods, object, "x"):
+        with pytest.raises(TypeError):
+            connect(wrong)  # type: ignore[arg-type]
+
+
+def test_connect_without_the_signal_still_establishes_logins(caplog) -> None:
+    with (
+        patch.object(allauth_signals, "authentication_step_completed", None),
+        caplog.at_level(logging.WARNING, logger="session_armor.session"),
+    ):
+        connect()
+    try:
+        assert "authentication_step_completed" in caplog.text
+        assert user_logged_in.has_listeners()
+    finally:
+        user_logged_in.disconnect(dispatch_uid="session_armor.allauth.establish")

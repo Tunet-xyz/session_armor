@@ -476,6 +476,9 @@ state key, so it cannot be altered or moved to another session, and it reaches
 AccessGate in the session's evidence. Method names are yours (`pwd`, `otp`,
 `hwk`, ...). See [Step-up authentication](docs/step-up.md) for recording the
 sign-in method, FastAPI and Flask, the state and audit event, and the limits.
+With django-allauth, `session_armor.adapters.django.allauth` (new after 1.2,
+`SessionArmor[allauth]`) records the steps allauth verified, at sign-in and at
+re-authentication, with no code of yours.
 
 ## AccessGate integration
 

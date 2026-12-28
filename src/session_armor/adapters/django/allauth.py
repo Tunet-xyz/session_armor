@@ -1,0 +1,219 @@
+"""Authentication methods from django-allauth, with no application code.
+
+django-allauth keeps, in the session, a record of each authentication step a
+user completed: a password, a code sent by e-mail or SMS, a social login, a
+second factor. This module passes those steps to SessionArmor, so that
+``require_trusted_session(authentication_methods=...)`` and AccessGate's
+``SessionAssurancePolicy(required_authentication_methods=...)`` work with
+allauth's own login, two-factor and re-authentication views.
+
+Use :class:`AllauthSessionSecurityMiddleware` in ``MIDDLEWARE`` in place of
+``SessionSecurityMiddleware``, and call :func:`connect` once, in
+``AppConfig.ready()``::
+
+    from session_armor.adapters.django import allauth as session_armor_allauth
+
+    session_armor_allauth.connect()
+
+A login is then recorded with the methods allauth saw, and a later
+re-authentication is recorded when it happens.
+
+SessionArmor takes allauth's word for what was verified. The names it records
+are in :data:`METHOD_NAMES`. A code sent to a mailbox or a phone is recorded
+as ``code``, never as ``otp``: it is not what a rule that asks for a one-time
+code from an authenticator means.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from django.contrib.auth.signals import user_logged_in
+from django.http.response import HttpResponseBase
+
+from .session import SessionSecurityMiddleware
+
+__all__ = [
+    "METHOD_NAMES",
+    "AllauthAuthenticationMethods",
+    "AllauthSessionSecurityMiddleware",
+    "authentication_methods",
+    "connect",
+]
+
+logger = logging.getLogger("session_armor.session")
+
+#: The method SessionArmor records for each allauth authentication step. A
+#: second factor (allauth's ``mfa``) is looked up as ``mfa:<type>``. A step
+#: that is not listed, or is mapped to ``None``, is not recorded.
+# The "nosec" lines hold method names, which a linter reads as credentials.
+METHOD_NAMES: Mapping[str, str | None] = {
+    "password": "pwd",  # nosec B105
+    # A code sent by e-mail or SMS: possession of a mailbox or a phone number.
+    "code": "code",
+    "socialaccount": "social",
+    "mfa:totp": "otp",
+    "mfa:webauthn": "webauthn",
+    "mfa:recovery_codes": "recovery_code",
+    # A password reset proves control of the mailbox, not knowledge of a password.
+    "password_reset": None,  # nosec B105
+}
+
+_MAX_RECORDS = 64
+
+
+def _records(request: Any, user: Any) -> list[Any]:
+    from allauth.account.authentication import get_authentication_records
+
+    try:
+        records = get_authentication_records(request, user)
+    except TypeError:
+        # Releases before the records were tied to a user take the request alone.
+        records = get_authentication_records(request)
+    return records if isinstance(records, list) else []
+
+
+def _name(method: object, kind: object, names: Mapping[str, str | None]) -> str | None:
+    if not isinstance(method, str):
+        return None
+    if method == "mfa":
+        return names.get(f"mfa:{kind}") if isinstance(kind, str) else None
+    return names.get(method)
+
+
+def authentication_methods(
+    request: Any,
+    user: Any,
+    *,
+    max_age: float,
+    names: Mapping[str, str | None] = METHOD_NAMES,
+    now: float | None = None,
+) -> tuple[str, ...]:
+    """The methods allauth recorded for ``user`` in the last ``max_age`` seconds.
+
+    Reads allauth's own record in ``request.session`` and returns SessionArmor
+    method names, sorted and without repeats. A step older than ``max_age``, a
+    step dated in the future, and one that is not in ``names`` are left out.
+    """
+
+    current = time.time() if now is None else now
+    found: set[str] = set()
+    for record in _records(request, user)[-_MAX_RECORDS:]:
+        if not isinstance(record, dict):
+            continue
+        at = record.get("at")
+        if isinstance(at, bool) or not isinstance(at, int | float):
+            continue
+        if not 0 <= current - at <= max_age:
+            continue
+        name = _name(record.get("method"), record.get("type"), names)
+        if name is not None:
+            found.add(name)
+    return tuple(sorted(found))
+
+
+class AllauthAuthenticationMethods:
+    """Mixin for ``SessionSecurityMiddleware``: authentication methods from allauth.
+
+    ``allauth_login_window`` is how far back a step may lie and still count as
+    part of the login being established. It defaults to allauth's
+    ``ACCOUNT_LOGIN_TIMEOUT`` (15 minutes), the longest a login may take to go
+    through its stages. Every step in the window is recorded with the time of
+    the login, so a method can read as up to that much more recent than it
+    was: lower the window, or the timeout, where ``max_authentication_age``
+    is short.
+
+    ``allauth_method_names`` replaces :data:`METHOD_NAMES`.
+    """
+
+    allauth_login_window: float | None = None
+    allauth_method_names: Mapping[str, str | None] = METHOD_NAMES
+
+    def get_authentication_methods(self, request: Any, user: Any) -> Sequence[str]:
+        window = self.allauth_login_window
+        if window is None:
+            from allauth.account import app_settings
+
+            window = float(app_settings.LOGIN_TIMEOUT)
+        return authentication_methods(
+            request, user, max_age=window, names=self.allauth_method_names
+        )
+
+    @classmethod
+    def record_allauth_step(
+        cls,
+        sender: Any = None,
+        *,
+        request: Any = None,
+        user: Any = None,
+        method: Any = None,
+        **extra: Any,
+    ) -> None:
+        """Receiver for allauth's ``authentication_step_completed`` signal.
+
+        A step completed in a session SessionArmor has verified for this user
+        (a re-authentication) is recorded at once, and the session key is
+        cycled. A step of a login still in progress is not: the session is
+        not verified yet, and establishing it records the login's steps. A
+        step that cannot be recorded is logged and never fails allauth's view.
+        """
+
+        del sender
+        name = _name(method, extra.get("type"), cls.allauth_method_names)
+        assurance = getattr(request, "session_assurance", None)
+        if name is None or request is None or user is None:
+            return
+        if not getattr(assurance, "trusted", False):
+            return
+        if getattr(request, "user", None) != user:
+            return
+        try:
+            middleware: Any = cls(lambda _request: HttpResponseBase())  # type: ignore[call-arg]
+            middleware.record_authentication(request, [name], user)
+        except Exception:
+            # The record adds no request path, header or claim value of its own.
+            logger.warning("SessionArmor could not record an allauth authentication step")
+
+
+class AllauthSessionSecurityMiddleware(AllauthAuthenticationMethods, SessionSecurityMiddleware):
+    """``SessionSecurityMiddleware`` that records the methods allauth verified."""
+
+
+def connect(middleware: type[Any] = AllauthSessionSecurityMiddleware) -> None:
+    """Connect ``middleware`` to Django's and allauth's signals. Call it once.
+
+    Every login is then established with the methods allauth recorded
+    (``establish_on_login``), and every re-authentication is recorded when it
+    happens. ``middleware`` is your subclass, if you have one. The second
+    needs allauth's ``authentication_step_completed`` signal, which older
+    releases do not have: without it a warning is logged, logins are still
+    recorded and re-authentications are not.
+    """
+
+    if not (
+        isinstance(middleware, type)
+        and issubclass(middleware, AllauthAuthenticationMethods)
+        and issubclass(middleware, SessionSecurityMiddleware)
+    ):
+        raise TypeError(
+            "connect() needs a SessionSecurityMiddleware subclass with "
+            "AllauthAuthenticationMethods."
+        )
+    user_logged_in.connect(
+        middleware.establish_on_login, dispatch_uid="session_armor.allauth.establish"
+    )
+    from allauth.account import signals
+
+    step_completed = getattr(signals, "authentication_step_completed", None)
+    if step_completed is None:
+        logger.warning(
+            "This django-allauth release has no authentication_step_completed signal: "
+            "SessionArmor records the methods of a login but not a re-authentication"
+        )
+        return
+    step_completed.connect(
+        middleware.record_allauth_step, dispatch_uid="session_armor.allauth.step"
+    )

@@ -149,6 +149,70 @@ A session that recorded no methods meets neither requirement.
 separate: a code entered a minute ago in a session that is a week old meets the
 second and not the first.
 
+### With django-allauth
+
+New after 1.2. With [django-allauth](https://allauth.org/) there is nothing
+to write: allauth keeps a record of each authentication step in the session,
+and `session_armor.adapters.django.allauth` passes those steps on. Install
+`SessionArmor[allauth]`.
+
+```python
+# settings.py: in place of SessionSecurityMiddleware
+MIDDLEWARE = [
+    ...
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "session_armor.adapters.django.allauth.AllauthSessionSecurityMiddleware",
+    ...
+    "allauth.account.middleware.AccountMiddleware",
+]
+
+# apps.py
+class AccountsConfig(AppConfig):
+    def ready(self):
+        from session_armor.adapters.django import allauth as session_armor_allauth
+
+        session_armor_allauth.connect()
+```
+
+`connect()` establishes every login with the methods allauth saw (it connects
+`establish_on_login`, so do not connect that yourself as well), and records a
+re-authentication through allauth's views when it happens. With a middleware
+subclass of your own, add the `AllauthAuthenticationMethods` mixin to it and
+pass the class: `connect(AccountSessionMiddleware)`.
+
+| allauth's step | Recorded as |
+| --- | --- |
+| `password` | `pwd` |
+| `mfa` with a TOTP authenticator | `otp` |
+| `mfa` with WebAuthn (a passkey or security key) | `webauthn` |
+| `mfa` with a recovery code | `recovery_code` |
+| `code` (a login or re-authentication code sent by e-mail or SMS) | `code` |
+| `socialaccount` | `social` |
+| `password_reset`, and anything not listed | Not recorded |
+
+- A code sent to a mailbox or a phone is `code`, never `otp`. A rule that
+  requires `otp` means a second factor, and a mailed code is the only factor
+  of a login by code.
+- A recovery code is its own method. Decide whether an action that requires
+  `otp` should accept one: as shipped it does not.
+- Set `allauth_method_names` on the middleware to record other names, or map
+  a step to `None` to leave it out.
+- SessionArmor takes allauth's word for each step and verifies nothing itself.
+
+The steps of a login are recorded with the time the session is established,
+not the time of each step. A step counts as part of the login when it is at
+most `allauth_login_window` seconds old, by default allauth's
+`ACCOUNT_LOGIN_TIMEOUT` (15 minutes), so a password typed 14 minutes before
+the second factor reads as proven at sign-in. Lower either one where
+`max_authentication_age` is short.
+
+Checked against django-allauth 65.23: sign-in with a password and
+re-authentication with a password run through allauth's own views in the
+tests; the other steps are tested from the records allauth writes, not through
+its two-factor or social views. Releases before 65.10 lack the signal the
+re-authentication receiver needs: `connect()` logs a warning there, and logins
+are still recorded.
+
 ## FastAPI, Starlette and Flask
 
 The same three steps, with the engine's names:

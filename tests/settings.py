@@ -22,6 +22,15 @@ MIDDLEWARE = [
     "django.contrib.sessions.middleware.SessionMiddleware",
 ]
 
+try:
+    import allauth  # noqa: F401
+except ImportError:  # the allauth bridge's tests are skipped without it
+    pass
+else:
+    INSTALLED_APPS += ["allauth", "allauth.account"]
+    # allauth refuses to start without its middleware.
+    MIDDLEWARE += ["allauth.account.middleware.AccountMiddleware"]
+
 SESSION_ENGINE = "django.contrib.sessions.backends.db"
 
 # SessionArmor defaults
