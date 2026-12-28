@@ -425,7 +425,8 @@ when an audit signing key is set:
 | `uid` | The subject |
 | `sid` | The first 16 characters of the session identifier, enough to match a record without naming the whole identifier |
 | `count` | With `ended_on_request` for several sessions at once: how many |
-| `impersonations` | Present when impersonated sessions of the subject were ended as well: how many. They are not in `count` |
+| `impersonations` | Present when impersonated sessions of the subject were ended as well: how many were still running. They are not in `count` |
+| `actor` | Present when an impersonated session asked: who was using it |
 
 The ended session's own next request is then recorded as `session.terminated`
 with the reason `session_ended`. When ending several sessions fails part of the

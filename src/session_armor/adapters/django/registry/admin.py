@@ -6,15 +6,20 @@ from datetime import datetime, timezone
 
 from django.contrib import admin
 
+from ....impersonation import reserved_subject
 from ..session import SessionSecurityMiddleware
 from .models import SessionEntry
 
 
 def _audit(subject: str, session_identifier: str, count: int) -> None:
     # The same session.ended event the middleware writes when a user ends one.
-    SessionSecurityMiddleware(lambda _request: None)._audit_ended(  # type: ignore[arg-type,return-value]
-        subject, session_identifier, "ended_on_request", count=count
-    )
+    writer = SessionSecurityMiddleware(lambda _request: None)  # type: ignore[arg-type,return-value]
+    if reserved_subject(subject):
+        # The link of an impersonated session: its subject is derived from
+        # the user's and names nobody, so the event names nobody either.
+        writer._audit_ended("", session_identifier, "ended_on_request", count=0, impersonations=1)
+        return
+    writer._audit_ended(subject, session_identifier, "ended_on_request", count=count)
 
 
 @admin.register(SessionEntry)

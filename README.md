@@ -620,12 +620,18 @@ Someone who can write to the log but does not hold the key cannot change an
 event, add one, or remove one from the middle of a chain without the report
 showing it. An audit line whose event is cut short, is not JSON, or names a
 field twice is reported as altered: a parser keeps one of two values, and not
-every parser the same one. Four limits to plan for:
+every parser the same one. Five limits to plan for:
 
 - The seal covers the event, not the rest of the line. The `AUDIT` or
   `AUDIT_DENIED` prefix, the level and the timestamp your log formatter writes
   can be changed without the report showing it. Alert on the event's own
   fields (`event`, `reason`, `status`), not on the prefix.
+- The verifier knows an audit line by its text, not by its logger. A line of
+  another logger that merely mentions `AUDIT {` is ignored, but one that ends
+  with a whole JSON object after `AUDIT ` is reported as unsigned, and one
+  with `AUDIT {"` and no readable event as altered: neither can be told from
+  a forged or damaged event. A request path can put such text into
+  `django.request`'s lines, so give the audit logger a file of its own.
 - The end of a chain cannot be proven. Events removed after the last one
   present, and a whole chain removed, leave no trace; ship logs off the host
   promptly so that window stays short.

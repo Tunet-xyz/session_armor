@@ -358,11 +358,13 @@ def ended_entry(
     count: int,
     credential: str | None,
     impersonations: int = 0,
+    actor: str | None = None,
 ) -> dict[str, object]:
     """The ``session.ended`` audit event, the same from the engine and from Django.
 
     ``impersonations`` is how many impersonated sessions of the subject were
-    ended as well; they are not in ``count``.
+    ended as well; they are not in ``count``. ``actor`` is who asked, when
+    that was someone using the subject's account in an impersonated session.
     """
 
     entry: dict[str, object] = {
@@ -376,6 +378,8 @@ def ended_entry(
         entry["credential"] = credential
     if impersonations:
         entry["impersonations"] = impersonations
+    if actor:
+        entry["actor"] = sanitize_for_log(actor, max_length=500)
     return entry
 
 

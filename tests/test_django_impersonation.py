@@ -978,7 +978,7 @@ def test_ending_the_users_sessions_ends_an_impersonation_of_the_user(registry, c
     assert visit(ALICE, session, now=NOW + 20)[1].status_code == 200
     assert link_records(registry, ALICE) == 1
 
-    with caplog.at_level(logging.INFO, logger="security.audit"):
+    with caplog.at_level(logging.INFO, logger="security.audit"), at(NOW + 25):
         # The number is of the user's own sessions.
         assert sessions.end_all_sessions(ALICE) == 1
     (ended,) = [entry for entry in audit(caplog) if entry["event"] == "session.ended"]
@@ -1135,3 +1135,191 @@ def test_with_the_database_registry_a_password_change_ends_a_support_session(
 
     assert http.get("/evidence/").status_code == 302
     assert SessionEntry.objects.count() == 0
+
+
+# --- found in a second review: links left behind, who asked, the actor on request events -------
+
+
+def _ended(caplog) -> list[dict]:
+    return [entry for entry in audit(caplog) if entry["event"] == "session.ended"]
+
+
+def test_an_impersonation_that_is_over_is_not_counted_as_ended(registry, caplog) -> None:
+    impersonating()
+    assert link_records(registry, ALICE) == 1
+    over = NOW + 10 + grants.DEFAULT_LIFETIME + 60 + 1
+
+    with at(over), caplog.at_level(logging.INFO, logger="security.audit"):
+        assert sessions.end_all_sessions(ALICE) == 0
+    assert _ended(caplog) == [] and link_records(registry, ALICE) == 0
+
+
+def test_a_session_that_finds_itself_ended_takes_its_link_with_it(registry, caplog) -> None:
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+
+    # The documented way to end one impersonation: as a session of the actor.
+    middleware = SessionSecurityMiddleware(ok)
+    assert middleware.end_session(STAFF, middleware.session_identifier(request))
+    assert link_records(registry, ALICE) == 1
+    assert visit(ALICE, session, now=NOW + 30)[0].session_assurance.reason == "session_ended"
+    assert link_records(registry, ALICE) == 0
+
+    with at(NOW + 40), caplog.at_level(logging.INFO, logger="security.audit"):
+        assert sessions.end_all_sessions(ALICE) == 0
+    assert _ended(caplog) == []
+
+
+def test_asked_from_an_impersonated_session_the_event_names_the_actor(registry, caplog) -> None:
+    sign_in(ALICE, ip="10.0.0.1", agent="Laptop/1.0")
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+
+    with at(NOW + 20), caplog.at_level(logging.INFO, logger="security.audit"):
+        assert sessions.end_other_sessions(request) == 1
+        assert sessions.credential_changed(request) == 0
+        assert sessions.end_all_sessions(ALICE, end_impersonations=False, actor="staff-7") == 0
+    (ended,) = _ended(caplog)
+    assert (ended["uid"], ended["actor"], ended["count"]) == ("alice", "staff-7", 1)
+
+
+def test_a_user_asking_for_themselves_is_named_as_no_actor(registry, caplog) -> None:
+    sign_in(ALICE, ip="10.0.0.1", agent="Laptop/1.0")
+    session = sign_in(ALICE)
+    request, _ = visit(ALICE, session, now=NOW + 20)
+
+    with at(NOW + 20), caplog.at_level(logging.INFO, logger="security.audit"):
+        assert sessions.end_other_sessions(request) == 1
+    assert "actor" not in _ended(caplog)[0]
+
+
+def test_refreshing_the_evidence_of_an_ended_impersonation_writes_nothing(registry) -> None:
+    session = impersonating()
+    request, _ = visit(ALICE, session, now=NOW + 20)
+    with at(NOW + 25):
+        assert sessions.end_all_sessions(ALICE) == 0
+        evidence = SessionSecurityMiddleware(ok).refresh_assurance(request)
+
+    assert evidence is not None and evidence.reason == "session_ended"
+    # The actor's record is removed when the session is terminated, not by a look.
+    assert len(registry.records("staff-7")) == 1
+    assert visit(ALICE, session, now=NOW + 30)[1].status_code == 302
+    assert list(registry.records("staff-7")) == []
+
+
+@pytest.mark.django_db
+def test_deleting_a_link_in_the_admin_is_audited_as_an_impersonation(registry, caplog) -> None:
+    from django.conf import settings
+
+    impersonating()
+    (link,) = registry.records(SessionSecurityMiddleware._link_subject("alice"))
+    assert link.subject.startswith("session-armor:impersonated:")
+
+    installed = [*settings.INSTALLED_APPS, "django.contrib.messages", "django.contrib.admin"]
+    with override_settings(INSTALLED_APPS=installed):
+        from session_armor.adapters.django.registry import admin
+
+        with caplog.at_level(logging.INFO, logger="security.audit"):
+            admin._audit(link.subject, link.session_identifier, 1)
+            admin._audit("staff-7", "s" * 64, 1)
+    link_event, own = _ended(caplog)
+    # The link's subject names nobody, so the event does not pretend to.
+    assert (link_event["uid"], link_event["count"], link_event["impersonations"]) == (None, 0, 1)
+    assert (own["uid"], own["count"]) == ("staff-7", 1) and "impersonations" not in own
+
+
+def test_no_user_can_have_a_subject_kept_for_links(registry) -> None:
+    impersonating()
+    squatter = FakeUser(SessionSecurityMiddleware._link_subject("alice"))
+
+    with pytest.raises(ValueError, match="reserved"):
+        sessions.end_all_sessions(squatter)
+    assert link_records(registry, ALICE) == 1
+
+
+def _request_line(caplog) -> dict:
+    (line,) = [entry for entry in audit(caplog) if entry["event"].startswith("request.")]
+    return line
+
+
+def _audited(stack, user, session, *, now: float, path: str = "/", caplog) -> dict:
+    request = request_for(user, session)
+    request.path = request.path_info = path
+    with at(now), caplog.at_level(logging.DEBUG, logger="security.audit"):
+        stack(request)
+    return _request_line(caplog)
+
+
+class _Exempting(SessionSecurityMiddleware):
+    exempt_paths = ("/open/",)
+
+
+@pytest.mark.parametrize("audit_outside", [True, False])
+def test_a_request_on_an_exempt_path_still_names_the_actor(caplog, audit_outside) -> None:
+    from session_armor.adapters.django import AuditMiddleware
+
+    session = impersonating()
+    stack = AuditMiddleware(_Exempting(ok)) if audit_outside else _Exempting(AuditMiddleware(ok))
+
+    line = _audited(stack, ALICE, session, now=NOW + 20, path="/open/", caplog=caplog)
+    assert (line["uid"], line["actor"]) == ("alice", "staff-7")
+    caplog.clear()
+    # An ordinary session there names nobody, and neither does a grant that does not verify.
+    line = _audited(stack, ALICE, sign_in(ALICE), now=NOW + 20, path="/open/", caplog=caplog)
+    assert "actor" not in line
+    caplog.clear()
+    forged = dict_copy(session)
+    forged[grants.STATE_KEY] = ["someone-else", *forged[grants.STATE_KEY][1:]]
+    line = _audited(stack, ALICE, forged, now=NOW + 20, path="/open/", caplog=caplog)
+    assert "actor" not in line
+
+
+def test_a_refused_request_of_an_impersonated_session_names_the_actor(caplog) -> None:
+    from session_armor.adapters.django import AuditMiddleware
+
+    session = impersonating()
+    over = NOW + 10 + grants.DEFAULT_LIFETIME + 60 + 1
+
+    # The audit middleware outside: it writes after the session was refused.
+    line = _audited(
+        AuditMiddleware(SessionSecurityMiddleware(ok)), ALICE, session, now=over, caplog=caplog
+    )
+    assert (line["status"], line["actor"]) == (302, "staff-7")
+
+
+def test_a_session_that_ends_in_the_middle_of_a_request_still_names_the_actor(
+    registry, caplog
+) -> None:
+    from session_armor.adapters.django import AuditMiddleware
+
+    session = impersonating()
+
+    def view(request):
+        sessions.end_all_sessions(ALICE)
+        evidence = SessionSecurityMiddleware(ok).refresh_assurance(request)
+        assert evidence is not None and evidence.impersonator is None
+        return HttpResponse("OK")
+
+    stack = AuditMiddleware(SessionSecurityMiddleware(view))
+    line = _audited(stack, ALICE, session, now=NOW + 20, caplog=caplog)
+    assert line["actor"] == "staff-7"
+
+
+def test_the_request_that_ends_an_impersonation_is_the_actors_own(caplog) -> None:
+    from session_armor.adapters.django import AuditMiddleware
+
+    session = impersonating()
+
+    def view(request):
+        with sessions.end_impersonation(request, STAFF):
+            request.user = STAFF  # what login() does
+        return HttpResponse("OK")
+
+    line = _audited(
+        AuditMiddleware(SessionSecurityMiddleware(view)),
+        ALICE,
+        session,
+        now=NOW + 20,
+        caplog=caplog,
+    )
+    assert line["uid"] == "staff-7" and "actor" not in line

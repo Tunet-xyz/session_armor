@@ -211,19 +211,39 @@ user:
   of the user's own sessions; the `session.ended` audit event carries the
   number of impersonations as `impersonations`. Pass
   `end_impersonations=False` to leave them, for example when support is
-  walking the user through the change.
+  walking the user through the change. Only impersonations that are still
+  running are counted, and no event is written when nothing ended. One case
+  is counted that should not be: an impersonated session whose own record was
+  ended separately (`end_session(actor, ...)`, the actor's password change)
+  and that made no request since is still counted until its time is up,
+  because its link is removed by its next request.
 - `end_other_sessions()` and `credential_changed()` called from an impersonated
   request act on the user: they end all of the user's own sessions and every
   other impersonation of the user, and keep the impersonated session that
   made the call. Close such views to impersonators with
   `allow_impersonation=False` unless that is what support should be able to do.
+  The `session.ended` event then names who asked as `actor`: Django takes it
+  from the request, and the engine's calls take `actor=` (pass
+  `assurance.impersonator`).
 - For this the session keeps a second record, a link, under a subject derived
   with the state key from the user's, with an identifier of its own. It is no
   session of the user: it is not listed and not counted. A custom registry
   stores it like any other record. In the Django admin of the database
-  registry it is a row whose subject is 64 hexadecimal characters and whose
-  client label is `link of an impersonated session`; deleting that row ends
-  the impersonation.
+  registry it is a row whose subject is `session-armor:impersonated:` and 64
+  hexadecimal characters and whose client label is
+  `link of an impersonated session`; deleting that row ends the
+  impersonation, and is audited as `session.ended` with `impersonations: 1`
+  and no `uid`, because the row does not name the user. Its "established"
+  time is not when the impersonation began: it is set so that the registry
+  drops the row when the impersonation's time is up.
+- No user may have a subject that begins with `session-armor:impersonated:`.
+  An identity with one is refused, so a user's own subject can never be the
+  one another user's links are kept under.
+- After a state-key rotation the link is renamed at the session's first
+  request, as its record is. Two requests of one impersonated session that
+  both arrive first can end the impersonation: the rename counts only if the
+  old link was still there to remove, so that ending the user's sessions can
+  never fall between the two steps. The actor starts it again.
 - The record moves to a new identifier when the impersonation starts and again
   when it ends, so a copy of the state that was replaced stops working. That
   matters with sessions held in a signed cookie, where an old cookie would
@@ -241,8 +261,8 @@ when `get_sessions_valid_after()` revokes the user's or the actor's sessions.
 | `session.impersonation_ended` | `end_impersonation()` ended the impersonation, or (Django) the view signed out or signed someone in, which dropped the session. If the actor's own session is over, a `session.terminated` for the actor follows | the same |
 | `session.impersonation_failed` (a warning, `AUDIT_DENIED`) | Django: the switch did not complete, and the session was ended | the same |
 | `session.terminated` | An impersonated session was terminated, for example with `impersonation_expired` | the usual fields, and `actor` |
-| `request.completed`, `request.failed` (Django's `AuditMiddleware`) | A request was made through an impersonated session | the usual fields, and `actor`. It is reserved evidence on these events: a hook that sets or changes it fails the event |
-| `session.ended` | The user's sessions were ended and impersonations of the user with them | the usual fields, and `impersonations`, how many |
+| `request.completed`, `request.failed` (Django's `AuditMiddleware`) | A request was made through an impersonated session, also on an exempt path, when the session was refused, and when it ended during the request | the usual fields, and `actor`. It is reserved evidence on these events: a `before_log` hook that changes it fails the event, and a custom field of that name from `get_extra_fields` is left out, with a warning |
+| `session.ended` | The user's sessions were ended and impersonations of the user with them | the usual fields, `impersonations`, how many were still running, and `actor` when an impersonated session asked |
 
 The reason is 1 to 200 printable characters. It is stored in the session and
 written to the audit log, so use a ticket number, not a description of the

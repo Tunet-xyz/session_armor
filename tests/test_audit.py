@@ -337,9 +337,16 @@ def test_the_actor_is_evidence_a_hook_cannot_set_or_change(caplog):
         # Without impersonation the name is the application's own, as before.
         Extra(ok_response)(make_request())
         assert _line(caplog)["actor"] == "someone else"
-        for audit in (Extra, Edits):
-            with pytest.raises(AuditEmissionError):
-                audit(ok_response)(_impersonated(make_request()))
+        # A hook may not change it.
+        with pytest.raises(AuditEmissionError):
+            Edits(ok_response)(_impersonated(make_request()))
+    # A field of that name from before impersonation existed does not fail
+    # the request: the verified actor is written and the field is left out.
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        Extra(ok_response)(_impersonated(make_request()))
+    assert _line(caplog)["actor"] == "staff-7"
+    assert any("left out" in record.getMessage() for record in caplog.records)
 
 
 def test_evidence_that_is_not_sessionarmors_names_no_actor(caplog):

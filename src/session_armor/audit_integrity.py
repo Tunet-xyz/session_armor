@@ -30,9 +30,13 @@ MINIMUM_SEAL_KEY_BYTES = 32
 _PURPOSE = b"session-armor:audit-seal:v1"
 _CHAIN_RE = re.compile(r"[0-9a-f]{32}\Z")
 _MAC_RE = re.compile(r"[0-9a-f]{64}\Z")
-_LINE_RE = re.compile(r"AUDIT(?:_DENIED)? (\{.*\})\s*\Z", re.DOTALL)
-# What starts an audit event, whether or not the rest of the line can be read.
-_MARKER_RE = re.compile(r"AUDIT(?:_DENIED)? \{")
+# The marker is a word of its own: "MYAUDIT {" is some other line's text.
+_LINE_RE = re.compile(r"(?<![0-9A-Za-z_])AUDIT(?:_DENIED)? (\{.*\})\s*\Z", re.DOTALL)
+# What starts an audit event, whether or not the rest of the line can be read:
+# the marker and the opening of a JSON object with a first name. A line of
+# another logger that only mentions the marker ("Not Found: /AUDIT {") is not
+# an audit event that was cut short.
+_MARKER_RE = re.compile(r'(?<![0-9A-Za-z_])AUDIT(?:_DENIED)? \{"')
 _MAX_SEQUENCE = 2**53 - 1
 
 

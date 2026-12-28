@@ -41,10 +41,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It also ends with the user's own sessions: `end_all_sessions(user)`,
   `credential_changed()` and `end_other_sessions()` sign out whoever is
   impersonating that user (`end_impersonations=False` leaves them), and the
-  `session.ended` event counts them as `impersonations`. `AuditMiddleware`
-  adds `actor` to `request.completed` and `request.failed` of a request made
-  through an impersonated session, as evidence a hook cannot set or change;
-  on any other request `actor` remains a field name of the application's.
+  `session.ended` event counts those still running as `impersonations` and
+  names who asked as `actor` when that was an impersonated session.
+  `AuditMiddleware` adds `actor` to `request.completed` and `request.failed`
+  of a request made through an impersonated session, also on an exempt path
+  and when the session was refused or ended during the request. A
+  `before_log` hook cannot change it, and a custom field of that name is
+  left out of those events with a warning; on any other request `actor`
+  remains a field name of the application's. No identity may have a subject
+  that begins with `session-armor:impersonated:`.
   SessionArmor does not decide who may impersonate whom. See
   `docs/impersonation.md`.
 - `StepUpRequirement` and every `require_trusted_session` take
@@ -239,6 +244,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first. Such a line, and an audit line whose event is cut short or is
   not JSON, is now reported as altered (`invalid`) instead of verified or
   ignored. `parse_audit_line()` returns `None` for them.
+  A line of another logger that only mentions `AUDIT {` is ignored, as it
+  always was: an audit event is known by the marker, as a word of its own,
+  and the opening of a JSON object with a field name.
 - The session limit is applied again once a new session's record is stored.
   Two sign-ins at the same moment could each see room and leave the user
   over `SESSION_ARMOR_MAX_SESSIONS` until the next sign-in; now the stalest

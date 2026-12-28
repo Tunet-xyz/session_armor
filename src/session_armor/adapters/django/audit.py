@@ -17,6 +17,7 @@ from django.http.response import HttpResponseBase
 from ...assurance import SessionAssurance
 from ...audit_integrity import SEAL_FIELDS
 from ...exceptions import AuditEmissionError, SessionConfigurationError
+from ...impersonation import REQUEST_ACTOR
 from .utils import (
     _audit_sealer,
     get_client_ip,
@@ -28,6 +29,7 @@ from .utils import (
 )
 
 _FIELD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,127}\Z")
+logger = logging.getLogger(__name__)
 # error_type is library evidence on request.failed events: hooks may neither
 # supply it nor alter it.
 _RESERVED = frozenset(
@@ -209,14 +211,26 @@ class AuditMiddleware:
         # A request made through an impersonated session names who made it.
         # The field is evidence then, and only then: without impersonation
         # ``actor`` stays an ordinary field name, as it always was.
+        identity = self.get_user_identity(request)
+        extra = self.get_extra_fields(request, response)
         actor = self._impersonator(request)
         if actor is not None:
             reserved = reserved | {"actor"}
-        identity = self.get_user_identity(request)
-        extra = self.get_extra_fields(request, response)
         for label, fields in (("identity", identity), ("extra", extra)):
             if not isinstance(fields, Mapping):
                 raise AuditEmissionError(f"{label} audit fields must be a mapping.")
+        if actor is not None and ("actor" in identity or "actor" in extra):
+            # ``actor`` was an ordinary field name before impersonation
+            # existed. A hook that still uses it must not fail every request
+            # of an impersonated session: the verified actor is written, and
+            # the hook's value is left out.
+            logger.warning(
+                "SessionArmor audit: a custom field named 'actor' is left out of the events "
+                "of an impersonated session, where 'actor' names who made the request"
+            )
+            identity = {name: value for name, value in identity.items() if name != "actor"}
+            extra = {name: value for name, value in extra.items() if name != "actor"}
+        for fields in (identity, extra):
             conflict = reserved & set(fields)
             if conflict:
                 raise AuditEmissionError(f"custom audit fields override reserved fields: {sorted(conflict)}")
@@ -303,6 +317,18 @@ class AuditMiddleware:
         # Evidence names an impersonator only from state that verified.
         evidence = getattr(request, "session_assurance", None)
         actor = evidence.impersonator if isinstance(evidence, SessionAssurance) else None
+        if not actor:
+            # The evidence is replaced when a session is refused or ends in
+            # the middle of a request, and an exempt path has none. The
+            # session middleware notes the actor apart from it, from a grant
+            # that verified.
+            noted = getattr(getattr(request, "_request", request), REQUEST_ACTOR, None)
+            if callable(noted):
+                try:
+                    noted = noted()
+                except Exception:
+                    noted = None
+            actor = noted
         return actor if isinstance(actor, str) and actor else None
 
     def _render(self, entry: Mapping[str, object]) -> str:

@@ -44,6 +44,18 @@ LINK_PURPOSE = "session-armor:impersonated:v1"
 # record: a registry may require identifiers to be unique across subjects.
 LINK_IDENTIFIER_PURPOSE = "session-armor:impersonated-link:v1"
 LINK_LABEL = "link of an impersonated session"
+# On a Django request: the actor of the impersonated session it was made on,
+# for the audit middleware, or a callable that works it out when asked.
+REQUEST_ACTOR = "_session_armor_actor"
+# What every link's subject begins with. No identity may use it, so a user's
+# own subject can never be the subject another user's links are kept under.
+LINK_SUBJECT_PREFIX = "session-armor:impersonated:"
+
+
+def reserved_subject(subject: object) -> bool:
+    """Whether a subject is one SessionArmor keeps for links, not a person's."""
+
+    return isinstance(subject, str) and subject.startswith(LINK_SUBJECT_PREFIX)
 
 EXPIRED = "impersonation_expired"
 

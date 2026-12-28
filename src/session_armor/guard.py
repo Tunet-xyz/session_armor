@@ -686,7 +686,8 @@ class SessionGuard:
         try:
             self._unlink(old_nonce, actor.subject, target.subject)
         except Exception:
-            # It names a session that no longer exists, and expires by itself.
+            # It names a session that no longer exists. It is counted by
+            # nothing once the impersonation's own deadline has passed.
             logger.warning("SessionArmor could not remove a session record", exc_info=True)
         self._audit_impersonation("session.impersonation_ended", target, client, ended, grant)
         return self.evaluate(session, actor, client, now=current)
@@ -723,7 +724,7 @@ class SessionGuard:
             raise PermissionError(refusal)
         try:
             if grant is not None:
-                self._link(nonce, owner, identity.subject, now)
+                self._link(nonce, owner, identity.subject, now, grant.expires_at)
             self.discard_state(session)
             session.update(
                 {
@@ -785,32 +786,57 @@ class SessionGuard:
         user can only end their own sessions.
         """
 
+        if _impersonation.reserved_subject(subject):
+            raise ValueError("That subject is reserved for SessionArmor's own records.")
         ended = self._registry_ledger().end(subject, session_identifier)
         if ended:
             self._audit_ended(subject, session_identifier, "ended_on_request")
         return ended
 
     def end_other_sessions(
-        self, subject: str, keep: str, *, end_impersonations: bool = True
+        self,
+        subject: str,
+        keep: str,
+        *,
+        end_impersonations: bool = True,
+        actor: str | None = None,
+        now: float | None = None,
     ) -> int:
         """End every session of the subject except ``keep``. Returns how many ended.
 
         Impersonated sessions of the subject end as well, and are not in the
-        number returned; ``end_impersonations=False`` leaves them.
+        number returned; ``end_impersonations=False`` leaves them. ``keep`` is
+        ``session_identifier()`` of a session that has been evaluated: after
+        a key rotation a session's record is renamed at its first evaluation.
+        ``actor`` names who asked, in the audit event, when the session that
+        asked is an impersonated one (``assurance.impersonator``).
         """
 
         if not isinstance(keep, str) or not keep:
             raise ValueError("keep must be the identifier of the session to keep.")
-        return self._end_all(subject, keep, impersonations=end_impersonations)
+        return self._end_all(
+            subject, keep, impersonations=end_impersonations, actor=actor, now=now
+        )
 
-    def end_all_sessions(self, subject: str, *, end_impersonations: bool = True) -> int:
+    def end_all_sessions(
+        self,
+        subject: str,
+        *,
+        end_impersonations: bool = True,
+        actor: str | None = None,
+        now: float | None = None,
+    ) -> int:
         """End every session of the subject, the current one included.
 
         Impersonated sessions of the subject end as well, and are not in the
-        number returned; ``end_impersonations=False`` leaves them.
+        number returned; ``end_impersonations=False`` leaves them. ``actor``
+        names who asked, in the audit event, when the session that asked is
+        an impersonated one.
         """
 
-        return self._end_all(subject, None, impersonations=end_impersonations)
+        return self._end_all(
+            subject, None, impersonations=end_impersonations, actor=actor, now=now
+        )
 
     def credential_changed(
         self,
@@ -819,6 +845,8 @@ class SessionGuard:
         keep: str | None = None,
         credential: str = "password",
         end_impersonations: bool = True,
+        actor: str | None = None,
+        now: float | None = None,
     ) -> int:
         """End the subject's sessions because a credential changed. Returns how many.
 
@@ -830,7 +858,8 @@ class SessionGuard:
         ``credential`` names what changed in the ``session.ended`` audit
         event, whose reason is ``credential_changed``. Whoever is
         impersonating the subject is signed out too, unless
-        ``end_impersonations`` is false.
+        ``end_impersonations`` is false. ``actor`` names who made the change,
+        in the audit event, when that was done in an impersonated session.
         """
 
         if keep is not None and (not isinstance(keep, str) or not keep):
@@ -841,6 +870,8 @@ class SessionGuard:
             reason="credential_changed",
             credential=credential_name(credential),
             impersonations=end_impersonations,
+            actor=actor,
+            now=now,
         )
 
     def sign_out(self, session: MutableMapping[str, object], identity: SessionIdentity) -> bool:
@@ -921,7 +952,12 @@ class SessionGuard:
                 return SessionVerdict(assurance, binding_changed=True, changed_factors=changed)
             return SessionVerdict(assurance)
         reason = violation or "session_evaluation_error"
-        if self._ledger is not None and reason in _RECORD_ENDING_REASONS:
+        if self._ledger is not None and (
+            reason in _RECORD_ENDING_REASONS or reason == "session_ended"
+        ):
+            # A session that was ended has no record of its own left, and an
+            # impersonated one may still have the other half: its link when
+            # the actor's sessions were ended, its record when the user's were.
             self._forget(session, identity)
         try:
             session.clear()
@@ -943,6 +979,8 @@ class SessionGuard:
     def _check_identity(identity: object) -> None:
         if not isinstance(identity, SessionIdentity):
             raise TypeError("identity must be a SessionIdentity.")
+        if _impersonation.reserved_subject(identity.subject):
+            raise ValueError("That subject is reserved for SessionArmor's own records.")
 
     def _mac(self, purpose: str, values: Sequence[str], key: bytes | None = None) -> str:
         derived = _subkey(self._key if key is None else key, purpose)
@@ -1016,7 +1054,9 @@ class SessionGuard:
     def _link_subject(self, target: str, key: bytes | None = None) -> str:
         """The subject an impersonation of ``target`` keeps its link under."""
 
-        return self._mac(_impersonation.LINK_PURPOSE, (target,), key)
+        return _impersonation.LINK_SUBJECT_PREFIX + self._mac(
+            _impersonation.LINK_PURPOSE, (target,), key
+        )
 
     def _link_identifier(self, identifier: str, key: bytes | None = None) -> str:
         """The identifier of the link of the session whose record is ``identifier``."""
@@ -1029,36 +1069,51 @@ class SessionGuard:
             self._link_identifier(self._identifier(nonce, actor, key), key),
         )
 
-    def _link(self, nonce: str, actor: str, target: str, now: float) -> None:
+    def _link(self, nonce: str, actor: str, target: str, now: float, expires_at: float) -> None:
         if self._ledger is not None:
             subject, identifier = self._link_of(nonce, actor, target, None)
+            # A record has no expiry of its own: the registry drops it one
+            # absolute timeout after it was established. So the link is dated
+            # to be dropped when the impersonation ends, and nothing counts
+            # it after that.
+            established = min(now, max(0.0, expires_at - self.config.absolute_timeout))
             self._ledger.attach(
                 SessionRecord(
                     subject=subject,
                     session_identifier=identifier,
-                    established_at=now,
+                    established_at=established,
                     last_seen_at=now,
                     client_label=_impersonation.LINK_LABEL,
                 ),
                 now,
             )
 
-    def _linked(self, nonce: str, actor: str, target: str, now: float) -> bool:
+    def _linked(
+        self, nonce: str, actor: str, target: str, now: float, expires_at: float
+    ) -> bool:
         """Whether an impersonated session still has its link to the user.
 
         A link named with a retired key is replaced by one named with the
-        current key, as the record itself is.
+        current key, as the record itself is. The new one is written before
+        the old one is removed, and counts only if the old one was still
+        there to remove: ending the user's sessions removes the links of
+        retired keys first, so it cannot fall between the two and leave the
+        session linked. Two requests that both move the link at the same
+        moment can end the impersonation; the actor starts it again.
         """
 
         ledger = self._registry_ledger()
-        if ledger.check(*self._link_of(nonce, actor, target, None), now):
+        current = self._link_of(nonce, actor, target, None)
+        if ledger.check(*current, now):
             return True
         for key in self._fallbacks:
             old = self._link_of(nonce, actor, target, key)
             if ledger.check(*old, now):
-                self._link(nonce, actor, target, now)
-                ledger.end(*old)
-                return True
+                self._link(nonce, actor, target, now, expires_at)
+                if ledger.end(*old):
+                    return True
+                ledger.end(*current)
+                return False
         return False
 
     def _unlink(self, nonce: str, actor: str, target: str) -> None:
@@ -1074,7 +1129,14 @@ class SessionGuard:
         reason: str = "ended_on_request",
         credential: str | None = None,
         impersonations: bool = True,
+        actor: str | None = None,
+        now: float | None = None,
     ) -> int:
+        if _impersonation.reserved_subject(subject):
+            raise ValueError("That subject is reserved for SessionArmor's own records.")
+        if actor is not None and (not isinstance(actor, str) or not actor):
+            raise ValueError("actor must be the subject of who asked, or None.")
+        current = time.time() if now is None else now
         ended: list[str] = []
         links: list[str] = []
         try:
@@ -1082,10 +1144,15 @@ class SessionGuard:
             count = ledger.end_all(subject, keep=keep, ended=ended)
             if impersonations:
                 # Whoever is using the account as this user goes too, except
-                # an impersonated session that is the one to keep.
-                for key in (None, *self._fallbacks):
+                # an impersonated session that is the one to keep. The links
+                # of retired keys go first: see _linked().
+                for key in (*self._fallbacks, None):
+                    link_subject = self._link_subject(subject, key)
+                    # Links of impersonations that are over are dropped
+                    # first, so that only those still running are counted.
+                    ledger.live(link_subject, current)
                     ledger.end_all(
-                        self._link_subject(subject, key),
+                        link_subject,
                         keep=None if keep is None else self._link_identifier(keep, key),
                         ended=links,
                     )
@@ -1100,6 +1167,7 @@ class SessionGuard:
                     count=len(ended),
                     credential=credential,
                     impersonations=len(links),
+                    actor=actor,
                 )
 
     def _forget(
@@ -1517,11 +1585,10 @@ class SessionGuard:
         if (
             self._ledger is not None
             and grant is not None
-            and not self._linked(nonce, grant.actor, identity.subject, now)
+            and not self._linked(nonce, grant.actor, identity.subject, now, grant.expires_at)
         ):
             # The user's sessions were ended, as after a changed password. The
-            # actor's record of this session has nothing left to describe.
-            self._ledger.end(grant.actor, self._identifier(nonce, grant.actor))
+            # actor's record of this session is removed when it is terminated.
             return "session_ended"
         if observed and notes is not None:
             notes["observed"] = True
@@ -1674,6 +1741,7 @@ class SessionGuard:
         count: int = 1,
         credential: str | None = None,
         impersonations: int = 0,
+        actor: str | None = None,
     ) -> None:
         """Record sessions ended through the registry: by the user, an
         administrator, the session limit or a changed credential. ``sid`` is a
@@ -1682,7 +1750,7 @@ class SessionGuard:
 
         def entry() -> Mapping[str, object]:
             return ended_entry(
-                subject, session_identifier, reason, count, credential, impersonations
+                subject, session_identifier, reason, count, credential, impersonations, actor
             )
 
         self._audit(entry, routine=True, what="an ended session")

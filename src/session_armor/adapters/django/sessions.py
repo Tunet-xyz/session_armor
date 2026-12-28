@@ -162,16 +162,21 @@ def end_all_sessions(
     user: Any,
     *,
     end_impersonations: bool = True,
+    actor: str | None = None,
     middleware: _Middleware = SessionSecurityMiddleware,
 ) -> int:
     """End every session of ``user``: for an administrator, or after a password
     change. Follow it with ``establish()`` to keep the session that made the change.
 
     Impersonated sessions of the user end as well, and are not in the number
-    returned; ``end_impersonations=False`` leaves them.
+    returned; ``end_impersonations=False`` leaves them. ``actor`` names who
+    asked, in the audit event, when that was someone using the user's account
+    in an impersonated session (``request.session_assurance.impersonator``).
     """
 
-    return _instance(middleware).end_all_sessions(user, end_impersonations=end_impersonations)
+    return _instance(middleware).end_all_sessions(
+        user, end_impersonations=end_impersonations, actor=actor
+    )
 
 
 def impersonate(

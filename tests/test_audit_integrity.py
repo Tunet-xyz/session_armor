@@ -542,3 +542,40 @@ def test_deeply_nested_json_is_refused_and_does_not_raise() -> None:
 
     assert parse_audit_line(hostile) is None
     assert verify_audit_log([hostile], KEY).invalid == (1,)
+
+
+# --- found in a second review: a line that only mentions the marker ----------------------------
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "WARNING django.request Not Found: /AUDIT {",
+        'INFO app search q="how to AUDIT {x}"',
+        "ERROR app ValueError: bad template: MYAUDIT {name}",
+        'INFO app MYAUDIT {"a": 1}',
+        'INFO app NO_AUDIT_DENIED {"a": 1}',
+    ],
+)
+def test_a_line_of_another_logger_that_mentions_the_marker_is_skipped(other: str) -> None:
+    first, second = sealed_lines(2)
+
+    report = verify_audit_log([first, other, second], KEY)
+
+    assert (report.ok, report.verified, report.skipped) == (True, 2, 1)
+    assert parse_audit_line(other) is None
+
+
+def test_what_is_shaped_like_an_audit_event_is_still_judged() -> None:
+    first, second = sealed_lines(2)
+
+    # Cut short after its first field name: an audit event that cannot be read.
+    cut = second[: second.index('{"') + 8]
+    assert verify_audit_log([first, cut], KEY).invalid == (2,)
+    # A whole event with no seal, wherever in a line it stands, is unsigned:
+    # the verifier cannot tell another logger's text from a forged event.
+    injected = 'WARNING django.request Not Found: /x AUDIT {"event": "session.ended"}'
+    report = verify_audit_log([first, injected, second], KEY)
+    assert (report.unsigned, report.invalid) == ((2,), ())
+    # A formatter may put anything that is not part of a word before the marker.
+    assert verify_audit_log([f"security.audit:{first}"], KEY).ok
