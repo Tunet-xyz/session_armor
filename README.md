@@ -130,6 +130,10 @@ SESSION_ARMOR_TRUSTED_PROXY_CIDRS = ()
 # New after 1.2. Instead of a depth, for a CDN that writes one client address
 # in a header of its own; read only from the CIDRs above (docs/sessions.md).
 SESSION_ARMOR_CLIENT_IP_HEADER = None  # e.g. "CF-Connecting-IP"
+# New after 1.2. A secret your CDN adds to origin requests, so that a request
+# from its shared addresses is shown to come through your configuration.
+SESSION_ARMOR_PROXY_SECRET_HEADER = None  # e.g. "X-Origin-Auth"
+SESSION_ARMOR_PROXY_SECRETS = ()          # from a secret manager
 
 # 1.3 or later (docs/sessions.md)
 SESSION_ARMOR_BIND_IPV4_PREFIX = 32   # 24 to 32; 32 binds the exact address
@@ -166,7 +170,9 @@ SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL = 60
 > `SESSION_ARMOR_CLIENT_IP_HEADER` instead (new after 1.2): it is read only
 > from the CDN's networks and must hold exactly one address. See
 > [Behind a CDN](docs/sessions.md#behind-a-cdn) for what the origin must
-> guarantee first.
+> guarantee first, and for the secret header
+> (`SESSION_ARMOR_PROXY_SECRET_HEADER`) that lets SessionArmor check that a
+> request came through your own configuration of the CDN.
 
 ## Checking your setup
 
@@ -212,6 +218,7 @@ arrives.
 | `session_armor.W017` | `SESSION_ARMOR_REQUIRE_BINDING` is `False` |
 | `session_armor.W018` | `SESSION_ARMOR_REGISTRY` is the in-memory registry, which worker processes do not share |
 | `session_armor.W019` | `SESSION_ARMOR_BINDING_ENFORCEMENT` is `"observe"`: a binding change is audited and the session is not ended |
+| `session_armor.W020` | `SESSION_ARMOR_CLIENT_IP_HEADER` is believed from public networks and no `SESSION_ARMOR_PROXY_SECRET_HEADER` is set |
 | `session_armor.E006` | `SESSION_ARMOR_REGISTRY` is the database registry, but its app is not in `INSTALLED_APPS` |
 
 Silence one you have decided to accept with Django's `SILENCED_SYSTEM_CHECKS`.

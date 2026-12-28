@@ -22,9 +22,11 @@ from ..._primitives import (
     header_client_ip,
     keyed_hash,
     path_is_exempt,
+    proxy_is_proved,
     proxy_network_is_too_broad,
     sanitize_for_log,
     validate_client_ip_header,
+    validate_proxy_secret,
 )
 from ...audit_integrity import MINIMUM_SEAL_KEY_BYTES, AuditSealer
 from ...exceptions import SessionConfigurationError
@@ -127,7 +129,9 @@ def hash_ip(ip: str, length: int = 16) -> str:
     return keyed_hash(_audit_pepper(), ip, length)
 
 
-def _proxy_networks(values: Iterable[str]) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+def _proxy_networks(
+    values: Iterable[str],
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
     if isinstance(values, str):
         raise SessionConfigurationError("SESSION_ARMOR_TRUSTED_PROXY_CIDRS must be an iterable.")
     try:
@@ -159,6 +163,19 @@ def _client_ip_header() -> str | None:
         return validate_client_ip_header(getattr(settings, "SESSION_ARMOR_CLIENT_IP_HEADER", None))
     except ValueError as error:
         raise SessionConfigurationError(f"SESSION_ARMOR_CLIENT_IP_HEADER {error}") from None
+
+
+def _proxy_secret() -> tuple[str | None, tuple[bytes, ...]]:
+    header = getattr(settings, "SESSION_ARMOR_PROXY_SECRET_HEADER", None)
+    secrets = getattr(settings, "SESSION_ARMOR_PROXY_SECRETS", ())
+    if header is None and secrets in ((), []):
+        return None, ()
+    try:
+        return validate_proxy_secret(header, secrets, _client_ip_header())
+    except ValueError as error:
+        raise SessionConfigurationError(
+            f"SESSION_ARMOR_PROXY_SECRET_HEADER and SESSION_ARMOR_PROXY_SECRETS: {error}"
+        ) from None
 
 
 def get_client_ip(request) -> str:
@@ -203,6 +220,10 @@ def get_client_ip(request) -> str:
         X-Forwarded-For: unknown, 203.0.113.7:51234  -> "203.0.113.7"
         X-Forwarded-For: not-an-ip                   -> ""
 
+    With ``SESSION_ARMOR_PROXY_SECRET_HEADER`` and ``SESSION_ARMOR_PROXY_SECRETS``,
+    a request from the trusted networks must also carry one of the secrets in
+    that header, or it has no client address.
+
     ``DEPTH = 2`` also needs the rightmost entry to be a trusted proxy::
 
         X-Forwarded-For: 198.51.100.66, 203.0.113.7, 10.0.0.7  -> "203.0.113.7"
@@ -212,6 +233,22 @@ def get_client_ip(request) -> str:
     forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
     remote = _ip(request.META.get("REMOTE_ADDR", ""))
     header = _client_ip_header()
+    secret_header, secrets = _proxy_secret()
+    if secret_header is not None:
+        if not depth and header is None:
+            raise SessionConfigurationError(
+                "SESSION_ARMOR_PROXY_SECRET_HEADER is used with "
+                "SESSION_ARMOR_TRUSTED_PROXY_DEPTH or SESSION_ARMOR_CLIENT_IP_HEADER."
+            )
+        # A request from the proxy's networks must show that it came through
+        # your configuration of the proxy, whichever way the address is read.
+        if not proxy_is_proved(
+            remote,
+            request.META.get("HTTP_" + secret_header.upper().replace("-", "_"), ""),
+            _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ())),
+            secrets,
+        ):
+            return ""
     if header is not None:
         if depth:
             raise SessionConfigurationError(

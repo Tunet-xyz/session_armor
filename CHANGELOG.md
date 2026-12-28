@@ -85,6 +85,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a proxy depth. `ClientContext` gains
   `proxy_client_ip` for adapters of other frameworks. Read "Behind a CDN" in
   `docs/sessions.md` for what the origin must guarantee before you set it.
+- `SESSION_ARMOR_PROXY_SECRET_HEADER` and `SESSION_ARMOR_PROXY_SECRETS`
+  (`proxy_secret_header` and `proxy_secrets`) name a header in which your CDN
+  or proxy sends a secret to the origin. A CDN's addresses are shared by its
+  other customers, so the address shows which CDN connected and the secret
+  shows that the request came through your configuration. A request from
+  `SESSION_ARMOR_TRUSTED_PROXY_CIDRS` without one of the secrets has no
+  client address, for a client-address header and for a forwarded chain.
+  Values are compared in constant time, several are accepted for rotation,
+  and `ClientContext` gains `proxy_secret`. `check --deploy` warns with the
+  new `session_armor.W020` when a client-address header is believed from
+  public networks without a secret.
 - `SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"` (`binding_enforcement`)
   keeps a session whose client changed, writes a `session.binding_changed`
   audit event, re-binds the session and calls `on_binding_change` (a method of

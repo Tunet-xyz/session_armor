@@ -219,6 +219,8 @@ until the next sign-in. Do not rely on it as an exact licence counter.
 | `SESSION_ARMOR_BIND_IPV4_PREFIX` | `32` | Bind to an IPv4 network of this prefix length, 24 to 32. `32` is the exact address. |
 | `SESSION_ARMOR_BIND_IPV6_PREFIX` | `128` | Bind to an IPv6 network of this prefix length, 48 to 128. `128` is the exact address. |
 | `SESSION_ARMOR_CLIENT_IP_HEADER` | `None` | A header in which your CDN writes the one client address. Read only from `SESSION_ARMOR_TRUSTED_PROXY_CIDRS`, with the proxy depth at `0`. See [Behind a CDN](#behind-a-cdn). |
+| `SESSION_ARMOR_PROXY_SECRET_HEADER` | `None` | A header in which your CDN or proxy sends a secret to the origin. A request from `SESSION_ARMOR_TRUSTED_PROXY_CIDRS` without one of the secrets has no client address. With the client-address header or a proxy depth. See [A secret from your CDN](#a-secret-from-your-cdn). |
+| `SESSION_ARMOR_PROXY_SECRETS` | `()` | The accepted values: one to eight strings of 32 to 512 visible ASCII characters, without a comma. Read them from a secret manager. |
 | `SESSION_ARMOR_USER_AGENT_BINDING` | `"exact"` | `"stable"` binds to the User-Agent without its version numbers, so a browser update does not end the session. See [User-Agent binding](#user-agent-binding). |
 | `SESSION_ARMOR_BINDING_ENFORCEMENT` | `"enforce"` | `"observe"` audits a binding change and keeps the session. See [Observing before you enforce](#observing-before-you-enforce). |
 
@@ -429,6 +431,49 @@ The header is as trustworthy as the path to your application, and no more:
   reaches the application directly writes one of the CDN's addresses there
   and the header is believed. The Flask adapter reads the address `ProxyFix`
   replaced; nothing can do that for a server that has already rewritten it.
+
+### A secret from your CDN
+
+The first point above is the one the application cannot see for itself: an
+address in the CDN's ranges shows which CDN connected, not whose
+configuration of it the request came through. Most CDNs can add a header of
+your choosing to every request they send to the origin. Give that header a
+secret value and SessionArmor checks it:
+
+```python
+SESSION_ARMOR_PROXY_SECRET_HEADER = "X-Origin-Auth"
+SESSION_ARMOR_PROXY_SECRETS = [os.environ["ORIGIN_AUTH_SECRET"]]
+```
+
+With the engine, the options are `proxy_secret_header` and `proxy_secrets`.
+
+A request from a listed network that does not carry one of the secrets then
+has no client address, whatever its client-address header says: a signed-in
+session is ended with `session_evaluation_error` and none is established. A
+request from any other address is not asked for the secret. The comparison
+takes the same time whichever value was sent, and a header sent twice is
+refused. The same check applies to a forwarded chain read with
+`SESSION_ARMOR_TRUSTED_PROXY_DEPTH`.
+
+- **It is a password.** Generate at least 32 random characters, keep it in a
+  secret manager and out of the repository, and send it over TLS between the
+  CDN and the origin only. It is in neither the configuration's nor the
+  request context's `repr`, and SessionArmor never logs it; your server may,
+  if it logs request headers.
+- **Replace it without a gap.** List the new value beside the old one, change
+  the CDN, then remove the old one. Up to eight values are accepted.
+- **It covers signed-in sessions, not the whole application.** Anonymous
+  requests are not checked by SessionArmor. Where the origin must refuse
+  everything that did not come through your CDN, do that at the server or
+  the firewall as well.
+- **It does not replace the other three points.** The CDN must still replace
+  the client-address header, and the server must still leave the connecting
+  address alone.
+
+Without a secret, `manage.py check --deploy` warns with `session_armor.W020`
+when the header is set and a listed network is public. Silence it
+(`SILENCED_SYSTEM_CHECKS`) if your server verifies the CDN another way, such
+as mutual TLS.
 
 `X-Forwarded-For` and `Forwarded` are refused as the header's name: they hold
 a chain that the client can extend, and are read by counting hops

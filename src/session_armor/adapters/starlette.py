@@ -62,6 +62,7 @@ def client_context(
     *,
     factors: Mapping[str, str] | None = None,
     client_ip_header: str | None = None,
+    proxy_secret_header: str | None = None,
 ) -> ClientContext:
     """Read where a request came from: the socket peer, forwarded chain and User-Agent.
 
@@ -70,7 +71,8 @@ def client_context(
     address (uvicorn's ``--proxy-headers``): trusting the chain twice would
     read a client-supplied entry. ``client_ip_header`` is the guard's
     ``client_ip_header``, when it has one; a header sent more than once is
-    read as a list, which the guard refuses.
+    read as a list, which the guard refuses. ``proxy_secret_header`` is the
+    guard's ``proxy_secret_header``, read the same way.
     """
 
     client = connection.scope.get("client")
@@ -83,6 +85,9 @@ def client_context(
         factors=factors,
         proxy_client_ip=(
             ",".join(connection.headers.getlist(client_ip_header)) if client_ip_header else ""
+        ),
+        proxy_secret=(
+            ",".join(connection.headers.getlist(proxy_secret_header)) if proxy_secret_header else ""
         ),
     )
 
@@ -232,7 +237,10 @@ class SessionArmorMiddleware:
     def context(self, connection: HTTPConnection) -> ClientContext:
         factors = None if self.client_factors is None else self.client_factors(connection)
         return client_context(
-            connection, factors=factors, client_ip_header=self.guard.config.client_ip_header
+            connection,
+            factors=factors,
+            client_ip_header=self.guard.config.client_ip_header,
+            proxy_secret_header=self.guard.config.proxy_secret_header,
         )
 
     async def _violation_response(self, connection: HTTPConnection, reason: str) -> Response:

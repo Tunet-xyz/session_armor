@@ -295,6 +295,74 @@ def validate_client_ip_header(name: object) -> str | None:
     return name
 
 
+# Visible ASCII without the comma: a header sent twice arrives joined by one.
+_PROXY_SECRET = re.compile(r"[!-+\--~]{32,512}", re.ASCII)
+_MAX_PROXY_SECRETS = 8
+
+
+def validate_proxy_secret(
+    header: object, secrets: object, client_ip_header: str | None
+) -> tuple[str | None, tuple[bytes, ...]]:
+    """Return the proxy-secret header name and the digests of its accepted values.
+
+    ``(None, ())`` when neither is configured. Several secrets are accepted so
+    that one can be replaced without a gap.
+    """
+
+    if isinstance(secrets, str | bytes) or not isinstance(secrets, Sequence):
+        raise ValueError("secrets must be a sequence of strings.")
+    if header is None:
+        if secrets:
+            raise ValueError("secrets are set, but the header that carries one is not.")
+        return None, ()
+    if not isinstance(header, str) or not _HEADER_NAME.fullmatch(header):
+        raise ValueError("header must be an HTTP header name of letters, digits and hyphens.")
+    lowered = header.lower()
+    if lowered in _CHAIN_HEADERS or lowered in _CLIENT_HEADERS:
+        raise ValueError(
+            "header cannot be a standard request header: name one that only your proxy sets."
+        )
+    if client_ip_header is not None and lowered == client_ip_header.lower():
+        raise ValueError("header cannot be the header that carries the client address.")
+    if not secrets:
+        raise ValueError("header is set, but no secret is.")
+    if len(secrets) > _MAX_PROXY_SECRETS:
+        raise ValueError(f"secrets holds more than {_MAX_PROXY_SECRETS} values.")
+    if not all(isinstance(secret, str) and _PROXY_SECRET.fullmatch(secret) for secret in secrets):
+        raise ValueError(
+            "secrets must each be 32 to 512 visible ASCII characters, without a comma."
+        )
+    if len(set(secrets)) != len(secrets):
+        raise ValueError("secrets repeats a value.")
+    return header, tuple(hashlib.sha256(secret.encode("ascii")).digest() for secret in secrets)
+
+
+def proxy_is_proved(
+    remote: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    value: object,
+    networks: Sequence[ipaddress.IPv4Network | ipaddress.IPv6Network],
+    digests: Sequence[bytes],
+) -> bool:
+    """False when a peer inside ``networks`` did not send one of the proxy secrets.
+
+    A proxy's addresses can be shared with others who use the same provider,
+    so the address shows which provider connected and the secret shows that
+    the request came through your own configuration of it. A peer outside the
+    networks is not a proxy and is not asked for the secret.
+    """
+
+    if remote is None or not any(remote in network for network in networks):
+        return True
+    if not isinstance(value, str):
+        return False
+    offered = hashlib.sha256(value.encode("utf-8", "surrogatepass")).digest()
+    matched = False
+    # Every accepted value is compared, so the time does not say which matched.
+    for digest in digests:
+        matched |= hmac.compare_digest(offered, digest)
+    return matched
+
+
 def header_client_ip(
     remote: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
     value: object,
@@ -333,9 +401,7 @@ def validate_binding_prefixes(ipv4: object, ipv6: object) -> None:
 
     for value, name, low, high in ((ipv4, "IPv4", 24, 32), (ipv6, "IPv6", 48, 128)):
         if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
-            raise ValueError(
-                f"The {name} binding prefix must be an integer from {low} to {high}."
-            )
+            raise ValueError(f"The {name} binding prefix must be an integer from {low} to {high}.")
 
 
 def binding_address(address: str, ipv4_prefix: int, ipv6_prefix: int) -> str:

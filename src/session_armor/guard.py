@@ -19,7 +19,7 @@ import logging
 import secrets
 import time
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import authentication as _authentication
 from . import binding as _binding
@@ -34,10 +34,12 @@ from ._primitives import (
     forwarded_client_ip,
     header_client_ip,
     keyed_hash,
+    proxy_is_proved,
     proxy_network_is_too_broad,
     sanitize_for_log,
     validate_binding_prefixes,
     validate_client_ip_header,
+    validate_proxy_secret,
 )
 from .assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
 from .audit_integrity import AuditSealer
@@ -136,6 +138,8 @@ class SessionArmorConfig:
     trusted_proxy_depth: int = 0
     trusted_proxy_cidrs: Sequence[str] = ()
     client_ip_header: str | None = None
+    proxy_secret_header: str | None = None
+    proxy_secrets: Sequence[str] = field(default=(), repr=False)
     audit_pepper: bytes | str | None = None
     audit_signing_key: bytes | str | None = None
     audit_logger_name: str = "security.audit"
@@ -205,7 +209,16 @@ class SessionArmorConfig:
             raise SessionConfigurationError(
                 "trusted_proxy_cidrs is required when client_ip_header is set."
             )
+        try:
+            proof = validate_proxy_secret(self.proxy_secret_header, self.proxy_secrets, header)
+        except ValueError as error:
+            raise SessionConfigurationError(f"proxy_secret: {error}") from None
+        if proof[0] is not None and not (depth or header is not None):
+            raise SessionConfigurationError(
+                "proxy_secret_header is used with trusted_proxy_depth or client_ip_header."
+            )
         object.__setattr__(self, "trusted_proxy_cidrs", tuple(cidrs))
+        object.__setattr__(self, "proxy_secrets", tuple(self.proxy_secrets))
         if self.audit_pepper is not None:
             _secret_bytes(self.audit_pepper, "audit_pepper")
         if self.audit_signing_key is not None:
@@ -229,8 +242,11 @@ class ClientContext:
     ``remote_addr`` is the socket peer. ``forwarded_for`` is the raw
     ``X-Forwarded-For`` header; it is ignored unless ``trusted_proxy_depth`` is
     set. ``proxy_client_ip`` is the raw value of the header that
-    ``client_ip_header`` names; it is ignored unless that is set. ``factors`` adds named continuity signals of your own, such as a
-    device identifier or an mTLS certificate fingerprint.
+    ``client_ip_header`` names; it is ignored unless that is set.
+    ``proxy_secret`` is the raw value of the header that
+    ``proxy_secret_header`` names. ``factors`` adds named continuity signals
+    of your own, such as a device identifier or an mTLS certificate
+    fingerprint.
     """
 
     remote_addr: str = ""
@@ -239,6 +255,8 @@ class ClientContext:
     factors: Mapping[str, str] | None = None
     #: The raw value of the header named by ``client_ip_header``, if one is set.
     proxy_client_ip: str = ""
+    #: The raw value of the header named by ``proxy_secret_header``. Not in the repr.
+    proxy_secret: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +346,9 @@ class SessionGuard:
             else _secret_bytes(config.audit_pepper, "audit_pepper")
         )
         self._networks = tuple(_proxy_network(value) for value in config.trusted_proxy_cidrs)
+        self._proxy_secrets = validate_proxy_secret(
+            config.proxy_secret_header, config.proxy_secrets, config.client_ip_header
+        )[1]
         self._sealer = (
             None if config.audit_signing_key is None else AuditSealer(config.audit_signing_key)
         )
@@ -366,10 +387,16 @@ class SessionGuard:
         N - 1 rightmost forwarded entries must be trusted proxies and the
         client is the entry to their left. With ``client_ip_header`` set, a
         peer inside ``trusted_proxy_cidrs`` must supply exactly one address in
-        that header, and from any other peer the header is refused.
+        that header, and from any other peer the header is refused. With
+        ``proxy_secret_header`` set, a peer inside ``trusted_proxy_cidrs``
+        must also send one of ``proxy_secrets``, in either mode.
         """
 
         remote = _ip(client.remote_addr)
+        if self._proxy_secrets and not proxy_is_proved(
+            remote, client.proxy_secret, self._networks, self._proxy_secrets
+        ):
+            return ""
         if self.config.client_ip_header is not None:
             return header_client_ip(remote, client.proxy_client_ip, self._networks)
         depth = self.config.trusted_proxy_depth
@@ -776,7 +803,9 @@ class SessionGuard:
             forms.append((True, True))
         return tuple(forms)
 
-    def _factor_digests(self, session: Mapping[str, object], client: ClientContext) -> dict[str, str]:
+    def _factor_digests(
+        self, session: Mapping[str, object], client: ClientContext
+    ) -> dict[str, str]:
         return _binding.factor_digests(
             str(session["_sa_nonce"]), self._factor_items(client), self._mac
         )
@@ -911,9 +940,7 @@ class SessionGuard:
             )
         if self._ledger is not None:
             try:
-                evicted = self._ledger.register(
-                    self._record(session, identity, client, now), now
-                )
+                evicted = self._ledger.register(self._record(session, identity, client, now), now)
             except BaseException:
                 # A session that is not registered must not stay bound.
                 self.discard_state(session)
@@ -954,7 +981,9 @@ class SessionGuard:
         # Integrity first: the timestamps are acted on only once the state MAC
         # covers them. Otherwise altered state with old timestamps would be
         # reported, and audited, as a routine timeout.
-        state = self._verified_with(lambda key: self._state_mac(session, identity, key), stored_state)
+        state = self._verified_with(
+            lambda key: self._state_mac(session, identity, key), stored_state
+        )
         if state is None:
             return "state_integrity_failure"
         skew = self.config.clock_skew

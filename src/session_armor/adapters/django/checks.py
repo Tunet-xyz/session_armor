@@ -42,6 +42,7 @@ from .utils import (
     _client_ip_header,
     _proxy_depth,
     _proxy_networks,
+    _proxy_secret,
 )
 
 _SESSION_MIDDLEWARE = "django.contrib.sessions.middleware.SessionMiddleware"
@@ -72,6 +73,8 @@ def _forgets_on_logout() -> bool:
         # Not knowable on this Django version: say so by warning.
         return False
     return False
+
+
 _BOOLEAN_SETTINGS = (
     ("SESSION_ARMOR_BIND_IP", True),
     ("SESSION_ARMOR_BIND_USER_AGENT", True),
@@ -142,6 +145,7 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
         _proxy_depth,
         lambda: _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ())),
         _client_ip_header,
+        _proxy_secret,
         _binding_prefixes,
         _user_agent_binding,
         _binding_enforcement,
@@ -216,6 +220,16 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
                     id="session_armor.E001",
                 )
             )
+    if _proxy_secret()[0] is not None and not _proxy_depth() and _client_ip_header() is None:
+        errors.append(
+            Error(
+                "SESSION_ARMOR_PROXY_SECRET_HEADER is set, but no forwarded client address "
+                "is read.",
+                hint="It is used with SESSION_ARMOR_TRUSTED_PROXY_DEPTH or "
+                "SESSION_ARMOR_CLIENT_IP_HEADER.",
+                id="session_armor.E001",
+            )
+        )
     return errors
 
 
@@ -319,8 +333,7 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
     if getattr(settings, "SESSION_COOKIE_HTTPONLY", True) is not True:
         messages.append(
             Warning(
-                "SESSION_COOKIE_HTTPONLY is not True, so page scripts can read the "
-                "session cookie.",
+                "SESSION_COOKIE_HTTPONLY is not True, so page scripts can read the session cookie.",
                 hint="Set SESSION_COOKIE_HTTPONLY = True.",
                 id="session_armor.W011",
             )
@@ -343,6 +356,8 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
         bind_ip = _boolean("SESSION_ARMOR_BIND_IP", True)
         proxy_depth = _proxy_depth()
         client_ip_header = _client_ip_header()
+        proxy_secret_header = _proxy_secret()[0]
+        proxy_networks = _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ()))
         registry = _registry_settings()[0]
         observing = _binding_enforcement() == OBSERVE
     except SessionConfigurationError:
@@ -429,6 +444,24 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
                 "the application, or SESSION_ARMOR_CLIENT_IP_HEADER for a CDN that "
                 "writes the client address in a header of its own.",
                 id="session_armor.W016",
+            )
+        )
+    if (
+        client_ip_header is not None
+        and proxy_secret_header is None
+        and any(not network.is_private for network in proxy_networks)
+    ):
+        messages.append(
+            Warning(
+                "SESSION_ARMOR_CLIENT_IP_HEADER is believed from every address in "
+                "SESSION_ARMOR_TRUSTED_PROXY_CIDRS, and those include public addresses. "
+                "A CDN's addresses are shared by its other customers, so a connection "
+                "from one does not show that the request came through your configuration.",
+                hint="Have the CDN add a secret header to the requests it sends to the "
+                "origin and set SESSION_ARMOR_PROXY_SECRET_HEADER and "
+                "SESSION_ARMOR_PROXY_SECRETS, or silence this check if the server "
+                "verifies the CDN another way, such as mutual TLS.",
+                id="session_armor.W020",
             )
         )
     if not binding_required:

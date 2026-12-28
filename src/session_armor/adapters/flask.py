@@ -128,6 +128,7 @@ class FlaskSessionArmor:
 
         factors = None if self.client_factors is None else self.client_factors()
         header = self.guard.config.client_ip_header
+        secret = self.guard.config.proxy_secret_header
         remote = request.remote_addr or ""
         if header:
             original = request.environ.get("werkzeug.proxy_fix.orig")
@@ -141,6 +142,7 @@ class FlaskSessionArmor:
             factors=factors,
             # A header sent more than once reads as a list, which the guard refuses.
             proxy_client_ip=",".join(request.headers.getlist(header)) if header else "",
+            proxy_secret=",".join(request.headers.getlist(secret)) if secret else "",
         )
 
     def establish(
