@@ -30,14 +30,22 @@ MINIMUM_SEAL_KEY_BYTES = 32
 _PURPOSE = b"session-armor:audit-seal:v1"
 _CHAIN_RE = re.compile(r"[0-9a-f]{32}\Z")
 _MAC_RE = re.compile(r"[0-9a-f]{64}\Z")
-# The marker is a word of its own: "MYAUDIT {" is some other line's text.
-_LINE_RE = re.compile(r"(?<![0-9A-Za-z_])AUDIT(?:_DENIED)? (\{.*\})\s*\Z", re.DOTALL)
-# What starts an audit event, whether or not the rest of the line can be read:
-# the marker and the opening of a JSON object with a first name. A line of
-# another logger that only mentions the marker ("Not Found: /AUDIT {") is not
-# an audit event that was cut short.
-_MARKER_RE = re.compile(r'(?<![0-9A-Za-z_])AUDIT(?:_DENIED)? \{"')
 _MAX_SEQUENCE = 2**53 - 1
+
+# The marker is a word of its own: "MYAUDIT {" is some other line's text.
+_MARKER = r"(?<![0-9A-Za-z_])AUDIT(?:_DENIED)? "
+_MARKED_OBJECT_RE = re.compile(_MARKER + r"(?=\{)")
+_ENDS_WITH_MARKER_RE = re.compile(_MARKER + r"\Z")
+# What starts an audit event, whether or not the rest of it can be read: the
+# marker and the opening of a JSON object with a first name. A line of another
+# logger that only mentions the marker ("Not Found: /AUDIT {") is not an audit
+# event that was cut short. In a JSON record the quote is an escaped one.
+_MARKED_NAME_RE = re.compile(_MARKER + r'\{"')
+_ESCAPED_MARKED_NAME_RE = re.compile(_MARKER + r'\{\\+"')
+_OBJECT_RE = re.compile(r'\{\s*"')
+_SEAL_NAME_RES = tuple(re.compile(rf'"{name}\\*"\s*:') for name in sorted(SEAL_FIELDS))
+# A container's log can hold a JSON record whose text is another one.
+_MOST_WRAPPINGS = 4
 
 
 def _seal_key(key: object) -> bytes:
@@ -129,7 +137,7 @@ def _verify(entry: Mapping[str, object], derived: bytes) -> bool:
         return False
     try:
         expected = hmac.digest(derived, _canonical(entry), hashlib.sha256).hex()
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return False
     return hmac.compare_digest(expected, str(entry["mac"]))
 
@@ -149,25 +157,107 @@ def _no_repeated_names(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return document
 
 
+_DECODER = json.JSONDecoder(object_pairs_hook=_no_repeated_names)
+
+
+def _object_at(text: str, start: int) -> dict[str, object] | None:
+    """The JSON object from ``start`` to the end of ``text``, or ``None``."""
+
+    try:
+        document, end = _DECODER.raw_decode(text, start)
+    except (ValueError, RecursionError):
+        return None
+    return document if isinstance(document, dict) and not text[end:].strip() else None
+
+
+def _names_the_seal(text: str) -> bool:
+    return all(name.search(text) is not None for name in _SEAL_NAME_RES)
+
+
+def _events(text: str, wrappings: int = _MOST_WRAPPINGS) -> list[dict[str, object] | None]:
+    """The audit events in a line. ``None`` stands for one that cannot be read.
+
+    An event is known by the marker before it or by its three seal fields: the
+    seal does not cover the marker, so a changed marker must not hide an
+    altered event.
+    """
+
+    opening = _OBJECT_RE.search(text)
+    record = _object_at(text, opening.start()) if opening is not None and wrappings else None
+    if opening is not None and record is not None:
+        if _ENDS_WITH_MARKER_RE.search(text, 0, opening.start()) is not None:
+            return [record]
+        return _events_in(record, wrappings - 1)
+    marker = _MARKED_OBJECT_RE.search(text)
+    if marker is not None:
+        # Something with a "{" of its own stands before the marker.
+        event = _object_at(text, marker.end())
+        if event is not None:
+            return [None if _names_the_seal(text[: marker.start()]) else event]
+    if (
+        _MARKED_NAME_RE.search(text) is not None
+        or (opening is not None and _ESCAPED_MARKED_NAME_RE.search(text, opening.end()) is not None)
+        or _names_the_seal(text)
+    ):
+        return [None]
+    return []
+
+
+def _events_in(record: dict[str, object], wrappings: int) -> list[dict[str, object] | None]:
+    """The events in a JSON record: objects with a seal, and text that holds a line."""
+
+    events: list[dict[str, object] | None] = []
+    waiting: list[object] = [record]
+    while waiting:
+        value = waiting.pop()
+        if isinstance(value, str):
+            events.extend(_events(value, wrappings))
+        elif isinstance(value, list):
+            waiting.extend(value)
+        elif isinstance(value, dict):
+            if value.keys() >= SEAL_FIELDS:
+                events.append(value)
+            else:
+                waiting.extend(value.values())
+    return events
+
+
+def _read(line: str) -> tuple[bool, dict[str, object] | None]:
+    """Whether a line is an audit line, and its event if that can be read."""
+
+    events = _events(line)
+    if not events:
+        return False, None
+    first = events[0]
+    if first is None or None in events:
+        return True, None
+    if len(events) > 1:
+        # Some formatters write the message twice. Two different events in one
+        # line are as ambiguous as a field that is named twice.
+        try:
+            if len({json.dumps(event, sort_keys=True) for event in events}) > 1:
+                return True, None
+        except RecursionError:
+            return True, None
+    return True, first
+
+
 def parse_audit_line(line: str) -> dict[str, object] | None:
     """Return the event in a log line written by SessionArmor, or ``None``.
 
     The line may carry anything a log formatter put before ``AUDIT`` or
-    ``AUDIT_DENIED``; the event is the JSON object that ends the line.
+    ``AUDIT_DENIED``; the event is the JSON object that ends the line. A sealed
+    event is also found with no marker, or with a changed one, before it, and
+    both are found in a line that is a JSON record, in any of its values: what
+    a JSON log formatter, a container's log or an export of a logging service
+    writes.
+
     ``None`` also for an event that cannot be read: one that is cut short, is
-    not JSON, or names a field twice at any depth.
+    not JSON, names a field twice at any depth, or shares its line with a
+    different event.
     """
 
-    if not isinstance(line, str):
-        return None
-    match = _LINE_RE.search(line)
-    if match is None:
-        return None
-    try:
-        event = json.loads(match.group(1), object_pairs_hook=_no_repeated_names)
-    except (ValueError, RecursionError):
-        return None
-    return event if isinstance(event, dict) else None
+    return _read(line)[1] if isinstance(line, str) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,7 +266,8 @@ class AuditLogReport:
 
     verified: int
     #: Lines whose seal is malformed or does not verify, and audit lines whose
-    #: event cannot be read (cut short, or a field named twice): altered or forged.
+    #: event cannot be read (cut short, a field named twice, or two different
+    #: events in one line): altered or forged.
     invalid: tuple[int, ...]
     #: Audit lines with no seal at all.
     unsigned: tuple[int, ...]
@@ -184,7 +275,8 @@ class AuditLogReport:
     gaps: tuple[tuple[int, str, int, int], ...]
     #: Lines whose number was already seen in their chain: copied or reordered.
     replayed: tuple[int, ...]
-    #: Lines that are not SessionArmor audit lines, and were ignored.
+    #: Lines with neither the marker of an audit event nor the seal fields of
+    #: one. They were ignored.
     skipped: int
 
     @property
@@ -201,7 +293,10 @@ def verify_audit_log(
     rotation) is accepted from whatever number it starts with, unless
     ``chains_start_at_one`` is set. The end of a chain cannot be proven: events
     removed after the last one present, and a chain removed whole, leave no
-    trace here.
+    trace here. ``ok`` says that nothing wrong was found: check ``verified``
+    as well, which is 0 for the wrong file.
+
+    A line that is not text raises ``TypeError``: open the log in text mode.
     """
 
     # An unusable key is refused before any line is read.
@@ -214,13 +309,15 @@ def verify_audit_log(
     replayed: list[int] = []
     last_seen: dict[str, int] = {}
     for number, line in enumerate(lines, start=1):
-        event = parse_audit_line(line)
+        if not isinstance(line, str):
+            raise TypeError("An audit log is verified as lines of text.")
+        found, event = _read(line)
+        if not found:
+            skipped += 1
+            continue
         if event is None:
-            if isinstance(line, str) and _MARKER_RE.search(line) is not None:
-                # An audit line that cannot be read is not some other line.
-                invalid.append(number)
-            else:
-                skipped += 1
+            # An audit line that cannot be read is not some other line.
+            invalid.append(number)
             continue
         if not SEAL_FIELDS & set(event):
             unsigned.append(number)

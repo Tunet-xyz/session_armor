@@ -78,6 +78,24 @@ def test_tampering_exits_one_and_names_file_and_line(tmp_path: Path) -> None:
     ]
 
 
+def test_a_log_written_by_a_json_formatter_is_verified(tmp_path: Path) -> None:
+    records = [json.dumps({"levelname": "INFO", "message": text}) for text in sealed(3)]
+    other = json.dumps({"levelname": "INFO", "message": "server started"})
+    log = write(tmp_path / "app.log", [other, *records])
+
+    assert run(log)[:2] == (
+        0,
+        "3 sealed event(s) verified, 1 other line(s) ignored, 0 finding(s).\n",
+    )
+
+    altered = records[2].replace("request.completed", "request.denied")
+    status, out, _err = run(write(tmp_path / "app.log", [other, *records[:2], altered]))
+    assert status == 1
+    assert out.splitlines()[1:] == [
+        f"{log}:4: altered or forged (the seal does not verify, or the event cannot be read)"
+    ]
+
+
 def test_rotated_files_are_one_stream_with_per_file_line_numbers(tmp_path: Path) -> None:
     lines = sealed(5)
     old = write(tmp_path / "audit.log.1", lines[:2])

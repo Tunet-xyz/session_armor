@@ -7,6 +7,7 @@ import logging
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 from django.http import HttpResponse
@@ -579,3 +580,182 @@ def test_what_is_shaped_like_an_audit_event_is_still_judged() -> None:
     assert (report.unsigned, report.invalid) == ((2,), ())
     # A formatter may put anything that is not part of a word before the marker.
     assert verify_audit_log([f"security.audit:{first}"], KEY).ok
+
+
+# --- found in review: the marker is not sealed, so it must not decide what is judged -----------
+
+
+def event_of(number: int, sealer: AuditSealer, **fields: object) -> dict[str, object]:
+    return sealer.seal({"event": "session.ended", "uid": f"u{number}", **fields})
+
+
+#: How the same event looks in the files of common set-ups.
+FORMATS = {
+    "a text formatter": lambda event: "2026-12-29 INFO security.audit " + line(event),
+    "a refused request": lambda event: line(event, "AUDIT_DENIED"),
+    "a JSON formatter": lambda event: json.dumps({"levelname": "INFO", "message": line(event)}),
+    "a formatter that writes the message twice": lambda event: json.dumps(
+        {"message": line(event), "log": {"logger": "security.audit", "original": line(event)}}
+    ),
+    "a container's log": lambda event: json.dumps(
+        {"log": f"INFO {line(event)}\n", "stream": "stderr", "time": "2026-12-29T00:00:00Z"}
+    ),
+    "a container's log of a JSON formatter": lambda event: json.dumps(
+        {"log": json.dumps({"message": line(event)}) + "\n", "stream": "stderr"}
+    ),
+    "a container runtime's prefix": lambda event: (
+        "2026-12-29T00:00:00Z stderr F " + json.dumps({"message": line(event)})
+    ),
+    "an export with text in it": lambda event: json.dumps(
+        {"logName": "x", "entries": [{"textPayload": line(event)}]}
+    ),
+    "an export with the event in it": lambda event: json.dumps({"jsonPayload": event}),
+    "the event on its own": lambda event: json.dumps(event),
+    "the event after a time": lambda event: (
+        "2026-12-29T00:00:00Z " + json.dumps(event, indent=None)
+    ),
+    "a prefix with JSON of its own": lambda event: 'INFO {"rid": "{5}"} ' + line(event),
+}
+
+
+@pytest.mark.parametrize("form", FORMATS.values(), ids=FORMATS)
+def test_an_event_is_judged_in_every_usual_kind_of_log(form) -> None:
+    sealer = AuditSealer(KEY)
+    events = [event_of(number, sealer, path='/a "b" \\ {c}\nd é') for number in range(4)]
+    lines = [form(event) for event in events]
+
+    assert verify_audit_log(lines, KEY) == AuditLogReport(4, (), (), (), (), 0)
+    assert [parse_audit_line(text) for text in lines] == events
+    # One that was altered, removed or copied is reported in every one of them.
+    altered = form({**events[3], "uid": "someone-else"})
+    assert verify_audit_log([*lines[:3], altered], KEY).invalid == (4,)
+    assert verify_audit_log([lines[0], *lines[2:]], KEY).gaps == ((2, sealer.chain, 2, 3),)
+    assert verify_audit_log([*lines, lines[1]], KEY).replayed == (5,)
+    # So is one that was cut short, wherever that is past the first name.
+    for cut in (lines[3][:-1], lines[3][:-9], lines[3][: len(lines[3]) - 60]):
+        report = verify_audit_log([*lines[:3], cut], KEY)
+        assert (report.invalid, report.skipped) == ((4,), 0), cut
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["xAUDIT ", "audit ", "AUDIT: ", "AUDIT  ", "MY_AUDIT_DENIED ", "", '{"a": 1} ', "{} "],
+)
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_a_changed_marker_does_not_hide_an_altered_event(marker: str, wrapped: bool) -> None:
+    sealer = AuditSealer(KEY)
+    first, last = event_of(1, sealer), event_of(2, sealer)
+
+    def write(event: dict[str, object], after: str = "") -> str:
+        text = f"2026-12-29 {marker}{json.dumps(event)}{after}"
+        return json.dumps({"message": text}) if wrapped else text
+
+    altered = {**last, "uid": "someone-else"}
+    for hidden in (write(altered), write(altered, " x"), write(altered, "}"), write(last, " x")):
+        report = verify_audit_log([line(first), hidden], KEY)
+        assert (report.invalid, report.verified, report.skipped) == ((2,), 1, 0), hidden
+        assert parse_audit_line(hidden) is None or hidden == write(altered)
+
+
+def test_a_genuine_event_is_verified_whatever_stands_before_it() -> None:
+    # The seal covers the event: the rest of the line is not vouched for.
+    first, second = sealed_lines(2)
+
+    for changed in ("x" + second, second.replace("AUDIT", "AUDIT_DENIED"), second[6:]):
+        report = verify_audit_log([first, changed], KEY)
+        assert (report.ok, report.verified) == (True, 2)
+
+
+def test_two_different_events_in_one_line_are_not_one_of_them() -> None:
+    sealer = AuditSealer(KEY)
+    first, second = event_of(1, sealer), event_of(2, sealer)
+    altered = {**first, "uid": "someone-else"}
+
+    for text in (
+        json.dumps({"message": line(first), "original": line(altered)}),
+        json.dumps({"message": line(altered), "original": line(first)}),
+        json.dumps({"message": line(first), "original": line(second)}),
+        json.dumps({"message": line(first), "original": line(first)[:-1]}),
+        json.dumps([{"message": line(first)}, {"message": line(second)}]),
+        f"{line(altered, 'xAUDIT')} {line(first)}",
+        f"{line(altered)} {line(first)}",
+        f"{line(first)} {line(first)}",
+    ):
+        report = verify_audit_log([text], KEY)
+        assert (report.invalid, report.verified, report.skipped) == ((1,), 0, 0), text
+        assert parse_audit_line(text) is None
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"message": "Not Found: /AUDIT {", "status": 404},
+        {"message": 'how to MYAUDIT {"a": 1}'},
+        {"message": "a chain", "chain": "main", "seq": 5},
+        {"mac": "aa:bb:cc:dd:ee:ff", "items": [1, None, True, {"seq": 2}, ["AUDIT"]]},
+        {"message": '{"chain": "main"} {"seq": 5}'},
+    ],
+)
+def test_a_json_record_of_another_logger_is_skipped(other: dict[str, object]) -> None:
+    first, second = sealed_lines(2)
+
+    for text in (json.dumps(other), "INFO " + json.dumps(other)):
+        report = verify_audit_log([first, text, second], KEY)
+        assert (report.ok, report.verified, report.skipped) == (True, 2, 1)
+        assert parse_audit_line(text) is None
+
+
+def test_an_unsealed_event_in_a_record_is_reported_as_one() -> None:
+    (sealed,) = sealed_lines(1)
+    forged = json.dumps({"message": 'AUDIT {"event": "session.ended"}'})
+
+    assert verify_audit_log([sealed, forged], KEY).unsigned == (2,)
+    assert parse_audit_line(forged) == {"event": "session.ended"}
+
+
+def test_a_record_wrapped_too_often_is_not_passed_over() -> None:
+    (text,) = sealed_lines(1)
+
+    for wrappings in range(1, 9):
+        text = json.dumps({"log": text})
+        report = verify_audit_log([text], KEY)
+        assert (report.verified, len(report.invalid)) == ((1, 0) if wrappings <= 4 else (0, 1))
+        assert report.skipped == 0
+
+
+def test_long_lines_are_judged_in_proportion_to_their_length() -> None:
+    # The first two took about 50 seconds for a megabyte: the time grew with the square.
+    size = 1_000_000
+    lines = [
+        "AUDIT {" * (size // 7),
+        'AUDIT {"' * (size // 8),
+        '{"' * (size // 2),
+        '{"a":' * (size // 5),
+        "AUDIT {" + "\\" * size,
+        '{"a": [' + ", ".join(['"AUDIT {"'] * (size // 11)) + "]}",
+    ]
+
+    started = time.perf_counter()
+    report = verify_audit_log(lines, KEY)
+
+    assert time.perf_counter() - started < 20
+    assert (report.invalid, report.skipped) == ((2,), 5)
+
+
+@pytest.mark.parametrize("wrong", [b'AUDIT {"event": "a"}', None, 7])
+def test_a_log_that_was_not_opened_as_text_is_refused(wrong: object) -> None:
+    # Skipping such lines would call a log that nobody checked intact.
+    with pytest.raises(TypeError, match="lines of text"):
+        verify_audit_log([wrong], KEY)  # type: ignore[list-item]
+    assert parse_audit_line(wrong) is None  # type: ignore[arg-type]
+
+
+def test_an_event_too_deep_to_write_again_is_altered_and_raises_nothing(monkeypatch) -> None:
+    (text,) = sealed_lines(1)
+    twice = json.dumps({"message": text, "original": text})
+
+    def too_deep(*args: object, **options: object) -> str:
+        raise RecursionError
+
+    monkeypatch.setattr(audit_integrity.json, "dumps", too_deep)
+    assert verify_audit_log([text, twice], KEY).invalid == (1, 2)
