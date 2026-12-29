@@ -159,6 +159,32 @@ EVENTS: dict[str, dict[str, object]] = {
         "sid": SID,
         "ip_hash": HASH,
     },
+    "connection refused": {
+        "event": "session.connection_refused",
+        "reason": "foreign_origin",
+        "connection": "websocket",
+        "origin": "https://elsewhere.example",
+        "uid": "42",
+        "sid": SID,
+        "ip_hash": HASH,
+        "actor": "7",
+    },
+    "connection refused after a timeout": {
+        "event": "session.connection_refused",
+        "reason": "idle_timeout",
+        "connection": "websocket",
+        "uid": "42",
+        "ip_hash": HASH,
+    },
+    "connection refused to a stolen cookie": {
+        "event": "session.connection_refused",
+        "reason": "fingerprint_mismatch",
+        "connection": "websocket",
+        "uid": "42",
+        "sid": SID,
+        "ip_hash": HASH,
+        "factors": ["user_agent"],
+    },
     "binding": {
         "event": "session.binding_changed",
         "uid": "42",
@@ -251,7 +277,7 @@ def test_every_event_the_library_writes_has_its_place() -> None:
             text = path.read_text(encoding="utf-8")
             names.update(re.findall(r'"((?:session|request)\.[a-z_]+)"', text))
 
-    assert len(names) == 14
+    assert len(names) == 15
     assert names == set(module._OCSF_EVENTS) == set(module._ECS_EVENTS)
 
 
@@ -332,6 +358,13 @@ def test_random_events_are_valid_and_complete() -> None:
             "Access Revoked",
         ),
         ("connection timed out", "Authentication: Connection Closed", "Success", None),
+        ("connection refused", "Authentication: Connection Refused", "Failure", "Blocked"),
+        (
+            "connection refused after a timeout",
+            "Authentication: Connection Refused",
+            "Failure",
+            None,
+        ),
         ("binding", "Authentication: Binding Changed", None, "Detected"),
         ("leaked", "Authentication: Logon", "Failure", "Blocked"),
         ("methods", "Authentication: Authentication Recorded", "Success", None),
@@ -368,6 +401,8 @@ def test_ocsf_says_what_happened(
         ("stolen", "session", "end", None),
         ("nobody", "session", "end", None),
         ("ended", "session", "end", None),
+        ("connection closed", "session", "info", None),
+        ("connection refused", "session", "info", "failure"),
         ("binding", "session", "info", None),
         ("leaked", "intrusion_detection", "denied", "failure"),
         ("methods", "authentication", "info", "success"),

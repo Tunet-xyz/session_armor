@@ -85,7 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `recheck_interval=20` on the Starlette adapter's `SessionArmorMiddleware` its
   session is looked at again every 20 seconds, at the moment it times out, and
   at once when the same process ends it, and the connection is closed when the
-  session is over: a WebSocket with code 1008, an event stream by ending the
+  session is over: a WebSocket with code 3000, an event stream by ending the
   response. The application sees a client that has left and needs no code for
   it. An open connection never counts as activity of its user. Other responses
   are finished; `live_media_types` names those that have no end of their own.
@@ -101,6 +101,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has them looked at now, and the middleware's `reload_user(request)` can be
   overridden for users that something other than Django's `login()` signs in.
   Off by default. See `docs/connections.md`.
+- WebSockets of a Django site are verified like its requests. Nothing in
+  `MIDDLEWARE` runs for a WebSocket, and the stack that Channels brings asks
+  nothing about the session, so a stolen cookie that every page refuses opened
+  one. `SessionSecurityWebSocketMiddleware` in
+  `session_armor.adapters.django.websockets` goes around the router in
+  `asgi.py`, in place of `AuthMiddlewareStack` and
+  `AllowedHostsOriginValidator`. It refuses a handshake when nobody is signed
+  in (`allow_anonymous=True` lets visitors through), when the session has timed
+  out, was ended or is used by another client, and when a page of another site
+  asks: the `Origin` header has to be this site or in `CSRF_TRUSTED_ORIGINS`.
+  With `SESSION_ARMOR_RECHECK_INTERVAL` the WebSocket is closed when its session
+  is over, and the consumer's `disconnect()` is called. A handshake that is
+  refused to a user who is signed in is audited as `session.connection_refused`.
 - Django session engines that do not store session keys.
   `session_armor.adapters.django.backends.db`, `.cached_db` and `.cache` are
   Django's engines of the same name, except that they store a session under a

@@ -23,13 +23,14 @@ app.add_middleware(
 )
 ```
 
-In Django it is a setting, and is about the event streams that your views return:
+In Django it is a setting, for the event streams that your views return and for the
+WebSockets behind [the middleware for them](#websockets-in-django):
 
 ```python
 SESSION_ARMOR_RECHECK_INTERVAL = 20  # seconds
 ```
 
-Your routes and views stay as they are. The connection is closed
+Your routes, views and consumers stay as they are. The connection is closed
 
 - **at once**, when the session ends in the same process: the user signs out,
   `end_session()`, `end_all_sessions()` or `credential_changed()` is called, an
@@ -76,16 +77,82 @@ an event stream.
 
 In a test that is a `TestCase`, everything happens in a transaction that no other thread
 can see. Under ASGI a look would find no session there: use `TransactionTestCase` for the
-tests of your streams, or set the interval to `None` for the others.
+tests of your streams and WebSockets, or set the interval to `None` for the others.
+
+### WebSockets in Django
+
+Django serves no WebSockets, so most sites have [Channels](https://channels.readthedocs.io/)
+for them. Nothing in `MIDDLEWARE` runs for a WebSocket, and Channels' own stack loads the
+session and the user without asking whether that session may still be used: a stolen cookie
+that your pages refuse opens a WebSocket. `SessionSecurityWebSocketMiddleware` asks. Put it
+around the router in `asgi.py`, where `AllowedHostsOriginValidator` and
+`AuthMiddlewareStack` are now. It takes the place of both:
+
+```python
+import os
+
+from channels.routing import ProtocolTypeRouter, URLRouter
+from django.core.asgi import get_asgi_application
+from django.urls import path
+
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "shop.settings")
+django_application = get_asgi_application()  # before anything imports a model
+
+from session_armor.adapters.django.websockets import SessionSecurityWebSocketMiddleware
+from shop.consumers import ChatConsumer
+
+application = ProtocolTypeRouter(
+    {
+        "http": django_application,
+        "websocket": SessionSecurityWebSocketMiddleware(
+            URLRouter([path("ws/chat/", ChatConsumer.as_asgi())])
+        ),
+    }
+)
+```
+
+It verifies the session of a handshake as `SessionSecurityMiddleware` does for a request:
+with the same settings, and with your subclass if `MIDDLEWARE` has one. It does that
+without `SESSION_ARMOR_RECHECK_INTERVAL` too, once for each WebSocket. The browser gets a
+403 and no WebSocket when
+
+- **nobody is signed in**, unless you pass `allow_anonymous=True`;
+- **the session cannot be used**: it has timed out, was ended, or is used by another client
+  than the one it was bound to;
+- **a page of another site asks.** A browser lets any page open a WebSocket to your site,
+  sends the cookies along that `SameSite` does not hold back, and lets the page read what
+  comes. The `Origin` header says where the page is from, and the rule is that of Django's
+  CSRF protection: the scheme and the host of this site, or one of
+  `CSRF_TRUSTED_ORIGINS`. Behind a proxy Django has to know which scheme and host the
+  browser used (`SECURE_PROXY_SSL_HEADER`, `USE_X_FORWARDED_HOST`), as it does for your
+  forms. The log names both origins when it refuses a page. A client that sends no
+  `Origin` is no browser, and is asked for a session like everybody else.
+
+If the user was signed in, the refusal is audited as
+[`session.connection_refused`](sessions.md#audit-events). It ends nothing: the next request
+does that, because its answer can take the cookie away from the browser. On the
+[exempt paths](../README.md#customizing-session-security) of the middleware only the last of the three
+holds, and their WebSockets are not closed. What pages of any site may open belongs
+outside of this middleware.
+
+A consumer finds the user in `self.scope["user"]`, the session in `self.scope["session"]`
+and the evidence in `self.scope["state"]["session_assurance"]`. User and session are as
+they were at the handshake. Do not save that session: it would undo what requests have
+stored in it since.
+
+A page cannot tell a refused handshake from a connection that was cut. Both close with code
+1006, so have it [ask](#what-each-side-sees) before it tries again.
 
 ## What each side sees
 
 | Connection | The client | The application |
 | --- | --- | --- |
-| WebSocket | Closed with code 1008 and the reason `Session ended.` | The client has left: `receive_text()` raises `WebSocketDisconnect`, and so does the next `send_text()` |
+| WebSocket | Closed with code 3000 and the reason `Session ended.` | The client has left: `receive_text()` raises `WebSocketDisconnect`, and so does the next `send_text()`. In Channels `disconnect(3000)` is called, and what is sent after that goes nowhere |
 | Event stream | The response ends | The client has left: the generator is cancelled, or closed under WSGI |
 
-So an application needs no code for it, and neither learns why the session is over.
+So an application needs no code for it, and neither learns why the session is over. 3000 is
+the code for [Unauthorized](https://www.iana.org/assignments/websocket/websocket.xhtml). Go
+by it and not by the reason, which daphne does not send.
 The [audit log](sessions.md#audit-events) says that: `session.connection_closed` has the
 `reason`, the `connection` (`websocket` or `stream`), and the `uid`, `sid` and
 `ip_hash` of the session it was opened with.
@@ -103,7 +170,7 @@ In the page:
 
 ```js
 socket.addEventListener("close", async (event) => {
-  if (event.code !== 1008) return;
+  if (event.code !== 3000) return;
   const answer = await fetch("/still-here");
   if (answer.ok && !answer.redirected) connect();
   else location.assign("/login");
@@ -145,8 +212,9 @@ so it runs from the request that opened the connection.
 
 Closing the connection answers whether the user is still signed in. Whether they may do
 what a message asks is a question for each message, as it is for each request.
-`websocket.state.session_assurance` is the evidence of the last look, so it is never older
-than `recheck_interval`, and can be passed to the same policies.
+`websocket.state.session_assurance` (`self.scope["state"]["session_assurance"]` in a
+consumer) is the evidence of the last look, so it is never older than `recheck_interval`,
+and can be passed to the same policies.
 
 AccessGate's `SessionAssurancePolicy` refuses evidence that is more than 30 seconds old.
 Set `recheck_interval` to 20 or less, or its `max_verification_age` higher.
@@ -222,10 +290,11 @@ not as it was then, if it can change.
 
 ## What it does not do
 
-- **It does not check where a handshake comes from.** A page of another site can open a
-  WebSocket to yours, and a browser sends cookies along unless they are `SameSite`.
-  Keep the session cookie at `SameSite=Lax` or `Strict`, and compare the `Origin` header of
-  a handshake with the origins you expect.
+- **In FastAPI and Starlette it does not check where a handshake comes from.** A page of
+  another site can open a WebSocket to yours, and a browser sends cookies along unless they
+  are `SameSite`. Keep the session cookie at `SameSite=Lax` or `Strict`, and compare the
+  `Origin` header of a handshake with the origins you expect. In Django the middleware
+  does that.
 - It does not limit how many connections a user opens, or how large or frequent their
   messages are.
 - It looks after connections that were opened with a session. One that was opened with a

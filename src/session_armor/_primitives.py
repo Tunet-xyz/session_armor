@@ -491,6 +491,44 @@ def closed_entry(
     return entry
 
 
+def connection_refused_entry(
+    subject: str | None,
+    session_identifier: str | None,
+    reason: str,
+    connection: str,
+    ip_hash: str | None,
+    *,
+    factors: object = None,
+    origin: str | None = None,
+    actor: object = None,
+) -> dict[str, object]:
+    """The ``session.connection_refused`` audit event.
+
+    Somebody tried to open a connection as a user who is signed in, and did
+    not get it. ``reason`` is why their session cannot be used, or
+    ``foreign_origin`` when a page of another site tried, from ``origin``.
+    ``factors`` are the names of the binding factors that changed. The other
+    values are those of :func:`closed_entry`. The session is as it was.
+    """
+
+    entry: dict[str, object] = {
+        "event": "session.connection_refused",
+        "reason": reason,
+        "connection": connection,
+        "uid": None if subject is None else sanitize_for_log(subject, max_length=500) or None,
+        "ip_hash": ip_hash,
+    }
+    if session_identifier is not None:
+        entry["sid"] = short_identifier(session_identifier)
+    if isinstance(factors, tuple) and factors:
+        entry["factors"] = [sanitize_for_log(name, max_length=64) for name in factors]
+    if origin is not None:
+        entry["origin"] = sanitize_for_log(origin, max_length=200)
+    if isinstance(actor, str) and actor:
+        entry["actor"] = sanitize_for_log(actor, max_length=500)
+    return entry
+
+
 def provider_signal_entry(
     signal_type: str, issuer: str, signal: str | None, issued_at: float, count: int
 ) -> dict[str, object]:

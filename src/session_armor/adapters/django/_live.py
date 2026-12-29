@@ -105,13 +105,16 @@ class StoredSession(SessionBase):
         pass
 
 
-def as_stored(request: Any) -> Any:
-    """A copy of a request that holds its session as it is stored now."""
+def as_stored(request: Any, *, just_loaded: bool = False) -> Any:
+    """A copy of a request that holds its session as it is stored now.
+
+    With ``just_loaded`` that is what the request has.
+    """
 
     session = request.session
     key = getattr(session, "session_key", None)
     # Not type(session): it can be a wrapper that loads the session when it is used.
-    stored = session if key is None else session.__class__(key)
+    stored = session if key is None or just_loaded else session.__class__(key)
     copy = StoredSession(dict(stored.items()), key)
     copy.held_by_client = key is None or isinstance(stored, SignedCookies)
     # copy.copy() leaves things out that a request cannot be pickled with.
@@ -151,6 +154,17 @@ def _connected() -> list[Any]:
     return [each for each in connections.all(initialized_only=True) if each.connection is not None]
 
 
+def with_usable_connections(work: Callable[[], _Result]) -> _Result:
+    """Do it outside of a request, for which Django would look after the
+    database connections of the thread."""
+
+    close_old_connections()
+    try:
+        return work()
+    finally:
+        close_old_connections()
+
+
 def _beside(work: Callable[[], _Result]) -> Awaitable[_Result]:
     """Do it where it can wait for the database without keeping others waiting.
 
@@ -158,15 +172,10 @@ def _beside(work: Callable[[], _Result]) -> Awaitable[_Result]:
     waiting there for something to send.
     """
 
-    def run() -> _Result:
-        close_old_connections()
-        try:
-            return work()
-        finally:
-            close_old_connections()
-
     context = contextvars.copy_context()
-    return asyncio.get_running_loop().run_in_executor(_pool, context.run, run)
+    return asyncio.get_running_loop().run_in_executor(
+        _pool, context.run, with_usable_connections, work
+    )
 
 
 @dataclass(frozen=True, slots=True)

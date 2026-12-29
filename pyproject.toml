@@ -67,6 +67,8 @@ dev = [
   "django-allauth[socialaccount]>=65.10",
   # Runs the code of docs/identity-provider.md, which checks tokens with it.
   "PyJWT[crypto]>=2.14",
+  # Runs tests/test_django_channels.py: WebSockets with its consumers and router.
+  "channels>=4.1,<5",
   # Runs tests/test_access_gate_bridge.py: real evidence through AccessGate.
   "AccessGate>=0.3.0a1,<2",
 ]

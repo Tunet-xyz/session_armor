@@ -76,6 +76,7 @@ guide.
 | Session keys in the store | Stored by Django's own engine | Change `SESSION_ENGINE` to SessionArmor's engine of the same name, which stores a hash. Everybody signs in again once, unless you let the sessions go on; see [the guide](session-keys.md). |
 | Sign-outs an identity provider orders | Off | Where users sign in through a provider that sends them, record the sign-in and serve a receiver. Without one, the absolute timeout is how long a disabled account stays signed in. |
 | Open connections | Verified when they are opened | Where you use WebSockets or event streams, set `recheck_interval` (`SESSION_ARMOR_RECHECK_INTERVAL` in Django), or they go on after their session has ended; see [the guide](connections.md). |
+| WebSockets of a Django site | Not verified: nothing in `MIDDLEWARE` runs for them | Put `SessionSecurityWebSocketMiddleware` around the router in `asgi.py`; see [the guide](connections.md#websockets-in-django). |
 | User-Agent binding | Enabled, exact header | Treat as a weak continuity signal, not identity proof. Set `SESSION_ARMOR_USER_AGENT_BINDING = "stable"` for browser users, or every browser update signs them out. |
 | Binding enforcement | Enforced | Use `"observe"` for a limited time to count changes by factor before enforcing on an existing population; `check --deploy` warns while it is on. |
 | Establishment required | Off | Turn `SESSION_ARMOR_REQUIRE_ESTABLISH` on once every login calls `establish()` (or the `establish_on_login` receiver is connected); until then the first request binds the session. |

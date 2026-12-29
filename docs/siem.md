@@ -138,6 +138,7 @@ logger keeps its text and its traceback.
 | `session.terminated` | `Authentication: Logoff` | `session`, `end` |
 | `session.ended` | `Authentication: Logoff` | `session`, `end` |
 | `session.connection_closed` | `Authentication: Connection Closed` | `session`, `info` |
+| `session.connection_refused` | `Authentication: Connection Refused` | `session`, `info` |
 | `session.binding_changed` | `Authentication: Binding Changed` | `session`, `info` |
 | `session.store_leaked` | `Authentication: Logon` | `intrusion_detection`, `denied` |
 | `session.authentication_recorded` | `Authentication: Authentication Recorded` | `authentication`, `info` |
@@ -148,11 +149,12 @@ logger keeps its text and its traceback.
 | `request.completed` | `HTTP Activity`, by its method | `web`, `access` |
 | `request.failed` | `HTTP Activity`, by its method | `web`, `error` |
 
-`request.*` events come from Django's `AuditMiddleware`, and
-`session.store_leaked` from [its session engines](session-keys.md); every adapter
-writes the other `session.*` ones. A `session.established` with `first_use` is in
-the category `session` alone: a request bound the session, and nobody signed in
-with it.
+`request.*` events come from Django's `AuditMiddleware`, `session.store_leaked`
+from [its session engines](session-keys.md) and `session.connection_refused` from
+[its middleware for WebSockets](connections.md#websockets-in-django); every
+adapter writes the other `session.*` ones. A `session.established` with
+`first_use` is in the category `session` alone: a request bound the session, and
+nobody signed in with it.
 
 An event that your own code writes to the logger becomes a `Base Event` with
 its fields under `unmapped`, or an ECS event with its fields under
@@ -160,8 +162,9 @@ its fields under `unmapped`, or an ECS event with its fields under
 
 What SessionArmor did about it is in OCSF's `disposition`: `Access Revoked` for
 a session it ended, or a connection it closed, for any reason but a timeout,
-`Blocked` for a sign-in that got no session, for an impersonation that failed
-and for a request that came with a leaked name in place of a session key,
+`Blocked` for a sign-in that got no session, for an impersonation that failed,
+for a WebSocket it did not open for any reason but a timeout, and for a request
+that came with a leaked name in place of a session key,
 `Detected` for a binding change that is only observed, and `Unauthorized` for a
 request answered with 401 or 403.
 
@@ -183,6 +186,7 @@ network causes it: `session.store_leaked` has `is_alert` in OCSF, and its
 | `issuer` | `actor.idp.issuer` | `session_armor.issuer` |
 | `first_use` | `unmapped.first_use` | `session_armor.first_use` |
 | `connection` | `unmapped.connection` | `session_armor.connection` |
+| `origin` | `unmapped.origin` | `session_armor.origin` |
 | `signal` | `metadata.correlation_uid` | `session_armor.signal` |
 | `rid` | `http_request.uid` | `http.request.id` |
 | `method` | `http_request.http_method` | `http.request.method` |
@@ -220,6 +224,7 @@ as Kibana takes it.
 | A session cookie was used by another client, as a stolen one would be | `status_detail = "fingerprint_mismatch"` | `event.reason : "fingerprint_mismatch"` |
 | Someone altered a session's state, or two of your servers have different keys | `status_detail = "state_integrity_failure"` | `event.reason : "state_integrity_failure"` |
 | A sign-in got no session: the user has as many as they may have, or the identity provider had already ended the sign-in | `metadata.event_code = "session.refused"` | `event.action : "session.refused"` |
+| A page of another site tried to open a WebSocket as one of your users | `status_detail = "foreign_origin"` | `event.reason : "foreign_origin"` |
 | Someone began to use a user's account in their place | `metadata.event_code = "session.impersonation_started"` | `event.action : "session.impersonation_started"` |
 | A signed-in user asked for something they may not have. Count it by user | `class_uid = 4002 and disposition_id = 26` | `event.category : "web" and http.response.status_code : (401 or 403)` |
 | An audit event could not be recorded | `class_uid = 6008 and severity_id = 4` | `event.module : "session_armor" and event.kind : "event" and log.level : "critical"` |
@@ -227,6 +232,9 @@ as Kibana takes it.
 
 One `fingerprint_mismatch` is about one session. Many within minutes are more
 likely a browser update or a changed proxy: `factors` names what changed.
+
+A `foreign_origin` for every user is more likely another site of yours, or a proxy
+that Django does not know about. `origin` names the site.
 
 `session.store_leaked` comes only from [the engines that store session keys as
 hashes](session-keys.md#when-somebody-has-read-the-store), whose guide says what to

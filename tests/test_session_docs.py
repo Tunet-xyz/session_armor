@@ -13,6 +13,7 @@ from django.urls import path
 from session_armor import _provider_records, _served
 from session_armor._primitives import (
     closed_entry,
+    connection_refused_entry,
     ended_entry,
     established_entry,
     refused_entry,
@@ -40,7 +41,7 @@ def tables(text: str) -> list[dict[str, str]]:
     return found
 
 
-EVENTS, COMMON, ESTABLISHED, ENDED, CLOSED = tables(section(SESSIONS, "Audit events"))
+EVENTS, COMMON, ESTABLISHED, ENDED, CONNECTION = tables(section(SESSIONS, "Audit events"))
 
 
 def test_the_tables_have_every_event_and_field() -> None:
@@ -50,6 +51,7 @@ def test_the_tables_have_every_event_and_field() -> None:
         "session.ended",
         "session.terminated",
         "session.connection_closed",
+        "session.connection_refused",
     }
     everywhere = {"event", *COMMON} - {"rid"}
 
@@ -66,9 +68,15 @@ def test_the_tables_have_every_event_and_field() -> None:
     assert refused_entry("ada", "session_limit", "hash").keys() == everywhere - {"sid"} | {"reason"}
 
     closed = closed_entry("ada", "a" * 64, "session_ended", "websocket", "hash", "staff")
-    assert closed.keys() == everywhere | CLOSED.keys()
+    assert closed.keys() == everywhere | CONNECTION.keys() - {"origin", "factors"}
     without = closed_entry("ada", "a" * 64, "session_ended", "stream", "hash")
     assert without.keys() == closed.keys() - {"actor"}
+
+    what = ("ada", "a" * 64, "foreign_origin", "websocket", "hash")
+    more = {"factors": ("ip",), "origin": "https://elsewhere.example", "actor": "staff"}
+    not_opened = connection_refused_entry(*what, **more)
+    assert not_opened.keys() == everywhere | CONNECTION.keys()
+    assert connection_refused_entry(*what).keys() == not_opened.keys() - more.keys()
 
 
 def test_the_reasons_are_those_the_code_gives() -> None:

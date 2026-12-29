@@ -39,7 +39,7 @@ from session_armor.registry import InMemorySessionRegistry, SessionRecord  # noq
 ALICE = SessionIdentity("alice")
 AGENT = "Agent/1.0"
 LAPTOP = ClientContext(remote_addr="10.0.0.1", user_agent=AGENT)
-OVER = {"type": "websocket.close", "code": 1008, "reason": "Session ended."}
+OVER = {"type": "websocket.close", "code": 3000, "reason": "Session ended."}
 LAST = {"type": "http.response.body", "body": b"", "more_body": False}
 #: Longer than any test takes: what happens before is not the interval's doing.
 LONG = 3_600
@@ -234,7 +234,7 @@ def test_it_is_told_what_a_client_that_left_would_tell_it(last: str) -> None:
         await websocket.accept()
         with pytest.raises(WebSocketDisconnect) as told:
             await websocket.receive_text()
-        assert (told.value.code, told.value.reason) == (1008, "Session ended.")
+        assert (told.value.code, told.value.reason) == (3000, "Session ended.")
         if last == "close":
             await websocket.close(4000)
             return
@@ -497,9 +497,42 @@ def test_a_server_that_cannot_close_is_reported(caplog: pytest.LogCaptureFixture
         connection.on_send = broken
         world.end()
         await connection.done()
-        assert errors(caplog) == ["SessionArmor could not close a connection whose session is over"]
+        assert errors(caplog)[-1] == (
+            "SessionArmor could not close a connection whose session is over"
+        )
 
     run(scenario)
+
+
+def test_a_server_that_does_not_send_the_code_closes_without(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """As daphne does not send those that RFC 6455 has for servers."""
+
+    async def scenario() -> None:
+        world = World(echo)
+        connection = world.websocket()
+        await connection.until(1)
+
+        async def particular(message: dict[str, Any]) -> None:
+            if "code" in message:
+                raise ValueError(f"invalid close code {message['code']}")
+
+        connection.on_send = particular
+        world.end()
+        await connection.done()
+        assert connection.sent[-1] == {"type": "websocket.close"}
+        (said,) = errors(caplog)
+        assert said.endswith("because the server does not send code 3000")
+        assert len(closed(caplog)) == 1
+
+    run(scenario)
+
+
+def test_the_code_is_one_that_every_server_sends() -> None:
+    """Autobahn, and daphne with it, has the rule of ``close()`` in a browser."""
+
+    assert 3_000 <= _live.CLOSE_CODE <= 4_999
 
 
 def test_a_connection_is_closed_although_the_audit_log_fails(

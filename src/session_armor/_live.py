@@ -27,9 +27,10 @@ from .exceptions import SessionConfigurationError
 
 logger = logging.getLogger("session_armor.session")
 
-#: The code for "policy violation" of RFC 6455, and the words that go with it.
-#: They tell the client that its session is over and not why.
-CLOSE_CODE = 1008
+#: The code that IANA has registered for "Unauthorized", and the words that go
+#: with it. They tell the client that its session is over and not why. A code
+#: below 3000 would be one for the server alone: daphne refuses to send it.
+CLOSE_CODE = 3000
 CLOSE_REASON = "Session ended."
 CLOSING_FAILED = "SessionArmor could not close a connection whose session is over"
 # How long a check may take, in seconds, before it counts as failed.
@@ -37,6 +38,11 @@ _PATIENCE = 10
 # How long whoever listens for the end of a response has to stop it, in
 # seconds, before the end is an error of whoever goes on sending.
 _LAST_PART = 1
+# The same for a WebSocket whose application may finish what it is doing, and
+# how long each message takes it then: sending without end must not keep the
+# event loop busy.
+_LAST_MESSAGES = 10
+_LATE_MESSAGE = 0.01
 
 Message = MutableMapping[str, Any]
 Receive = Callable[[], Awaitable[Message]]
@@ -458,10 +464,13 @@ class _Live:
         self.over = True
         for waiter in self._waiting:
             _release(waiter)
+        recording = None
         try:
-            self._plan.closed(violation)
+            recording = self._plan.closed(violation)
         finally:
             await self._close()
+        if isawaitable(recording):
+            await recording
 
     async def _receive_or_end(self) -> Message:
         """The server's next message, or that the connection is gone."""
@@ -515,9 +524,47 @@ class _Live:
 
 
 class LiveSocket(_Live):
-    """A WebSocket. It is watched from the moment the application accepts it."""
+    """A WebSocket. It is watched from the moment the application accepts it.
+
+    With ``lenient`` what the application sends after the end is dropped for a
+    while, and an error only later. That is for one that is told of the end
+    when it has finished what it is doing, and would be torn out of it by an
+    error without having cleaned up. Without, the first message is an error:
+    an application that only sends has no other way to notice.
+    """
 
     _closing = {"type": "websocket.close", "code": CLOSE_CODE, "reason": CLOSE_REASON}
+
+    def __init__(
+        self,
+        receive: Receive,
+        send: Send,
+        plan: Plan[Awaitable[Found]],
+        *,
+        lenient: bool = False,
+    ) -> None:
+        super().__init__(receive, send, plan)
+        self._lenient = lenient
+        #: Until when it is no error to send, once the session is over.
+        self._late_until = 0.0
+
+    async def _end(self, violation: str) -> None:
+        if self._lenient:
+            self._late_until = self._loop.time() + _LAST_MESSAGES
+        await super()._end(violation)
+
+    async def _close(self) -> None:
+        try:
+            await super()._close()
+        except Exception:
+            # It has to be closed, whatever the server has against the code.
+            logger.warning(
+                "SessionArmor closes a WebSocket without saying why, because the server "
+                "does not send code %d",
+                CLOSE_CODE,
+                exc_info=True,
+            )
+            await self._server_send({"type": "websocket.close"})
 
     async def receive(self) -> Message:
         message = await self._receive_or_end()
@@ -529,6 +576,9 @@ class LiveSocket(_Live):
         kind = message["type"]
         if self.over:
             if kind == "websocket.close":
+                return
+            if self._loop.time() < self._late_until:
+                await asyncio.sleep(_LATE_MESSAGE)
                 return
             raise ConnectionOver("The session of this connection is over.")
         if kind == "websocket.close":

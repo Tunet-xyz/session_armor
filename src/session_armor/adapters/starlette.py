@@ -151,7 +151,7 @@ class SessionArmorMiddleware:
     after the user has signed out. With it, their session and the identity are
     looked at again at least every so many seconds, when the session times
     out, and at once when this process ends it. The connection is closed when
-    the session is over (a WebSocket with code 1008), and until then
+    the session is over (a WebSocket with code 3000), and until then
     ``state.session_assurance`` is evidence of the last look. Other responses
     are finished: ``live_media_types`` are those that have no end of their own.
     """

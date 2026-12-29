@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import cast
+from typing import NamedTuple, cast
 
 from django.conf import settings
 from django.http.response import HttpResponseBase
@@ -33,6 +33,7 @@ from ..._primitives import (
     binding_address,
     clear_site_data_value,
     closed_entry,
+    connection_refused_entry,
     credential_name,
     ended_entry,
     established_entry,
@@ -425,15 +426,48 @@ def _verified_with(compute: Callable[[bytes | None], str], stored: str) -> bool 
     return None
 
 
-def _times_out(assurance: SessionAssurance, absolute_timeout: int, idle_timeout: int) -> float:
-    """When a session that was just verified times out if nobody uses it before."""
+class _Limits(NamedTuple):
+    """How long a session is good for, and how often one of an open connection
+    is looked at again. In seconds."""
 
-    established, active = assurance.established_at, assurance.last_activity_at
-    return min(
-        math.inf if established is None else established + absolute_timeout,
-        math.inf if active is None else active + idle_timeout,
-        assurance.impersonation_expires_at or math.inf,
+    absolute_timeout: int
+    idle_timeout: int
+    clock_skew: int
+    recheck_interval: int | None
+
+    def times_out(self, assurance: SessionAssurance) -> float:
+        """When a session that was just verified times out if nobody uses it before."""
+
+        established, active = assurance.established_at, assurance.last_activity_at
+        return min(
+            math.inf if established is None else established + self.absolute_timeout,
+            math.inf if active is None else active + self.idle_timeout,
+            assurance.impersonation_expires_at or math.inf,
+        )
+
+
+def _read_limits() -> _Limits:
+    """The limits of the settings. Any setting that a verification may need and
+    that is wrong is an error here, and not only when it is needed."""
+
+    limits = _Limits(
+        _seconds("SESSION_ARMOR_ABSOLUTE_TIMEOUT", 28_800),
+        _seconds("SESSION_ARMOR_IDLE_TIMEOUT", 1_800),
+        _seconds("SESSION_ARMOR_CLOCK_SKEW", 60, allow_zero=True),
+        recheck_interval(),
     )
+    # Fallbacks are otherwise read only after a MAC mismatch, where a
+    # malformed value would replace the violation's termination with a
+    # configuration error. Validate them with the other settings.
+    _fallback_keys()
+    _binding_prefixes()
+    _user_agent_binding()
+    _binding_enforcement()
+    _clear_site_data()
+    _session_ledger()
+    if limits.recheck_interval is not None:
+        live_media_types()
+    return limits
 
 
 class SessionSecurityMiddleware:
@@ -497,21 +531,7 @@ class SessionSecurityMiddleware:
         notes: dict[str, object] = {}
         try:
             now = time.time()
-            absolute_timeout = _seconds("SESSION_ARMOR_ABSOLUTE_TIMEOUT", 28_800)
-            idle_timeout = _seconds("SESSION_ARMOR_IDLE_TIMEOUT", 1_800)
-            clock_skew = _seconds("SESSION_ARMOR_CLOCK_SKEW", 60, allow_zero=True)
-            # Fallbacks are otherwise read only after a MAC mismatch, where a
-            # malformed value would replace the violation's termination with a
-            # configuration error. Validate them with the other settings.
-            _fallback_keys()
-            _binding_prefixes()
-            _user_agent_binding()
-            _binding_enforcement()
-            _clear_site_data()
-            _session_ledger()
-            interval = recheck_interval()
-            if interval is not None:
-                live_media_types()
+            limits = _read_limits()
             resolution = (
                 _seconds("SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", 0, allow_zero=True)
                 if self.last_active_resolution is None
@@ -521,7 +541,7 @@ class SessionSecurityMiddleware:
                 raise SessionConfigurationError(
                     "last_active_resolution must be a non-negative integer."
                 )
-            if resolution >= idle_timeout:
+            if resolution >= limits.idle_timeout:
                 raise SessionConfigurationError(
                     "last-active resolution must be smaller than the idle timeout."
                 )
@@ -542,9 +562,9 @@ class SessionSecurityMiddleware:
                 violation = self._validate_state(
                     request,
                     now=now,
-                    absolute_timeout=absolute_timeout,
-                    idle_timeout=idle_timeout,
-                    clock_skew=clock_skew,
+                    absolute_timeout=limits.absolute_timeout,
+                    idle_timeout=limits.idle_timeout,
+                    clock_skew=limits.clock_skew,
                     notes=notes,
                     rebind=True,
                 )
@@ -591,6 +611,7 @@ class SessionSecurityMiddleware:
 
         # Application exceptions retain their normal Django behavior. Only the
         # security evaluation above is contained as a session violation.
+        interval = limits.recheck_interval
         nonce = None if interval is None else request.session["_sa_nonce"]
         response = self.get_response(request)
         if enforce_no_store:
@@ -614,7 +635,7 @@ class SessionSecurityMiddleware:
                     opened_with=evidence,
                     subjects=self._rests_on(evidence),
                     interval=interval,
-                    until=_times_out(evidence, absolute_timeout, idle_timeout),
+                    until=limits.times_out(evidence),
                     since=since,
                 ),
             )
@@ -2635,19 +2656,26 @@ class SessionSecurityMiddleware:
         if self.get_subject_identifier(asked.user) != opened_with.subject_identifier:
             # The application still has the user that the connection was opened by.
             return _connections.Found("subject_changed"), None
+        return self._look_at(asked, _read_limits(), {})
+
+    def _look_at(
+        self, asked, limits: _Limits, notes: dict[str, object]
+    ) -> tuple[_connections.Found, SessionAssurance | None]:
+        """Verify the session of a request that :func:`~._live.as_stored` made
+        for a user who is signed in, and change nothing."""
+
         if "_sa_version" not in asked.session:
             partial = any(str(key).startswith(_PREFIX) for key in asked.session.keys())
             return _connections.Found(
                 "partial_security_state" if partial else "session_not_established"
             ), None
         now = time.time()
-        notes: dict[str, object] = {}
         violation = self._validate_state(
             asked,
             now=now,
-            absolute_timeout=_seconds("SESSION_ARMOR_ABSOLUTE_TIMEOUT", 28_800),
-            idle_timeout=_seconds("SESSION_ARMOR_IDLE_TIMEOUT", 1_800),
-            clock_skew=_seconds("SESSION_ARMOR_CLOCK_SKEW", 60, allow_zero=True),
+            absolute_timeout=limits.absolute_timeout,
+            idle_timeout=limits.idle_timeout,
+            clock_skew=limits.clock_skew,
             notes=notes,
             passive=True,
         )
@@ -2912,6 +2940,35 @@ class SessionSecurityMiddleware:
             request=request,
             level=logging.WARNING if failed else logging.INFO,
             denied=failed,
+        )
+
+    def _audit_connection_refused(
+        self,
+        asked,
+        reason: str,
+        connection: str,
+        notes: Mapping[str, object],
+        origin: str | None = None,
+    ) -> None:
+        """Record that a user who is signed in did not get the connection that
+        was asked for with their session, which is as it was."""
+
+        timeout = reason in _TIMEOUT_REASONS
+        self._audit(
+            lambda: connection_refused_entry(
+                self.get_subject_identifier(asked.user),
+                self._audited_name(asked, notes),
+                reason,
+                connection,
+                self._address(asked),
+                factors=notes.get("changed") if reason == "fingerprint_mismatch" else None,
+                origin=origin,
+                actor=notes.get("impersonator"),
+            ),
+            "a refused connection",
+            request=asked,
+            level=logging.INFO if timeout else logging.WARNING,
+            denied=not timeout,
         )
 
     def _audit_binding_change(

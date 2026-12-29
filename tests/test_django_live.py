@@ -5,141 +5,74 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
-import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import django
 import pytest
-from django.contrib.auth import get_user_model
-from django.contrib.auth.signals import user_logged_in, user_logged_out
 from django.contrib.sessions.models import Session
 from django.core.handlers.asgi import ASGIHandler
 from django.db import connection, connections
-from django.db.backends.signals import connection_created
 from django.test import Client, override_settings
 from django.test.utils import CaptureQueriesContext
 
 from session_armor import SessionAssurance, SessionConfigurationError, _connections
 from session_armor.adapters.django import SessionSecurityMiddleware, sessions
 from session_armor.registry import InMemorySessionRegistry
-from tests import live_urls
+from tests import live_site, live_urls
+from tests.live_site import (
+    ADDRESS,
+    COOKIES,
+    DATABASE,
+    MIDDLEWARE,
+    RECORDS,
+    STORES,
+    UA,
+    URLS,
+    browser,
+    change_address,
+    cookie_header,
+    deactivate,
+    delete,
+    elsewhere,
+    example,
+    execute,
+    ignore,
+    recorded,
+    run,
+    set_password,
+    signed_in,
+    until,
+    user,
+)
 from tests.live_urls import HELLO, Feed
 from tests.settings import MIDDLEWARE as DEFAULT_MIDDLEWARE
 
-URLS = "tests.live_urls"
-MIDDLEWARE = [
-    "django.contrib.sessions.middleware.SessionMiddleware",
-    "django.contrib.auth.middleware.AuthenticationMiddleware",
-    "session_armor.adapters.django.SessionSecurityMiddleware",
-    "session_armor.adapters.django.AuditMiddleware",
-]
 ALLAUTH = [each for each in DEFAULT_MIDDLEWARE if each.startswith("allauth.")]
-DATABASE = "django.contrib.sessions.backends.db"
-COOKIES = "django.contrib.sessions.backends.signed_cookies"
-STORES = [
-    DATABASE,
-    "django.contrib.sessions.backends.cache",
-    "django.contrib.sessions.backends.cached_db",
-    "django.contrib.sessions.backends.file",
-    "session_armor.adapters.django.backends.db",
-    "session_armor.adapters.django.backends.cached_db",
-    "session_armor.adapters.django.backends.cache",
-]
-RECORDS = "session_armor.adapters.django.registry.store.DatabaseSessionRegistry"
-UA = "Laptop/1.0"
-ADDRESS = "192.0.2.7"
-#: Longer than any test takes: what happens before is not the interval's doing.
-LONG = 3_600
 
 # Another thread, with a database connection of its own, sees what is committed.
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
-def _read_beside_writers(connection: Any, **_: object) -> None:
-    """In memory, SQLite refuses to read a table that another connection writes to."""
-
-    if connection.vendor == "sqlite":
-        with connection.cursor() as cursor:
-            cursor.execute("PRAGMA read_uncommitted = 1")
-
-
 @pytest.fixture(autouse=True)
 def site(tmp_path) -> Iterator[None]:
-    connection_created.connect(_read_beside_writers)
-    user_logged_in.connect(SessionSecurityMiddleware.establish_on_login)
-    user_logged_out.connect(SessionSecurityMiddleware.forget_on_logout)
-    live_urls.feed = Feed()
-    try:
-        with override_settings(
-            ROOT_URLCONF=URLS,
-            MIDDLEWARE=MIDDLEWARE,
-            SESSION_FILE_PATH=str(tmp_path),
-            SESSION_ARMOR_STATE_KEY="k" * 32,
-            SESSION_ARMOR_REQUIRE_ESTABLISH=True,
-            SESSION_ARMOR_RECHECK_INTERVAL=LONG,
-            PASSWORD_HASHERS=["django.contrib.auth.hashers.MD5PasswordHasher"],
-        ):
-            yield
-    finally:
-        user_logged_in.disconnect(SessionSecurityMiddleware.establish_on_login)
-        user_logged_out.disconnect(SessionSecurityMiddleware.forget_on_logout)
-        connection_created.disconnect(_read_beside_writers)
-        left = dict(_connections._open)
-        _connections._start_over()
-    assert left == {}
+    with live_site.site(tmp_path):
+        yield
 
 
 @pytest.fixture(autouse=True)
 def people(site) -> dict[str, str]:
     """The identifier of each user."""
 
-    create = get_user_model().objects.create_user
-    return {
-        name: str(create(name, f"{name}@example.com", "secret").pk)
-        for name in ("alice", "bob", "staff")
-    }
+    return live_site.create_people()
 
 
 @pytest.fixture
 def audit(caplog: pytest.LogCaptureFixture) -> Callable[[], list[dict]]:
-    """The events of sessions since it was last called."""
-
-    caplog.set_level(logging.DEBUG, "security.audit")
-
-    def events() -> list[dict]:
-        found = [
-            json.loads(item.getMessage().split(" ", 1)[1])
-            for item in caplog.records
-            if item.name == "security.audit"
-        ]
-        caplog.clear()
-        return [event for event in found if event["event"].startswith("session.")]
-
-    return events
-
-
-def browser(copy_of: Client | None = None) -> Client:
-    http = Client(HTTP_USER_AGENT=UA, REMOTE_ADDR=ADDRESS)
-    if copy_of is not None:
-        # Another tab.
-        http.cookies = copy_of.cookies
-    return http
-
-
-def user(name: str = "alice") -> Any:
-    return get_user_model().objects.get(username=name)
-
-
-def signed_in(name: str = "alice") -> Client:
-    http = browser()
-    assert http.get(f"/sign-in/{name}/").status_code == 200
-    return http
+    return live_site.audited(caplog)
 
 
 # --- with asyncio -----------------------------------------------------------------------------
@@ -152,7 +85,6 @@ class Stream:
         self.sent: list[dict[str, Any]] = []
         self.incoming: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.incoming.put_nowait({"type": "http.request", "body": b"", "more_body": False})
-        cookies = "; ".join(f"{name}={each.value}" for name, each in http.cookies.items())
         scope = {
             "type": "http",
             "asgi": {"version": "3.0", "spec_version": "2.4"},
@@ -161,7 +93,7 @@ class Stream:
             "scheme": "http",
             "path": path,
             "query_string": query.encode(),
-            "headers": [(b"cookie", cookies.encode()), (b"user-agent", UA.encode())],
+            "headers": [cookie_header(http), (b"user-agent", UA.encode())],
             "client": (ADDRESS, 50_000),
             "server": ("testserver", 80),
         }
@@ -199,40 +131,6 @@ class Stream:
         await asyncio.wait_for(self.task, 20)
 
 
-async def until(true: Callable[[], object], seconds: float = 20) -> None:
-    deadline = time.monotonic() + seconds
-    while not true():
-        assert time.monotonic() < deadline
-        await asyncio.sleep(0.002)
-
-
-async def elsewhere(work: Callable[..., Any], *given: Any) -> Any:
-    """What another request does meanwhile, in a thread of its own."""
-
-    def run() -> Any:
-        try:
-            return work(*given)
-        finally:
-            for each in connections.all(initialized_only=True):
-                if each.connection is not None:
-                    # close() leaves one to a database in memory open.
-                    each.connection.close()
-                    each.connection = None
-
-    with ThreadPoolExecutor(1) as pool:
-        return await asyncio.get_running_loop().run_in_executor(pool, run)
-
-
-def run(scenario: Callable[[], Awaitable[None]]) -> None:
-    async def scene() -> None:
-        await scenario()
-        others = asyncio.all_tasks() - {asyncio.current_task()}
-        assert not others, others
-        assert _connections._open == {}
-
-    asyncio.run(scene())
-
-
 @pytest.mark.parametrize("registry", [None, InMemorySessionRegistry, RECORDS])
 @pytest.mark.parametrize("engine", STORES)
 def test_a_stream_ends_when_its_user_signs_out(people, audit, engine, registry) -> None:
@@ -265,12 +163,6 @@ def test_a_stream_ends_when_its_user_signs_out(people, audit, engine, registry) 
             "rid": closed["rid"],
         }
         assert closed["rid"] and closed["rid"] != ended["rid"]
-
-
-def recorded() -> Any:
-    """A site that keeps a record of each session."""
-
-    return override_settings(SESSION_ARMOR_REGISTRY=InMemorySessionRegistry())
 
 
 @pytest.mark.parametrize(
@@ -478,28 +370,6 @@ def test_a_stream_ends_when_the_session_is_as_old_as_it_may_get() -> None:
 
 
 # --- a user who is no longer the same ---------------------------------------------------------
-
-
-def deactivate() -> None:
-    get_user_model().objects.filter(username="alice").update(is_active=False)
-
-
-def delete() -> None:
-    user().delete()
-
-
-def set_password() -> None:
-    alice = user()
-    alice.set_password("another")
-    alice.save()
-
-
-def change_address() -> None:
-    get_user_model().objects.filter(username="alice").update(email="mallory@example.com")
-
-
-def ignore() -> None:
-    pass
 
 
 @pytest.mark.parametrize(
@@ -1121,17 +991,8 @@ def test_an_asynchronous_generator_is_read_to_its_end_first() -> None:
 
 # --- as the guide has it ----------------------------------------------------------------------
 
-GUIDE = Path(__file__).resolve().parents[1] / "docs" / "connections.md"
-SETTING, OTHER_PROCESSES = (
-    block
-    for block in re.findall(r"```python\n(.*?)```", GUIDE.read_text(encoding="utf-8"), re.DOTALL)
-    if "SESSION_ARMOR_" in block or "adapters.django" in block
-)
-
-
-def execute(source: str, **names: Any) -> dict[str, Any]:
-    exec(compile(source, "connections.md", "exec"), names)  # noqa: S102
-    return {name: value for name, value in names.items() if name != "__builtins__"}
+SETTING = example("SESSION_ARMOR_RECHECK_INTERVAL = ")
+OTHER_PROCESSES = example("sessions.recheck_connections(user)")
 
 
 def test_the_setting_is_written_as_it_is_there() -> None:

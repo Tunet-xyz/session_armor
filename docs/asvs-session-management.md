@@ -2,10 +2,11 @@
 
 This page lines up chapter V7 of the
 [OWASP Application Security Verification Standard 5.0.0](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x16-V7-Session-Management.md)
-with what SessionArmor does and what stays with your application, and the part
-of chapter V16 that its audit log concerns. Use it to prepare a verification,
-not as its result: a requirement is met by a deployed application, never by a
-library, and nobody has assessed SessionArmor against the ASVS on your behalf.
+with what SessionArmor does and what stays with your application, and so for the
+parts of chapters V4 and V16 that are about WebSockets and about the audit log.
+Use it to prepare a verification, not as its result: a requirement is met by a
+deployed application, never by a library, and nobody has assessed SessionArmor
+against the ASVS on your behalf.
 
 The requirement column is a summary in our words. Read the standard for the
 exact text. "Level" is the lowest ASVS level that includes the requirement.
@@ -115,7 +116,7 @@ whose stored times were changed ends with `state_integrity_failure`.
   signed-cookie deployment has neither.
 - A WebSocket or an event stream that is open when the session ends goes on
   unless it is closed. `recheck_interval` does that (*1.3*;
-  `SESSION_ARMOR_RECHECK_INTERVAL` for the event streams of Django); see
+  `SESSION_ARMOR_RECHECK_INTERVAL` in Django); see
   [Connections that stay open](connections.md).
 
 **7.4.2 (level 1): end all sessions when an account is disabled or deleted.**
@@ -190,6 +191,21 @@ provider when its authentication is too old is yours.
 
 **7.6.2 (level 2): a session is created only with the user's consent or an
 explicit action.** Not covered. It concerns your sign-in flow.
+
+## WebSockets (V4.4)
+
+Section V4.4 of
+[chapter V4](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x13-V4-API-and-Web-Service.md)
+is about the WebSockets of an application:
+
+| Requirement | Level | SessionArmor |
+| --- | --- | --- |
+| 4.4.1 Every WebSocket uses TLS | 1 | Your server's: SessionArmor does not refuse `ws://` |
+| 4.4.2 The `Origin` of a handshake is compared with a list of allowed ones | 2 | Covered in Django with the [middleware for WebSockets](connections.md#websockets-in-django) (*1.3*): the list is the site itself and `CSRF_TRUSTED_ORIGINS`. In FastAPI and Starlette it is yours |
+| 4.4.3 Where the application's sessions cannot be used, dedicated tokens keep the rules for sessions | 2 | Not needed where it verifies the handshake: that is done with the session of the user's requests |
+| 4.4.4 Such a token is obtained or validated through the HTTPS session | 2 | The same |
+
+That a WebSocket ends with its session is part of 7.4.1, above.
 
 ## The audit log (V16)
 

@@ -179,9 +179,10 @@ def recorded() -> Iterator[tuple[str, dict, dict]]:
 def test_each_rule_finds_what_it_says_and_nothing_else() -> None:
     expected = [
         {"leaked"},
-        {"stolen"},
+        {"stolen", "connection refused to a stolen cookie"},
         {"altered"},
         {"not let in"},
+        {"connection refused"},
         {"impersonation started"},
         {"refused", "unauthenticated"},
         {"lost"},

@@ -551,6 +551,7 @@ FastAPI and Starlette, with or without a registry:
 | `session.ended` | A session ended because somebody wanted it to: its user, another sign-in, an administrator, a changed credential, the limit, the identity provider |
 | `session.terminated` | SessionArmor refused a session and ended it: its reasons are in the [README](../README.md#customizing-audit-logging) |
 | `session.connection_closed` | A WebSocket or an event stream was closed because its session is over, if you [turned that on](connections.md) |
+| `session.connection_refused` | A WebSocket to a Django site was [not opened](connections.md#websockets-in-django) although a user was signed in: their session cannot be used, or a page of another site asked |
 
 They are sealed when an audit signing key is set, and a session goes by the
 same `sid` in all of them, so the log answers when a stolen session began, what
@@ -597,16 +598,23 @@ is recorded as `session.terminated` with the reason `session_ended`. When ending
 several sessions fails part of the way, the event has the sessions that were
 ended before the failure.
 
-`session.connection_closed` comes with or after the event that ended the session. It
-has:
+`session.connection_closed` comes with or after the event that ended the session, and
+`session.connection_refused` in place of a connection. They have:
 
 | Field | Value |
 | --- | --- |
-| `reason` | Why the session is over, as `session.terminated` has it, or `unauthenticated` when the application says that nobody is signed in any more. A warning only with `session_evaluation_error`: the session could not be checked |
+| `reason` | Why the session cannot be used, as `session.terminated` has it. When a connection was closed also `unauthenticated`: the application says that nobody is signed in any more. When one was refused also `foreign_origin`: a page of another site asked for it |
 | `connection` | `websocket` or `stream` |
+| `origin` | With `foreign_origin`: the site of the page, as the browser named it |
+| `factors` | When one was refused with `fingerprint_mismatch`: [what is different](#which-factor-changed) |
 | `actor` | Present for an impersonated session: who was using it |
 
-Its `ip_hash` is that of the address the connection was opened from.
+The `ip_hash` is that of the address the connection was opened from, or asked for. A closed
+connection is a warning only with `session_evaluation_error`: the session could not be
+checked. A refused one is a warning (`AUDIT_DENIED`) unless the session had only timed out.
+It is written once in ten minutes for the same session, address and reason, because a page
+that is refused may ask every second. Nothing ends with it: if the session is over, the next
+request writes `session.terminated`.
 
 What to know when you read them:
 

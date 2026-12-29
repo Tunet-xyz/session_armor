@@ -466,8 +466,8 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
         if not hasattr(access_gate, "SESSION_ASSURANCE_SCHEMA"):
             pytest.skip("this recipe needs AccessGate 1.2 with step-up session requirements")
 
-    for framework in ("fastapi", "flask"):
-        if f"from {framework} import" in recipe["code"]:
+    for framework in ("fastapi", "flask", "channels"):
+        if re.search(rf"^from {framework}[. ]", recipe["code"], re.MULTILINE):
             pytest.importorskip(framework)
     if "\nimport jwt" in recipe["code"]:
         pytest.importorskip("jwt")

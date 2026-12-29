@@ -48,7 +48,7 @@ from .test_live_connections import (  # noqa: E402
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 GUIDE = (DOCS / "connections.md").read_text(encoding="utf-8")
-# The two of Django are run in tests/test_django_live.py.
+# Those of Django are run in tests/test_django_live.py and test_django_channels.py.
 STARLETTE, OTHER_PROCESSES, OTHER_FRAMEWORKS = (
     block
     for block in re.findall(r"```python\n(.*?)```", GUIDE, re.DOTALL)
@@ -319,5 +319,5 @@ def test_a_page_that_a_browser_would_open(caplog: pytest.LogCaptureFixture) -> N
         assert guard.end_all_sessions("alice") == 1
         with pytest.raises(WebSocketDisconnect) as over:
             socket.receive_text()
-    assert (over.value.code, over.value.reason) == (1008, "Session ended.")
+    assert (over.value.code, over.value.reason) == (3000, "Session ended.")
     assert [entry["reason"] for entry in closed(caplog)] == ["session_ended"]
