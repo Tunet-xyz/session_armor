@@ -596,6 +596,30 @@ your `SessionSecurityMiddleware` subclass. If the event cannot be built, a
 `CRITICAL` record on the audit logger takes its place, and the session still
 ends.
 
+### Audit events for a SIEM: OCSF and ECS
+
+*New after 1.2.* A formatter writes the same events in the schema your SIEM's
+rules are written for: the Open Cybersecurity Schema Framework or the Elastic
+Common Schema.
+
+```python
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "siem": {"()": "session_armor.siem.OCSFFormatter", "service": "shop"},
+    },
+    "handlers": {"siem": {"class": "logging.StreamHandler", "formatter": "siem"}},
+    "loggers": {
+        "security.audit": {"handlers": ["siem"], "level": "INFO", "propagate": False},
+    },
+}
+```
+
+Use `session_armor.siem.ECSFormatter` for ECS. Sealed events still verify in
+either form. The [guide](https://github.com/Tunet-xyz/session_armor/blob/main/docs/siem.md) says what each event and field
+becomes and which rules to start with.
+
 ### Tamper-evident audit events
 
 Set a signing key and every audit line, request events and session

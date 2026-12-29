@@ -129,6 +129,19 @@
           "auditEvents": "session.provider_signal with type, issuer, signal (the token's jti), issued_at and count, also when no session ended; session.ended with reason identity_provider and the same signal for each user",
           "logs": "logger session_armor.session: WARNING for a refused message with the reason, ERROR when sessions could not be ended or keys not fetched (alert on it), INFO when find_users knows nobody",
           "limits": "a message that never arrives ends nothing, and Microsoft Entra ID documents front-channel logout only: keep an absolute timeout that is acceptable without it. Tested with the messages the specifications and the providers' documentation show, not against live providers"
+        },
+        "siem": {
+          "what": "Audit events in the schema a SIEM reads. logging formatters for the handler of the audit logger; no dependencies, and nothing is sent.",
+          "module": "session_armor.siem",
+          "formatters": {
+            "OCSFFormatter": "Open Cybersecurity Schema Framework 1.10.0, also valid in 1.7 to 1.9. OCSFFormatter(service=...), in dictConfig {\"()\": \"session_armor.siem.OCSFFormatter\", \"service\": \"shop\"}",
+            "ECSFormatter": "Elastic Common Schema 9.5.0. The same arguments"
+          },
+          "functions": "to_ocsf(event, *, service, time, level=logging.INFO) and to_ecs(...) translate one event of a stored line, as parse_audit_line(line) returns it",
+          "guarantees": "a field with a value is never left out (unmapped in OCSF, session_armor in ECS), a record is never lost to its translation, and a sealed event verifies in either form",
+          "ownFields": "subclass a formatter and override document(record) -> dict",
+          "limits": "no client address, only its keyed hash; the seal covers the line in raw_data or event.original, not the fields made from it; a custom field called actor is taken for the person who acted",
+          "guide": "docs/siem.md, with the mapping of every event and field and rules to start with"
         }
       }
     },
@@ -270,6 +283,12 @@
           "goal": "End sessions here when the user's identity provider ends its own: record the provider at sign-in and serve a receiver for back-channel logout, security events or Global Token Revocation (recipe sign_out_with_the_identity_provider; docs/identity-provider.md).",
           "modes": ["mcp-tools", "python-api"],
           "approval": "required: the user registers the URL with the provider, confirms the issuer, audience and signing algorithm from the provider's own settings, and decides whom find_users may return; run the database migration before the new code; try a sign-out at the provider before relying on it"
+        },
+        {
+          "id": "audit_events_for_a_siem",
+          "goal": "Write audit events as OCSF or ECS for a SIEM with a logging formatter, and set up the first rules (recipe audit_events_for_a_siem; docs/siem.md).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "user reviews who can read the SIEM: audit events hold user identifiers and request paths"
         }
       ]
     },
@@ -344,6 +363,11 @@
             "summary": "Seal audit events with an HMAC and a per-process sequence number, then verify a log for altered, forged, replayed and missing events.",
             "requires": "SessionArmor (verification needs no Django)",
             "code": "# settings.py of the application: at least 32 random bytes, from a secret manager.\n#   SESSION_ARMOR_AUDIT_SIGNING_KEY = os.environ[\"AUDIT_SIGNING_KEY\"]\n# Every AUDIT / AUDIT_DENIED line then ends with \"chain\", \"seq\" and \"mac\".\n\n# verify_audit.py, run where the logs are collected:\nimport json\n\nfrom session_armor import AuditSealer, verify_audit_log\n\nkey = b\"k\" * 32  # the same key, read from the secret manager\n\n# Stand-in for the application's log: three sealed events from one process.\nsealer = AuditSealer(key)\nlines = [\n    \"2026-01-01 12:00:00 AUDIT \" + json.dumps(sealer.seal({\"event\": \"request.completed\", \"uid\": \"42\"})),\n    \"2026-01-01 12:00:01 AUDIT_DENIED \" + json.dumps(sealer.seal({\"event\": \"session.terminated\", \"uid\": \"42\"})),\n    \"2026-01-01 12:00:02 AUDIT \" + json.dumps(sealer.seal({\"event\": \"request.completed\", \"uid\": \"7\"})),\n]\n\nreport = verify_audit_log(lines, key)\nassert report.ok and report.verified == 3\n\n# Someone who can edit the log removes the termination event.\nreport = verify_audit_log([lines[0], lines[2]], key)\nassert not report.ok\nassert [(line, expected, found) for line, _chain, expected, found in report.gaps] == [(2, 2, 3)]\n\n# Or rewrites a user id: the seal no longer verifies.\nreport = verify_audit_log([lines[0].replace('\"42\"', '\"1\"'), lines[1], lines[2]], key)\nassert not report.ok\nassert report.invalid == (1,)\n"
+          },
+          "audit_events_for_a_siem": {
+            "summary": "Write audit events in the schema a SIEM reads, OCSF or ECS, with a logging formatter: no other package, nothing sent over the network, and sealed events still verify.",
+            "requires": "SessionArmor 1.3 or later (no web framework)",
+            "code": "# Django: this is settings.LOGGING. Flask, FastAPI, Starlette: pass it to\n# logging.config.dictConfig() when the application starts.\nimport json\nimport logging\nimport logging.config\n\nLOGGING = {\n    \"version\": 1,\n    \"disable_existing_loggers\": False,\n    \"formatters\": {\n        # Or session_armor.siem.ECSFormatter for the Elastic Common Schema.\n        \"siem\": {\"()\": \"session_armor.siem.OCSFFormatter\", \"service\": \"shop\"},\n    },\n    \"handlers\": {\n        # Standard error, for a log agent to ship. A file works as well.\n        \"siem\": {\"class\": \"logging.StreamHandler\", \"formatter\": \"siem\"},\n    },\n    \"loggers\": {\n        # INFO leaves out only successful requests; DEBUG records those too.\n        \"security.audit\": {\"handlers\": [\"siem\"], \"level\": \"INFO\", \"propagate\": False},\n    },\n}\nlogging.config.dictConfig(LOGGING)\n\n# What the SIEM receives, for a rule on it: a cookie used by another client.\nfrom session_armor.siem import to_ecs, to_ocsf\n\nevent = {\"event\": \"session.terminated\", \"reason\": \"fingerprint_mismatch\", \"uid\": \"42\"}\nocsf = to_ocsf(event, service=\"shop\", time=1798550000, level=logging.WARNING)\nassert ocsf[\"type_name\"] == \"Authentication: Logoff\"\nassert ocsf[\"disposition\"] == \"Access Revoked\"\nassert ocsf[\"status_detail\"] == \"fingerprint_mismatch\"\necs = to_ecs(event, service=\"shop\", time=1798550000, level=logging.WARNING)\nassert ecs[\"event\"][\"reason\"] == \"fingerprint_mismatch\" and ecs[\"user\"] == {\"id\": \"42\"}\n\n# A sealed event keeps its line, and verify_audit_log() finds it there.\nfrom session_armor import AuditSealer, verify_audit_log\n\nkey = b\"k\" * 32  # SESSION_ARMOR_AUDIT_SIGNING_KEY, read from the secret manager\nsealed = to_ocsf(AuditSealer(key).seal(event), service=\"shop\", time=1798550000)\nassert verify_audit_log([json.dumps(sealed)], key).verified == 1\n"
           },
           "sudo_mode_view": {
             "summary": "Require a SessionArmor-verified session and a login within the last N seconds before a sensitive view runs (sudo mode).",

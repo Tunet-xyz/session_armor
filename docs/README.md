@@ -14,6 +14,7 @@ audit customization. These documents go further.
 | [Step-up authentication](step-up.md) | Recording which authentication methods a session has proven, requiring a method and its age for a sensitive action, and what the record does not establish |
 | [Sign-outs an identity provider orders](identity-provider.md) | Ending sessions when Keycloak, Okta, Auth0, Google or another provider says so: back-channel logout, security events (CAEP, RISC) and Global Token Revocation, with a recipe for checking their signatures |
 | [Impersonation](impersonation.md) | Support staff using a session in a user's place: a session that names the actor, ends after a set time, stays out of what a step-up guards, and returns to the actor's own |
+| [Audit events for a SIEM](siem.md) | Writing audit events as OCSF or ECS, what each event and field becomes, rules to start with, and how sealed events stay verifiable |
 | [Testing](testing.md) | Building real evidence in tests with `session_armor.testing` |
 | [AccessGate integration](access-gate-integration.md) | Passing session-assurance evidence to AccessGate, long requests, schema compatibility, and testing |
 | [MCP server](../mcp/README.md) | The local stdio server: settings review, reference tables, recipes, limits, and boundaries |

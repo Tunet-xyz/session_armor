@@ -54,6 +54,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that begins with `session-armor:`.
   SessionArmor does not decide who may impersonate whom. See
   `docs/impersonation.md`.
+- Audit events in the schemas a SIEM reads. `session_armor.siem.OCSFFormatter`
+  writes them as events of the Open Cybersecurity Schema Framework 1.10.0 and
+  `ECSFormatter` as documents of the Elastic Common Schema 9.5.0. Both are
+  `logging` formatters without dependencies; `to_ocsf()` and `to_ecs()`
+  translate stored lines. A field that the schema has no place for keeps its
+  name under `unmapped` or `session_armor`, and a line that cannot be read
+  becomes an event that says so. Sealed events verify in either form. See
+  `docs/siem.md`, which also has rules to start with.
 - Sign-outs an identity provider orders. `session_armor.identity_provider` has
   a receiver for each way a provider says that a user's session is over:
   `BackChannelLogout` (OpenID Connect; Keycloak, Auth0 and others),

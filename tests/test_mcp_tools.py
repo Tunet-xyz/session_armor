@@ -5,10 +5,12 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -388,7 +390,19 @@ def test_recipes_that_name_a_check_or_recipe_name_a_real_one() -> None:
         assert name in REFERENCE["recipes"], name
 
 
+@pytest.fixture
+def audit_logger_is_put_back() -> Iterator[None]:
+    """A recipe may configure the audit logger, which later tests listen to."""
+
+    audit = logging.getLogger("security.audit")
+    before = (list(audit.handlers), audit.level, audit.propagate)
+    yield
+    audit.handlers[:], level, audit.propagate = before
+    audit.setLevel(level)
+
+
 @pytest.mark.parametrize("name", list(REFERENCE["recipes"]))
+@pytest.mark.usefixtures("audit_logger_is_put_back")
 def test_every_recipe_runs_against_this_package(name: str) -> None:
     recipe = REFERENCE["recipes"][name]
     assert set(recipe) == {"summary", "requires", "code"}

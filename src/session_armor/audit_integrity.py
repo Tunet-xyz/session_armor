@@ -35,6 +35,7 @@ _MAX_SEQUENCE = 2**53 - 1
 # The marker is a word of its own: "MYAUDIT {" is some other line's text.
 _MARKER = r"(?<![0-9A-Za-z_])AUDIT(?:_DENIED)? "
 _MARKED_OBJECT_RE = re.compile(_MARKER + r"(?=\{)")
+_MARKED_LINE_RE = re.compile(r"\s*" + _MARKER + r"\{")
 _ENDS_WITH_MARKER_RE = re.compile(_MARKER + r"\Z")
 # What starts an audit event, whether or not the rest of it can be read: the
 # marker and the opening of a JSON object with a first name. A line of another
@@ -46,6 +47,8 @@ _OBJECT_RE = re.compile(r'\{\s*"')
 _SEAL_NAME_RES = tuple(re.compile(rf'"{name}\\*"\s*:') for name in sorted(SEAL_FIELDS))
 # A container's log can hold a JSON record whose text is another one.
 _MOST_WRAPPINGS = 4
+# In place of the event of a translation that no longer holds its line.
+_WITHOUT_ITS_LINE: dict[str, object] = {}
 
 
 def _seal_key(key: object) -> bytes:
@@ -203,10 +206,41 @@ def _events(text: str, wrappings: int = _MOST_WRAPPINGS) -> list[dict[str, objec
     return []
 
 
+def _field(record: dict[str, object], *path: str) -> object:
+    """A field, nested or with dots in its name, as a search returns it."""
+
+    value: object = record.get(".".join(path))
+    if value is None:
+        value = record
+        for name in path:
+            value = value.get(name) if isinstance(value, dict) else None
+    return value[0] if isinstance(value, list) and len(value) == 1 else value
+
+
+def _translation(record: dict[str, object]) -> tuple[bool, object]:
+    """Whether a record passes for an audit event that ``session_armor.siem``
+    translated, and the audit line it holds.
+
+    The formatters write any other text on the logger as a record too: an OCSF
+    Base Event or Application Error, and an ECS event of no category. Those
+    have no name of an audit event.
+    """
+
+    if _field(record, "metadata", "product", "name") == "SessionArmor":
+        name = _field(record, "metadata", "event_code")
+        plain = _field(record, "class_uid") in (0, 6008)
+        return name is not None or not plain, _field(record, "raw_data")
+    if _field(record, "event", "module") == "session_armor":
+        name, category = _field(record, "event", "action"), _field(record, "event", "category")
+        return name is not None or category is not None, _field(record, "event", "original")
+    return False, None
+
+
 def _events_in(record: dict[str, object], wrappings: int) -> list[dict[str, object] | None]:
     """The events in a JSON record: objects with a seal, and text that holds a line."""
 
     events: list[dict[str, object] | None] = []
+    translated = False
     waiting: list[object] = [record]
     while waiting:
         value = waiting.pop()
@@ -215,10 +249,24 @@ def _events_in(record: dict[str, object], wrappings: int) -> list[dict[str, obje
         elif isinstance(value, list):
             waiting.extend(value)
         elif isinstance(value, dict):
+            passes, line = _translation(value)
+            original = _events(line, wrappings) if isinstance(line, str) else []
+            translated = translated or passes
             if value.keys() >= SEAL_FIELDS:
                 events.append(value)
+            elif original:
+                # The fields around the line repeat what a client sent, such
+                # as its path, and that can look like an audit event. Only
+                # "message" is ours alone: a line there is a second event.
+                events.extend(original)
+                message = value.get("message")
+                if isinstance(message, str) and _MARKED_LINE_RE.match(message):
+                    events.extend(_events(message, wrappings))
             else:
                 waiting.extend(value.values())
+    if translated and not events:
+        # Nothing vouches for a translation whose line is gone.
+        return [_WITHOUT_ITS_LINE]
     return events
 
 
@@ -257,7 +305,8 @@ def parse_audit_line(line: str) -> dict[str, object] | None:
     different event.
     """
 
-    return _read(line)[1] if isinstance(line, str) else None
+    event = _read(line)[1] if isinstance(line, str) else None
+    return None if event is _WITHOUT_ITS_LINE else event
 
 
 @dataclass(frozen=True, slots=True)
@@ -269,7 +318,8 @@ class AuditLogReport:
     #: event cannot be read (cut short, a field named twice, or two different
     #: events in one line): altered or forged.
     invalid: tuple[int, ...]
-    #: Audit lines with no seal at all.
+    #: Audit lines with no seal at all, and OCSF or ECS events of
+    #: ``session_armor.siem`` that do not hold the line they were made from.
     unsigned: tuple[int, ...]
     #: ``(line, chain, expected seq, found seq)``: events missing before a line.
     gaps: tuple[tuple[int, str, int, int], ...]

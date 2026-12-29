@@ -124,6 +124,7 @@ the package and passes the recipes' settings through `review_settings`.
 | `impersonate_a_user` | A session used in a user's place: started, limited, kept out of step-up requirements, and returned to the actor |
 | `binding_that_fits_real_users` | A User-Agent binding that survives browser updates, and observing binding changes before enforcing |
 | `sealed_audit_log` | Sealed audit events and a verifier for altered, forged, replayed and missing ones |
+| `audit_events_for_a_siem` | Audit events written as OCSF or ECS by a logging formatter, still verifiable when sealed |
 | `access_gate_step_up` | AccessGate authorization with recent, bound session evidence |
 | `fastapi_sessions` | Session verification in FastAPI or Starlette: bind at login, verify every request, sudo mode |
 | `flask_sessions` | The same in Flask |
