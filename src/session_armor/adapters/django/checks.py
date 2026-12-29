@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import weakref
 from collections.abc import Callable
+from importlib import import_module
 
 from django.apps import apps
 from django.conf import settings
@@ -53,6 +54,7 @@ _AUTH_MIDDLEWARE = "django.contrib.auth.middleware.AuthenticationMiddleware"
 _SIGNED_COOKIES = "django.contrib.sessions.backends.signed_cookies"
 _DATABASE_REGISTRY_MODULE = "session_armor.adapters.django.registry.store"
 _DATABASE_REGISTRY = _DATABASE_REGISTRY_MODULE + ".DatabaseSessionRegistry"
+_ENGINES = "session_armor.adapters.django.backends"
 
 
 def _nist_aal() -> int | None:
@@ -106,6 +108,75 @@ def _reads_an_old_snapshot(registry: object) -> bool:
     except Exception:
         # A database that cannot be set up is Django's to report.
         return False
+
+
+def _session_key_warnings() -> list[CheckMessage]:
+    """Whether somebody who reads what the server stores finds session keys."""
+
+    from django.contrib.sessions.backends import cache, cached_db, db, file
+
+    from .backends._names import HashedNames
+    from .backends._rows import HashedRows
+
+    engine = getattr(settings, "SESSION_ENGINE", "django.contrib.sessions.backends.db")
+    try:
+        store = import_module(engine).SessionStore
+    except Exception:
+        # An engine that cannot be imported is Django's to report.
+        return []
+    messages: list[CheckMessage] = []
+    if not issubclass(store, HashedNames):
+        # In this order, because cached_db's engine extends db's.
+        for theirs, name in ((cached_db, "cached_db"), (db, "db"), (cache, "cache"), (file, "db")):
+            if issubclass(store, theirs.SessionStore):
+                messages.append(
+                    Warning(
+                        f"SESSION_ENGINE is {engine}, which stores each session under its key. "
+                        "The key is what the cookie holds, so whoever reads the session store, "
+                        "a backup of it or a log of its queries has the cookie of every session.",
+                        hint=f"Use {_ENGINES}.{name}, or extend it if the engine is your own: "
+                        "it stores a hash of the key and is otherwise the same. First read "
+                        "docs/session-keys.md: everybody is signed out once unless you let the "
+                        "sessions go on, and code that looks for keys in the store has to change.",
+                        id="session_armor.W027",
+                    )
+                )
+                break
+    elif apps.is_installed("allauth.usersessions"):
+        message = (
+            "allauth.usersessions keeps the key of every session in a table of its own, "
+            "where whoever reads the database still finds them."
+        )
+        hint = (
+            "Let users see and end their sessions with SESSION_ARMOR_REGISTRY, whose "
+            "records hold no key (docs/sessions.md), and remove the app."
+        )
+        if issubclass(store, HashedRows):
+            message += (
+                " Its command clear_usersessions looks for those keys in the session table, "
+                "which has none, and takes every session off its user's list."
+            )
+            hint += " Until then do not run clear_usersessions."
+        messages.append(Warning(message, hint=hint, id="session_armor.W029"))
+    if getattr(settings, "SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS", False) is True:
+        if issubclass(store, HashedRows):
+            message = (
+                "SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS is True: sessions that are still "
+                "stored under their key are accepted, and a log of the queries shows the "
+                "keys of all sessions."
+            )
+            hint = (
+                "Once every server uses this SESSION_ENGINE, run manage.py "
+                "hash_session_keys and remove the setting."
+            )
+        else:
+            message = (
+                "SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS is True and does nothing with "
+                f"SESSION_ENGINE = {engine!r}."
+            )
+            hint = f"It is for {_ENGINES}.db and .cached_db. Remove it."
+        messages.append(Warning(message, hint=hint, id="session_armor.W028"))
+    return messages
 
 
 def _nist_warnings(aal: int) -> list[CheckMessage]:
@@ -217,6 +288,7 @@ _BOOLEAN_SETTINGS = (
     ("SESSION_ARMOR_REQUIRE_BINDING", True),
     ("SESSION_ARMOR_REQUIRE_ESTABLISH", False),
     ("SESSION_ARMOR_NO_STORE", True),
+    ("SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS", False),
 )
 # HMAC-SHA256 keeps its full strength, including against a quantum search,
 # only with a key at least as long as its output.
@@ -677,5 +749,6 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
                 id="session_armor.W019",
             )
         )
+    messages.extend(_session_key_warnings())
     messages.extend(nist)
     return messages

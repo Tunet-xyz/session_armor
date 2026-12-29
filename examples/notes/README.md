@@ -83,6 +83,24 @@ Every line of a session has the same `sid`. Search the output for the one in
 this line, and you have the session's whole story: `session.established` when
 you signed in, each request since, and how it ended.
 
+The database does not have your cookie either. `SESSION_ENGINE` is
+[SessionArmor's](../../docs/session-keys.md), which stores each session under a
+hash of its key. Sign in again, look up that hash, and try it as a cookie:
+
+```bash
+python manage.py shell -c "
+from django.contrib.sessions.models import Session
+print(*Session.objects.values_list('session_key', flat=True))"
+curl -i -H 'Cookie: sessionid=PASTE_THE_HASH_HERE' http://127.0.0.1:8000/
+```
+
+The answer is the login page. The site never gives that hash to anybody, so
+whoever sends it has read the database, and the terminal shows an alarm:
+
+```text
+AUDIT_DENIED {"event":"session.store_leaked","ip_hash":"...","rid":"...","sid":"...","uid":"1"}
+```
+
 ## 3. How permissions are decided (3 minutes)
 
 Every rule is in [`notes/policies.py`](notes/policies.py):

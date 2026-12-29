@@ -19,6 +19,7 @@ HARDENED = {
     "MIDDLEWARE": MIDDLEWARE,
     "SECRET_KEY": "k" * 32,
     "SESSION_ARMOR_AUDIT_PEPPER": "p" * 32,
+    "SESSION_ENGINE": "session_armor.adapters.django.backends.db",
     "SESSION_COOKIE_SECURE": True,
     "SESSION_COOKIE_HTTPONLY": True,
     "SESSION_COOKIE_SAMESITE": "Lax",

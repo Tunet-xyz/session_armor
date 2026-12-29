@@ -70,9 +70,11 @@ pass a check. Keep `exempt_paths` short: an exempt path is not verified.
 is your framework's session cookie. SessionArmor issues no token.
 
 **7.2.3 (level 1): reference tokens are unique, random and at least 128 bits.**
-Also your framework: Django's session key, or your session store's. For
-reference, the identifier SessionArmor derives for audit and session records
-comes from a 256-bit random nonce, but it is not what the browser presents.
+Also your framework: Django's session key, or your session store's. With one of
+SessionArmor's [session engines](session-keys.md) the server stores a hash of
+that key and not the token itself (*1.3*). For reference, the identifier
+SessionArmor derives for audit and session records comes from a 256-bit random
+nonce, but it is not what the browser presents.
 
 **7.2.4 (level 1): a new token at authentication and re-authentication, and the
 old one ends.** With Django, `establish()` cycles the session key and replaces

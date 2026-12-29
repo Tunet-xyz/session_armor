@@ -25,6 +25,16 @@ class ExemptingMiddleware(SessionSecurityMiddleware):
     exempt_paths = ("/open/",)
 
 
+def reading_middleware(get_response):
+    """One that reads the session before SessionArmor's has its turn."""
+
+    def middleware(request):
+        request.session.get("theme")
+        return get_response(request)
+
+    return middleware
+
+
 class _Undo(Exception):
     pass
 

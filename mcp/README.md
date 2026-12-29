@@ -89,7 +89,8 @@ authentication and protects no session) and the warning `session_armor.W015`
 `"session_armor.adapters.django"` installed.
 
 - Send a placeholder of the same length in place of every key. Only lengths are
-  checked, and no setting value is ever returned.
+  checked, and no key is ever returned. A finding can name a value that it is
+  about, such as a timeout or the session engine.
 - Only `SESSION_ARMOR_*` settings, `MIDDLEWARE`, `SESSION_ENGINE`,
   `SESSION_COOKIE_SECURE`, `SESSION_COOKIE_HTTPONLY`, `SESSION_COOKIE_SAMESITE`,
   `SESSION_COOKIE_NAME`, `SESSION_COOKIE_PATH`, `SESSION_COOKIE_DOMAIN`,
@@ -98,9 +99,10 @@ authentication and protects no session) and the warning `session_armor.W015`
   catches a misspelled `SESSION_ARMOR_*` setting.
 - Settings left out take their defaults. Without `MIDDLEWARE` the order is not
   reviewed, and without `SECRET_KEY` its length is not; the result's `notes` say so.
-- Only middleware under `django.` and `session_armor.` is imported. Other
-  entries keep their position but are not inspected, so a subclass of your own
-  is not recognised: run `manage.py check` in the project for those.
+- Only middleware and session engines under `django.` and `session_armor.` are
+  imported. Other middleware entries keep their position but are not inspected,
+  so a subclass of your own is not recognised, and an engine of your own is not
+  reviewed: run `manage.py check --deploy` in the project for those.
 - The review uses a private, minimal Django configuration. The caller's project
   settings are never loaded.
 
@@ -114,6 +116,7 @@ the package and passes the recipes' settings through `review_settings`.
 | --- | --- |
 | `install_middleware` | The optional app, middleware order, and hardened cookies |
 | `bind_sessions_at_login` | `establish_on_login` and `SESSION_ARMOR_REQUIRE_ESTABLISH` |
+| `store_no_session_keys` | A session engine that stores hashes, so a leaked session table opens no session, and the code that has to change with it |
 | `revoke_sessions` | Sign-out-everywhere with `get_sessions_valid_after()` |
 | `compliance_gate` | A fail-closed `GateMiddleware` for trusted sessions |
 | `custom_binding_and_claims` | Custom continuity factors and critical claims |

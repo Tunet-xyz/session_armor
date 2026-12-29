@@ -6,6 +6,7 @@ Run them with ``python manage.py test``.
 from access_gate import Resource, Subject
 from access_gate.testing import PolicyCase, assert_policy_cases
 from django.contrib.auth.models import Group, User
+from django.contrib.sessions.models import Session
 from django.test import Client, TestCase
 
 from session_armor import ASSURANCE_CONTEXT_KEY
@@ -143,6 +144,19 @@ class ViewTests(TestCase):
         self.assertIn("fingerprint_mismatch", logs.output[0])
         # The session is gone on the server: the real browser must sign in again.
         self.assertRedirects(alice.get("/"), "/login/?next=/")
+
+    def test_what_the_database_has_of_a_session_opens_nothing(self) -> None:
+        alice = self.signed_in("alice")
+        stored = Session.objects.get()
+        self.assertNotEqual(stored.session_key, alice.cookies["sessionid"].value)
+
+        reader = Client(headers={"user-agent": "ExampleBrowser/1.0"})
+        reader.cookies["sessionid"] = stored.session_key
+        with self.assertLogs("security.audit", level="CRITICAL") as logs:
+            self.assertRedirects(reader.get("/"), "/login/?next=/")
+
+        self.assertIn("session.store_leaked", logs.output[0])
+        self.assertEqual(alice.get("/").status_code, 200)
 
     def test_a_session_that_no_sign_in_bound_is_refused(self) -> None:
         client = Client(headers={"user-agent": "ExampleBrowser/1.0"})

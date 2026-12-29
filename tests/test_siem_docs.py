@@ -161,7 +161,7 @@ def recorded() -> Iterator[tuple[str, dict, dict]]:
     """An example of all that can reach the logger, in both forms."""
 
     for name, event in EVENTS.items():
-        yield name, *both(event)
+        yield name, *both(event, logging.CRITICAL if name == "leaked" else logging.INFO)
     altered = {**EVENTS["stolen"], "reason": "state_integrity_failure"}
     yield "altered", *both(altered, logging.WARNING)
     yield "unauthenticated", *both({**EVENTS["refused"], "status": 401})
@@ -178,6 +178,7 @@ def recorded() -> Iterator[tuple[str, dict, dict]]:
 
 def test_each_rule_finds_what_it_says_and_nothing_else() -> None:
     expected = [
+        {"leaked"},
         {"stolen"},
         {"altered"},
         {"not let in"},

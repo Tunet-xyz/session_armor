@@ -34,8 +34,9 @@ DJANGO_REVIEW_SETTINGS = frozenset(
         "USE_X_FORWARDED_HOST",
     }
 )
-# Only these packages' middleware is imported while reviewing: a dotted path
-# from a request must never import arbitrary installed code.
+# Only these packages' middleware and session engines are imported while
+# reviewing: a dotted path from a request must never import arbitrary installed
+# code.
 REVIEW_IMPORT_PREFIXES = ("django.", "session_armor.")
 ASSUMED_MIDDLEWARE = (
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -385,6 +386,13 @@ def _review_result(contract: Mapping[str, Any], arguments: dict[str, Any]) -> di
         else:
             values["MIDDLEWARE"] = list(ASSUMED_MIDDLEWARE)
             notes.append("MIDDLEWARE was not given, so middleware order was not reviewed.")
+        engine = values.get("SESSION_ENGINE", "django.")
+        if not isinstance(engine, str) or not engine.startswith(REVIEW_IMPORT_PREFIXES):
+            values["SESSION_ENGINE"] = ""
+            notes.append(
+                "SESSION_ENGINE is outside django.* and session_armor.*, so it was not "
+                "imported: whether it stores session keys was not reviewed."
+            )
         if values.get("SESSION_ARMOR_REGISTRY") in _IN_MEMORY_REGISTRIES:
             # SessionArmor's own class: nothing of the caller's is imported.
             from ..registry import InMemorySessionRegistry
@@ -443,7 +451,7 @@ def _review_result(contract: Mapping[str, Any], arguments: dict[str, Any]) -> di
     text = (
         f"Reviewed {len(given)} setting(s): {errors} error(s), "
         f"{len(findings) - errors} warning(s). Errors break or bypass SessionArmor; "
-        "warnings are deployment advice. Setting values are never returned."
+        "warnings are deployment advice. Keys are never returned."
     )
     return {
         "content": [{"type": "text", "text": text}],

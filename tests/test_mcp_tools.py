@@ -34,6 +34,7 @@ ARMOR = "session_armor.adapters.django.SessionSecurityMiddleware"
 HARDENED = {
     "MIDDLEWARE": [SESSIONS, AUTH, ARMOR],
     "SECRET_KEY": "k" * 32,
+    "SESSION_ENGINE": "session_armor.adapters.django.backends.db",
     "SESSION_COOKIE_SECURE": True,
     "SESSION_ARMOR_REQUIRE_ESTABLISH": True,
 }
@@ -58,7 +59,7 @@ def test_a_hardened_configuration_has_no_findings() -> None:
         "notes": [],
         "errors": [],
     }
-    assert "Reviewed 4 setting(s): 0 error(s), 0 warning(s)." in result["content"][0]["text"]
+    assert "Reviewed 5 setting(s): 0 error(s), 0 warning(s)." in result["content"][0]["text"]
 
 
 def test_the_review_runs_the_real_system_checks() -> None:
@@ -79,8 +80,9 @@ def test_the_review_runs_the_real_system_checks() -> None:
         "session_armor.W013",
         "session_armor.W013",
         "session_armor.W015",
+        "session_armor.W027",
     ]
-    assert (content["errorCount"], content["warningCount"]) == (2, 4)
+    assert (content["errorCount"], content["warningCount"]) == (2, 5)
     first = content["findings"][0]
     assert first["level"] == "error"
     assert first["message"] == (
@@ -88,7 +90,7 @@ def test_the_review_runs_the_real_system_checks() -> None:
     )
     assert first["hint"]
     assert content["findings"][2]["level"] == "warning"
-    assert "2 error(s), 4 warning(s)" in result["content"][0]["text"]
+    assert "2 error(s), 5 warning(s)" in result["content"][0]["text"]
 
 
 def test_deployment_advice_is_included() -> None:
@@ -106,7 +108,7 @@ def test_settings_of_the_running_process_do_not_leak_into_a_review() -> None:
 
     result = review({"SESSION_ARMOR_REQUIRE_ESTABLISH": True, "SESSION_COOKIE_SECURE": True})
 
-    assert finding_ids(result) == []
+    assert finding_ids(result) == ["session_armor.W027"]
     assert result["structuredContent"]["notes"] == [
         "MIDDLEWARE was not given, so middleware order was not reviewed.",
         "SECRET_KEY was not given, so its length was not reviewed. Never send a "
@@ -119,7 +121,11 @@ def test_settings_of_the_running_process_do_not_leak_into_a_review() -> None:
 
 
 def test_an_empty_review_reports_the_defaults() -> None:
-    assert finding_ids(review({})) == ["session_armor.W010", "session_armor.W015"]
+    assert finding_ids(review({})) == [
+        "session_armor.W010",
+        "session_armor.W015",
+        "session_armor.W027",
+    ]
 
 
 def test_a_dedicated_state_key_is_reviewed_without_a_secret_key() -> None:
@@ -132,7 +138,7 @@ def test_a_dedicated_state_key_is_reviewed_without_a_secret_key() -> None:
         assert len(result["structuredContent"]["notes"]) == 1
 
 
-def test_setting_values_are_never_returned() -> None:
+def test_keys_are_never_returned() -> None:
     secret = "do-not-echo-" + "z" * 24
     result = review({**HARDENED, "SECRET_KEY": secret, "SESSION_ARMOR_AUDIT_PEPPER": "p" * 5})
 
@@ -172,6 +178,50 @@ def test_only_django_and_session_armor_middleware_is_imported(
     (note,) = result["structuredContent"]["notes"]
     assert note.startswith("3 MIDDLEWARE entries outside django.* and session_armor.* were not")
     assert "antigravity" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [
+        "antigravity",
+        "shop.sessions",
+        "session_armored.db",
+        "djangoo.db",
+        ".backends.db",
+        "",
+        None,
+        5,
+    ],
+)
+def test_an_engine_named_in_a_review_is_never_imported(
+    monkeypatch: pytest.MonkeyPatch, engine: object
+) -> None:
+    imported: list[object] = []
+    monkeypatch.setattr(armor_checks, "import_module", imported.append)
+
+    result = review({**HARDENED, "SESSION_ENGINE": engine})
+
+    assert finding_ids(result) == []
+    assert imported == [""] and "antigravity" not in sys.modules
+    (note,) = result["structuredContent"]["notes"]
+    assert note.startswith("SESSION_ENGINE is outside django.* and session_armor.*, so it was not")
+
+
+@pytest.mark.parametrize(
+    ("engine", "expected"),
+    [
+        ("django.contrib.sessions.backends.cached_db", ["session_armor.W027"]),
+        ("session_armor.adapters.django.backends.cached_db", []),
+        # Imported, and no engine: Django says so at the first request.
+        ("django.conf", []),
+        ("session_armor.mcp.no_such_module", []),
+    ],
+)
+def test_an_engine_of_these_packages_is_reviewed(engine: str, expected: list[str]) -> None:
+    result = review({**HARDENED, "SESSION_ENGINE": engine})
+
+    assert finding_ids(result) == expected
+    assert result["structuredContent"]["notes"] == []
 
 
 def test_positions_of_skipped_middleware_are_kept() -> None:
@@ -281,7 +331,12 @@ def test_the_review_works_in_a_fresh_server_process_without_a_django_project() -
     assert [reply["id"] for reply in replies] == [1, 2]
     for reply in replies:
         ids = [finding["id"] for finding in reply["result"]["structuredContent"]["findings"]]
-        assert ids == ["session_armor.E003", "session_armor.W010", "session_armor.W015"]
+        assert ids == [
+            "session_armor.E003",
+            "session_armor.W010",
+            "session_armor.W015",
+            "session_armor.W027",
+        ]
 
 
 def reference(topic: object, name: object = None) -> dict[str, Any]:

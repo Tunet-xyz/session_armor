@@ -435,6 +435,11 @@ class SessionSecurityMiddleware:
         journal = _Journal()
         base = getattr(request, "_request", request)
         setattr(base, _JOURNAL, journal)
+        store = getattr(request, "session", None)
+        leaked = getattr(store, "presented_name", None)
+        if store is not None and leaked is not None:
+            # It opens no session: the request goes on with an empty one.
+            store.presented_name = None
         unsaved = True
         try:
             response = self._serve(request)
@@ -442,6 +447,8 @@ class SessionSecurityMiddleware:
         finally:
             self._settle(request, journal, unsaved=unsaved)
             setattr(base, _JOURNAL, None)
+            if leaked is not None:
+                self._report_leak(request, store, leaked)
         return response
 
     def _serve(self, request) -> HttpResponseBase:
@@ -2682,6 +2689,48 @@ class SessionSecurityMiddleware:
             request=request,
             level=logging.INFO if timeout else logging.WARNING,
             denied=not timeout,
+        )
+
+    def _report_leak(self, request, store, name: str) -> None:
+        """Say so when the browser sent what a session is stored under.
+
+        The engines in ``backends`` store a session under a hash of its key.
+        The hash lets nobody in. Whoever has one that is in the store has read
+        it: in the store, in a backup of it or in a log of its queries. (Or it
+        is of their own key, and they know how it is made.)
+        """
+
+        try:
+            data = store.stored_under(name)
+        except Exception:
+            logger.warning("SessionArmor could not look up a stored session name", exc_info=True)
+            return
+        if data is None:
+            return
+
+        def entry() -> Mapping[str, object]:
+            from django.contrib.auth import SESSION_KEY, get_user_model
+
+            event: dict[str, object] = {"event": "session.store_leaked", "uid": None, "sid": None}
+            event["ip_hash"] = self._address(request)
+            user = get_user_model()._default_manager.filter(pk=data.get(SESSION_KEY)).first()
+            if user is None:
+                return event
+            subject, nonce = self.get_subject_identifier(user), data.get("_sa_nonce")
+            event["uid"] = sanitize_for_log(subject, max_length=500) or None
+            if isinstance(nonce, str):
+                # An impersonated session is named as one of its actor's.
+                grant = _impersonation.stored(data)
+                owner = grant.actor if isinstance(grant, _impersonation.Grant) else subject
+                event["sid"] = short_identifier(self._name(nonce, owner))
+            return event
+
+        self._audit(
+            entry,
+            "a leaked session store",
+            request=request,
+            level=logging.CRITICAL,
+            denied=True,
         )
 
     def _audit_binding_change(

@@ -8,12 +8,13 @@ import logging
 import random
 import time
 from collections.abc import Callable, Iterator
+from importlib import import_module
 
 import pytest
 from django.contrib.auth import get_user_model, logout
 from django.contrib.auth.models import AnonymousUser
 from django.contrib.auth.signals import user_logged_in, user_logged_out
-from django.db import connections
+from django.db import connection, connections
 from django.http import HttpResponse
 from django.test import Client, RequestFactory, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -738,16 +739,18 @@ def test_on_an_exempt_path_only_the_receivers_tell(people, registry, audit, rece
         assert audit() == [] and len(registry.records(people["alice"])) == 1
 
 
-def test_an_exempt_path_does_not_read_the_session() -> None:
+@pytest.mark.parametrize("engine", ["django.contrib.sessions", "session_armor.adapters.django"])
+def test_an_exempt_path_does_not_read_the_session(engine: str) -> None:
     """Reading it would add ``Vary: Cookie``, and a cache could no longer share
     the answer. The request audit asks who made the request, and so reads it."""
 
     class Request:
         path_info = path = "/open/me/"
+        session = import_module(f"{engine}.backends.db").SessionStore("k" * 32)
         reads: list[str] = []
 
         def __getattr__(self, name: str) -> object:
-            if name in ("session", "user"):
+            if name == "user":
                 self.reads.append(name)
             raise AttributeError(name)
 
@@ -755,8 +758,12 @@ def test_an_exempt_path_does_not_read_the_session() -> None:
 
     request = Request()
 
-    assert ExemptingMiddleware(lambda _request: HttpResponse("ok"))(request).status_code == 200
-    assert request.reads == []
+    with CaptureQueriesContext(connection) as queries:
+        response = ExemptingMiddleware(lambda _request: HttpResponse("ok"))(request)
+
+    assert response.status_code == 200
+    assert request.reads == [] and not request.session.accessed
+    assert len(queries) == 0
 
 
 def test_a_session_established_outside_the_middleware_is_audited_at_once(

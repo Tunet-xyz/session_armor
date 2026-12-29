@@ -53,7 +53,13 @@ NEEDS_ONE = {
     "network_endpoint": {"uid", "svc_name"},
     "url": {"path"},
 }
-SECURITY_CONTROL = {"action_id": int, "action": str, "disposition_id": int, "disposition": str}
+SECURITY_CONTROL = {
+    "action_id": int,
+    "action": str,
+    "disposition_id": int,
+    "disposition": str,
+    "is_alert": bool,
+}
 COMMON = {
     "time!": int,
     "message": str,
@@ -299,6 +305,7 @@ ECS_TYPES = {
         "user",
     },
     "authentication": {"start", "end", "info"},
+    "intrusion_detection": {"allowed", "denied", "info"},
     "session": {"start", "end", "info"},
     "web": {"access", "error", "info"},
 }

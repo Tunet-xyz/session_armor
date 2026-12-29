@@ -138,6 +138,7 @@ logger keeps its text and its traceback.
 | `session.terminated` | `Authentication: Logoff` | `session`, `end` |
 | `session.ended` | `Authentication: Logoff` | `session`, `end` |
 | `session.binding_changed` | `Authentication: Binding Changed` | `session`, `info` |
+| `session.store_leaked` | `Authentication: Logon` | `intrusion_detection`, `denied` |
 | `session.authentication_recorded` | `Authentication: Authentication Recorded` | `authentication`, `info` |
 | `session.impersonation_started` | `Authentication: Account Switch` | `session`, `start` |
 | `session.impersonation_ended` | `Authentication: Logoff` | `session`, `end` |
@@ -146,9 +147,11 @@ logger keeps its text and its traceback.
 | `request.completed` | `HTTP Activity`, by its method | `web`, `access` |
 | `request.failed` | `HTTP Activity`, by its method | `web`, `error` |
 
-`request.*` events come from Django's `AuditMiddleware`; every adapter writes the
-`session.*` ones. A `session.established` with `first_use` is in the category
-`session` alone: a request bound the session, and nobody signed in with it.
+`request.*` events come from Django's `AuditMiddleware`, and
+`session.store_leaked` from [its session engines](session-keys.md); every adapter
+writes the other `session.*` ones. A `session.established` with `first_use` is in
+the category `session` alone: a request bound the session, and nobody signed in
+with it.
 
 An event that your own code writes to the logger becomes a `Base Event` with
 its fields under `unmapped`, or an ECS event with its fields under
@@ -156,9 +159,14 @@ its fields under `unmapped`, or an ECS event with its fields under
 
 What SessionArmor did about it is in OCSF's `disposition`: `Access Revoked` for
 a session it ended for any reason but a timeout, `Blocked` for a sign-in that
-got no session and for an impersonation that failed, `Detected` for a binding
-change that is only observed, and `Unauthorized` for a request answered with
-401 or 403.
+got no session, for an impersonation that failed and for a request that came
+with a leaked name in place of a session key, `Detected` for a binding change
+that is only observed, and `Unauthorized` for a request answered with 401 or
+403.
+
+One event is marked as an alert, because no mistake of a user, a browser or a
+network causes it: `session.store_leaked` has `is_alert` in OCSF, and its
+`event.kind` is `alert` in ECS.
 
 ## Where the fields go
 
@@ -206,16 +214,21 @@ as Kibana takes it.
 
 | What it tells you | OCSF | ECS |
 | --- | --- | --- |
+| Someone has read your session store and tried to use what they found | `metadata.event_code = "session.store_leaked"` | `event.action : "session.store_leaked"` |
 | A session cookie was used by another client, as a stolen one would be | `status_detail = "fingerprint_mismatch"` | `event.reason : "fingerprint_mismatch"` |
 | Someone altered a session's state, or two of your servers have different keys | `status_detail = "state_integrity_failure"` | `event.reason : "state_integrity_failure"` |
 | A sign-in got no session: the user has as many as they may have, or the identity provider had already ended the sign-in | `metadata.event_code = "session.refused"` | `event.action : "session.refused"` |
 | Someone began to use a user's account in their place | `metadata.event_code = "session.impersonation_started"` | `event.action : "session.impersonation_started"` |
 | A signed-in user asked for something they may not have. Count it by user | `class_uid = 4002 and disposition_id = 26` | `event.category : "web" and http.response.status_code : (401 or 403)` |
-| An audit event could not be recorded | `class_uid = 6008 and severity_id = 4` | `event.module : "session_armor" and log.level : "critical"` |
+| An audit event could not be recorded | `class_uid = 6008 and severity_id = 4` | `event.module : "session_armor" and event.kind : "event" and log.level : "critical"` |
 | An audit line could not be read | `class_uid = 6008 and activity_id = 2` | `event.module : "session_armor" and event.kind : "pipeline_error"` |
 
 One `fingerprint_mismatch` is about one session. Many within minutes are more
 likely a browser update or a changed proxy: `factors` names what changed.
+
+`session.store_leaked` comes only from [the engines that store session keys as
+hashes](session-keys.md#when-somebody-has-read-the-store), whose guide says what to
+do about one.
 
 ## Sealed events
 

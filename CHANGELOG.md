@@ -80,13 +80,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which brings the sessions back. In Django a sign-in is written when the view
   has answered: one that was established twice is one event, and one whose view
   failed is none. See "Audit events" in `docs/sessions.md`.
+- Django session engines that do not store session keys.
+  `session_armor.adapters.django.backends.db`, `.cached_db` and `.cache` are
+  Django's engines of the same name, except that they store a session under a
+  hash of its key. The key is what the cookie holds, so with Django's own
+  engines whoever reads the session table, a backup of it or a log of its
+  queries has the cookie of everybody who is signed in. There is nothing to
+  migrate. Everybody signs in again once; or the sessions go on, with
+  `SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS = True` until
+  `manage.py hash_session_keys` has converted them. Code that looks for session
+  keys in the table has to change: it has `stored_name(key)`, and
+  `SessionStore(row.session_key)` raises `SuspiciousSession` instead of passing
+  for an empty session. When somebody sends a hash that is in the store as a
+  cookie, they have read the store, and `session.store_leaked` is audited at
+  `CRITICAL`. See `docs/session-keys.md`.
+- `manage.py check --deploy` warns about an engine that stores session keys,
+  Django's default one included (`session_armor.W027`), about a change to
+  another that is not finished (`W028`), and about `allauth.usersessions` next
+  to an engine that stores none, because that app has a table with every key
+  (`W029`). A pipeline that runs the command with `--fail-level WARNING` stops
+  at W027 until you change the engine or silence the check.
 - A session that a view drops without signing it out, because it clears the
   session or signs somebody else in, ends when the request is answered: its
   registry record is removed, so a copy of its cookie is refused, and the audit
   log says so. In every adapter; a path in `exempt_paths` is left alone.
-- MCP reference recipe `follow_a_session`, which reads one session's story out of
-  the audit log, workflow `investigate_a_session`, and the `sessionEvents` entry
-  of the public API resource.
+- MCP reference recipes `follow_a_session`, which reads one session's story out
+  of the audit log, and `store_no_session_keys`, workflows
+  `investigate_a_session` and `stop_storing_session_keys`, and the entries
+  `sessionEvents` and `sessionEngines` of the public API resource.
 - Sign-outs an identity provider orders. `session_armor.identity_provider` has
   a receiver for each way a provider says that a user's session is over:
   `BackChannelLogout` (OpenID Connect; Keycloak, Auth0 and others),

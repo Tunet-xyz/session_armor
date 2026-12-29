@@ -54,19 +54,19 @@
       "data": {
         "middleware": ["session_armor.adapters.django.SessionSecurityMiddleware", "session_armor.adapters.django.AuditMiddleware", "session_armor.adapters.django.GateMiddleware"],
         "valueObjects": ["SessionAssurance", "GateDecision", "GateOutcome", "AuditErrorMode", "AuditSealer", "AuditLogReport", "StepUpRequirement", "SessionGuard", "SessionArmorConfig", "SessionIdentity", "ClientContext", "SessionVerdict", "SessionRecord", "SessionRegistry", "InMemorySessionRegistry", "SessionLimitExceeded", "ProviderKeys", "ProviderSessionRegistry"],
-        "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY", "SESSION_ARMOR_BIND_IPV4_PREFIX", "SESSION_ARMOR_BIND_IPV6_PREFIX", "SESSION_ARMOR_REGISTRY", "SESSION_ARMOR_MAX_SESSIONS", "SESSION_ARMOR_SESSION_LIMIT_ACTION", "SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL", "SESSION_ARMOR_USER_AGENT_BINDING", "SESSION_ARMOR_BINDING_ENFORCEMENT", "SESSION_ARMOR_CLIENT_IP_HEADER", "SESSION_ARMOR_PROXY_SECRET_HEADER", "SESSION_ARMOR_PROXY_SECRETS", "SESSION_ARMOR_NIST_AAL", "SESSION_ARMOR_IMPERSONATION_LIFETIME", "SESSION_ARMOR_CLEAR_SITE_DATA"],
+        "settings": ["SESSION_ARMOR_ABSOLUTE_TIMEOUT", "SESSION_ARMOR_IDLE_TIMEOUT", "SESSION_ARMOR_BIND_IP", "SESSION_ARMOR_BIND_USER_AGENT", "SESSION_ARMOR_DETECT_CLAIM_DRIFT", "SESSION_ARMOR_REQUIRE_BINDING", "SESSION_ARMOR_REQUIRE_ESTABLISH", "SESSION_ARMOR_CLOCK_SKEW", "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", "SESSION_ARMOR_NO_STORE", "SESSION_ARMOR_TRUSTED_PROXY_DEPTH", "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", "SESSION_ARMOR_STATE_KEY", "SESSION_ARMOR_STATE_KEY_FALLBACKS", "SESSION_ARMOR_AUDIT_PEPPER", "SESSION_ARMOR_AUDIT_SIGNING_KEY", "SESSION_ARMOR_BIND_IPV4_PREFIX", "SESSION_ARMOR_BIND_IPV6_PREFIX", "SESSION_ARMOR_REGISTRY", "SESSION_ARMOR_MAX_SESSIONS", "SESSION_ARMOR_SESSION_LIMIT_ACTION", "SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL", "SESSION_ARMOR_USER_AGENT_BINDING", "SESSION_ARMOR_BINDING_ENFORCEMENT", "SESSION_ARMOR_CLIENT_IP_HEADER", "SESSION_ARMOR_PROXY_SECRET_HEADER", "SESSION_ARMOR_PROXY_SECRETS", "SESSION_ARMOR_NIST_AAL", "SESSION_ARMOR_IMPERSONATION_LIFETIME", "SESSION_ARMOR_CLEAR_SITE_DATA", "SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS"],
         "extensionPoints": ["exempt_paths", "get_fingerprint_factors(request)", "binding_digests(request)", "get_critical_claims(user)", "rebaseline_claims(request, user=None, *, refresh_assurance=False)", "refresh_assurance(request, user=None)", "establish(request, user=None)", "SessionSecurityMiddleware.establish_on_login (user_logged_in receiver)", "get_sessions_valid_after(user)", "get_login_url(request)", "SessionSecurityMiddleware.has_state(session)", "SessionSecurityMiddleware.discard_state(session)", "get_user_identity(request)", "AuditMiddleware.get_audit_path(request)", "GateMiddleware.check(request) -> GateDecision", "GateMiddleware.on_reject(request, decision)", "GateMiddleware.get_state_version(request)", "GateMiddleware.get_cached_decision(request)", "GateMiddleware.error_cache_ttl", "GateMiddleware.follow_session_exemptions"],
         "agentAccess": {
           "canUse": ["public README", "installed package imports", "user-provided settings snippets", "redacted audit examples"],
           "cannotUse": ["private source code", "production sessions", "raw personal data", "unapproved security policy changes"]
         },
-        "djangoApp": "session_armor.adapters.django (optional; registers the system checks)",
-        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.E007", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019", "session_armor.W020", "session_armor.W021", "session_armor.W022", "session_armor.W023", "session_armor.W024", "session_armor.W025", "session_armor.W026"],
+        "djangoApp": "session_armor.adapters.django (optional; registers the system checks and has the command hash_session_keys)",
+        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.E007", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019", "session_armor.W020", "session_armor.W021", "session_armor.W022", "session_armor.W023", "session_armor.W024", "session_armor.W025", "session_armor.W026", "session_armor.W027", "session_armor.W028", "session_armor.W029"],
         "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "impersonation_expired", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "session_ended", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"],
         "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"],
         "viewDecorators": ["session_armor.adapters.django.require_trusted_session"],
         "stepUpReasons": ["authentication_method_required", "binding_factor_required", "claims_binding_required", "impersonation_not_allowed", "recent_authentication_required", "recent_login_required", "trusted_session_required"],
-        "commands": ["python -m session_armor.verify_audit FILE... (plain-text or JSON logs; exit 0 verified, 1 findings, 2 not checked)"],
+        "commands": ["python -m session_armor.verify_audit FILE... (plain-text or JSON logs; exit 0 verified, 1 findings, 2 not checked)", "python manage.py hash_session_keys (needs the app session_armor.adapters.django; the last step of a change to one of the sessionEngines that keeps the sessions; safe to run again)"],
         "frameworkAdapters": {
           "django": "session_armor.adapters.django (SessionSecurityMiddleware, AuditMiddleware, GateMiddleware, require_trusted_session, signal_view)",
           "fastapi": "session_armor.adapters.starlette (SessionArmorMiddleware, establish_session, require_trusted_session, client_context, signal_endpoint); evidence at request.state.session_assurance",
@@ -149,10 +149,20 @@
           "session.refused": "a sign-in got no session (AUDIT_DENIED): reason session_limit or identity_provider, uid, ip_hash",
           "session.ended": "somebody ended it: reason signed_out, replaced (another sign-in took its place), ended_on_request, session_limit, credential_changed (then with credential, the name the application gave) or identity_provider (then with signal, the jti of the provider's message); uid, count, and sid, or sids when several ended at once; ip_hash when it ended in its own browser",
           "session.terminated": "SessionArmor refused it and ended it: reason is one of terminationReasons, uid, ip_hash, and sid when its state verified. A session ended from elsewhere is refused at its next request with session_ended",
+          "session.store_leaked": "Django, with one of the sessionEngines, at CRITICAL (AUDIT_DENIED): a request came with a hash from the session store in place of a session key, so somebody has read the session table, the cache, a backup or a query log. uid and sid are the user and the session it belongs to, ip_hash the pseudonym of who sent it. The request got no session and the user's goes on. Alert on it. The only other cause is a user who works out the hash of their own cookie and sends it: then ip_hash is that of the session's other events",
           "requests": "Django: these events also have rid, the identifier of the request, and the request.completed and request.failed events of AuditMiddleware have the sid. Recipe follow_a_session",
           "whenWritten": "Django writes a sign-in when the view has answered: a session established twice is one event, and one whose view failed (500 or above) is none. Sessions ended through the registry (limit, end_session, end_all_sessions, credential_changed, a provider's message, the admin) are written when the transaction has committed, and not when it is rolled back: in a TestCase, make the request inside captureOnCommitCallbacks(execute=True)",
           "dropped": "a session that a view drops without signing it out, by clearing it or by storing another user in it, ends when the request is answered: its record is removed and the event written. Not on an exempt path, where only forget_on_logout notices",
           "limits": "a session that nobody uses again has no end in the log: it is over after its idle timeout, and session.terminated is written only if its cookie comes back"
+        },
+        "sessionEngines": {
+          "what": "Django session engines that store a session under a hash of its key. Django's own store the key, which is what the session cookie holds, so whoever reads the table has the cookie of everybody who is signed in",
+          "engines": ["session_armor.adapters.django.backends.db", "session_armor.adapters.django.backends.cached_db", "session_armor.adapters.django.backends.cache"],
+          "stored_name": "session_armor.adapters.django.backends.stored_name(key) is what the table has: sha256$ and 32 characters. The same for everyone, with no secret, because nobody can guess a key of 32 random characters",
+          "change": "same table, no migration. Everybody signs in again once, or SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS = True and manage.py hash_session_keys let the sessions go on (db and cached_db). Going back to Django's engine signs everybody out",
+          "yourCode": "request.session.session_key is still the key. Session.objects.filter(session_key=key) finds nothing and does not say so: use stored_name(key). SessionStore(row.session_key) raises SuspiciousSession: read a row with row.get_decoded(), end its session with SessionStore().delete(row.session_key). Keep no key in a table or a log of your own",
+          "limits": "what is in a session is signed and not encrypted; somebody who can write to the table can store a copy of a session under the hash of a key of their own; a cookie stolen from a browser is still one",
+          "guide": "docs/session-keys.md; recipe store_no_session_keys"
         }
       }
     },
@@ -306,6 +316,12 @@
           "goal": "Find out from the audit log when a session began, what was done in it and why it ended, by its sid (recipe follow_a_session; the sessionEvents entry of public-apis; docs/sessions.md).",
           "modes": ["mcp-tools", "python-api"],
           "approval": "the user provides the log lines; they hold user identifiers and request paths"
+        },
+        {
+          "id": "stop_storing_session_keys",
+          "goal": "Change a Django site to a session engine that stores a hash of each session key, so that a leaked session table opens no session: choose the engine, find the project's code that uses session keys, and alert on session.store_leaked (recipe store_no_session_keys; docs/session-keys.md).",
+          "modes": ["mcp-tools", "python-api"],
+          "approval": "required: the user chooses between signing everybody out once, which is the only answer when a copy of the old table may have got out, and letting the sessions go on in three steps with the command between two deployments. Search the project and its packages for Session.objects, session_key and SessionStore( first: code that looks for a key in the table ends no session any more and does not say so"
         }
       ]
     },
@@ -343,13 +359,18 @@
         "recipes": {
           "install_middleware": {
             "summary": "Settings for a new installation: the optional app for system checks, middleware in the order that works, and hardened cookies.",
-            "requires": "SessionArmor[django]",
-            "code": "# settings.py\nINSTALLED_APPS = [\n    \"django.contrib.contenttypes\",\n    \"django.contrib.auth\",\n    \"django.contrib.sessions\",\n    # Optional: registers the session_armor.* system checks. No models or URLs.\n    \"session_armor.adapters.django\",\n]\n\nMIDDLEWARE = [\n    \"django.middleware.security.SecurityMiddleware\",\n    \"django.contrib.sessions.middleware.SessionMiddleware\",\n    \"django.contrib.auth.middleware.AuthenticationMiddleware\",\n    # After sessions and authentication, or it protects nothing.\n    \"session_armor.adapters.django.SessionSecurityMiddleware\",\n    \"session_armor.adapters.django.AuditMiddleware\",\n]\n\nSESSION_COOKIE_SECURE = True\nSESSION_COOKIE_HTTPONLY = True\nSESSION_COOKIE_SAMESITE = \"Lax\"\n\nSESSION_ARMOR_ABSOLUTE_TIMEOUT = 28_800  # 8 hours from sign-in\nSESSION_ARMOR_IDLE_TIMEOUT = 1_800  # 30 minutes without a request\n\n# Then run:  python manage.py check --deploy\n"
+            "requires": "SessionArmor[django]; SESSION_ENGINE needs 1.3 or later",
+            "code": "# settings.py\nINSTALLED_APPS = [\n    \"django.contrib.contenttypes\",\n    \"django.contrib.auth\",\n    \"django.contrib.sessions\",\n    # Optional: registers the session_armor.* system checks. No models or URLs.\n    \"session_armor.adapters.django\",\n]\n\nMIDDLEWARE = [\n    \"django.middleware.security.SecurityMiddleware\",\n    \"django.contrib.sessions.middleware.SessionMiddleware\",\n    \"django.contrib.auth.middleware.AuthenticationMiddleware\",\n    # After sessions and authentication, or it protects nothing.\n    \"session_armor.adapters.django.SessionSecurityMiddleware\",\n    \"session_armor.adapters.django.AuditMiddleware\",\n]\n\nSESSION_COOKIE_SECURE = True\nSESSION_COOKIE_HTTPONLY = True\nSESSION_COOKIE_SAMESITE = \"Lax\"\n# Django's session table, with a hash in place of what the cookie holds. On a site\n# that has users already, read recipe store_no_session_keys before you set it.\nSESSION_ENGINE = \"session_armor.adapters.django.backends.db\"\n\nSESSION_ARMOR_ABSOLUTE_TIMEOUT = 28_800  # 8 hours from sign-in\nSESSION_ARMOR_IDLE_TIMEOUT = 1_800  # 30 minutes without a request\n\n# Then run:  python manage.py check --deploy\n"
           },
           "bind_sessions_at_login": {
             "summary": "Bind every session to the client that signed in, then refuse sessions that were never bound.",
             "requires": "SessionArmor[django]",
             "code": "# accounts/apps.py\nfrom django.apps import AppConfig\nfrom django.contrib.auth.signals import user_logged_in\n\nfrom session_armor.adapters.django import SessionSecurityMiddleware\n\n\nclass AccountsConfig(AppConfig):\n    name = \"accounts\"\n\n    def ready(self) -> None:\n        # Every django.contrib.auth.login() now binds the new session.\n        # Use your subclass here if MIDDLEWARE lists one.\n        user_logged_in.connect(SessionSecurityMiddleware.establish_on_login)\n\n\n# settings.py, once the receiver is live in production:\nSESSION_ARMOR_REQUIRE_ESTABLISH = True\n# A session without SessionArmor state is then terminated with\n# session_not_established instead of being bound to its first presenter.\n"
+          },
+          "store_no_session_keys": {
+            "summary": "Change Django's session engine to one that stores a hash of each session key, so that a leaked session table, backup or query log opens no session.",
+            "requires": "SessionArmor[django] 1.3 or later",
+            "code": "# settings.py\n# Each of Django's engines has its counterpart: .db, .cached_db and .cache. They use\n# the same table and cache, so there is no migration.\nSESSION_ENGINE = \"session_armor.adapters.django.backends.db\"\n\n# With that alone everybody signs in again once, which is the safest: older copies\n# of the table have the keys of the sessions from before. To let those go on, set\n# this in the same deployment; when every server has it, run\n#     python manage.py hash_session_keys\n# (it comes with \"session_armor.adapters.django\" in INSTALLED_APPS), and then set it\n# back to False.\nSESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS = False\n\n\n# Code of your own that uses session keys. request.session.session_key is the key,\n# which only the browser has. The table has stored_name(key).\nfrom session_armor.adapters.django.backends import stored_name\n\nkey = \"abcdefghijklmnopqrstuvwxyz012345\"  # request.session.session_key\nassert stored_name(key) == \"sha256$mu53cjc6qkh43jh2kp6nli666w6xmvhg\"\n\n# Search the project for these. The first one fails without a word:\n#   Session.objects.filter(session_key=key)  finds nothing, and .delete() on it ends\n#                                            no session: use stored_name(key)\n#   SessionStore(row.session_key)            raises SuspiciousSession: see below\n#   a table or a log that keeps keys         keep stored_name(key) there\n\n\ndef end_sessions_of(user) -> None:\n    \"\"\"Go through the rows. A session registry does it better: recipe list_and_end_sessions.\"\"\"\n    from importlib import import_module\n\n    from django.conf import settings\n    from django.contrib.sessions.models import Session\n\n    store = import_module(settings.SESSION_ENGINE).SessionStore()\n    for row in Session.objects.all():\n        if row.get_decoded().get(\"_auth_user_id\") == str(user.pk):\n            store.delete(row.session_key)  # takes the hash as well as a key\n\n\n# Send the audit event session.store_leaked (CRITICAL) to somebody who acts on it:\n# a request came with a hash from the store for a cookie, so somebody has read the\n# store.\n"
           },
           "revoke_sessions": {
             "summary": "Sign a user out everywhere after a password change, a recovery or a lost device, on any session backend.",
@@ -548,6 +569,12 @@
             "type": "boolean",
             "effect": "Adds Cache-Control: private, no-store to responses of verified sessions unless the view set the header.",
             "guidance": "Leave on so shared caches and the back button do not keep signed-in pages."
+          },
+          "SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS": {
+            "default": false,
+            "type": "boolean",
+            "effect": "Only with SESSION_ENGINE = session_armor.adapters.django.backends.db or .cached_db: accepts sessions that Django's own engine stored under their key, so that nobody is signed out when the engine is changed. New sessions are stored under a hash either way.",
+            "guidance": "True only while you change the engine. When every server uses the new one, run manage.py hash_session_keys and remove it. Leave it False and let everybody sign in again if a copy of the session table may have got out (recipe store_no_session_keys)."
           },
           "SESSION_ARMOR_TRUSTED_PROXY_DEPTH": {
             "default": 0,
@@ -827,6 +854,21 @@
             "meaning": "SESSION_ARMOR_PROXY_SECRET_HEADER has a name Django's error reports do not hide: the debug page and error emails show request headers and replace only values whose header names hold API, TOKEN, KEY, SECRET, PASS or SIGNATURE (AUTH too, from Django 5.2 on).",
             "fix": "Use a header name that holds one of those words, such as X-Origin-Secret, or a DEFAULT_EXCEPTION_REPORTER_FILTER that hides the header; check the error tracker and access logs too."
           },
+          "session_armor.W027": {
+            "level": "warning (deploy)",
+            "meaning": "SESSION_ENGINE is one of Django's own engines, or extends one: it stores each session under its key, which is what the cookie holds, so whoever reads the session table, a backup of it or a log of its queries has the cookie of every session.",
+            "fix": "Use the engine of the same name in session_armor.adapters.django.backends (db, cached_db, cache; db for the file engine), or extend that. First decide about the sessions there are and look for code that uses session keys (recipe store_no_session_keys, docs/session-keys.md)."
+          },
+          "session_armor.W028": {
+            "level": "warning (deploy)",
+            "meaning": "SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS is True: sessions stored under their key are still accepted and queries still have keys in them; or it is True with an engine for which it does nothing.",
+            "fix": "Once every server uses the new SESSION_ENGINE, run manage.py hash_session_keys and remove the setting."
+          },
+          "session_armor.W029": {
+            "level": "warning (deploy)",
+            "meaning": "The session engine stores no keys, but allauth.usersessions has a table with the key of every session. With the db and cached_db engines its command clear_usersessions also takes live sessions for expired and removes them from their users' lists.",
+            "fix": "Let users see and end their sessions with SESSION_ARMOR_REGISTRY, whose records hold no key (recipe list_and_end_sessions), and remove the app. Until then do not run clear_usersessions."
+          },
           "session_armor.W026": {
             "level": "warning (deploy)",
             "meaning": "The database registry's MySQL or MariaDB uses REPEATABLE READ (isolation_level \"repeatable read\", or None with the server's default): inside a transaction, ending all of a user's sessions can miss one that began or was replaced since the transaction started.",
@@ -908,7 +950,7 @@
     {
       "name": "review_settings",
       "title": "Review Session Settings",
-      "description": "Return each finding, with its ID and fix, of SessionArmor's own Django system checks (the deployment ones included) run over settings you pass. Accepts SESSION_ARMOR_* settings, MIDDLEWARE, SESSION_ENGINE, the SESSION_COOKIE_* settings, SESSION_EXPIRE_AT_BROWSER_CLOSE, SECRET_KEY, SECRET_KEY_FALLBACKS, SECURE_PROXY_SSL_HEADER and USE_X_FORWARDED_HOST. Replace every key with a placeholder of the same length; values are never returned. Needs Django installed.",
+      "description": "Return each finding, with its ID and fix, of SessionArmor's own Django system checks (the deployment ones included) run over settings you pass. Accepts SESSION_ARMOR_* settings, MIDDLEWARE, SESSION_ENGINE, the SESSION_COOKIE_* settings, SESSION_EXPIRE_AT_BROWSER_CLOSE, SECRET_KEY, SECRET_KEY_FALLBACKS, SECURE_PROXY_SSL_HEADER and USE_X_FORWARDED_HOST. Replace every key with a placeholder of the same length; keys are never returned. Needs Django installed.",
       "executionMode": "local-read",
       "inputSchema": {
         "type": "object",

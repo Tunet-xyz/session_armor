@@ -54,6 +54,13 @@ user signed in, which requests were made in it, and when and why it ended,
 under one identifier. A stolen session's story is one search away, also in a
 SIEM; see [Audit events](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md#audit-events).
 
+A leaked database does not have to give the sessions away. Django stores each
+session under the very key that its cookie holds, so whoever reads the table, a
+backup or a query log has the cookie of everybody who is signed in.
+SessionArmor's session engines store a hash instead, need no migration, and raise
+an alarm when somebody tries such a hash as a cookie; see
+[Session keys that the server does not store](https://github.com/Tunet-xyz/session_armor/blob/main/docs/session-keys.md).
+
 New here? The [notes example](https://github.com/Tunet-xyz/session_armor/tree/main/examples/notes)
 is a small Django project that uses SessionArmor and AccessGate together, with a
 ten-minute walkthrough.
@@ -171,6 +178,12 @@ SESSION_ARMOR_REGISTRY = None         # a session registry: list and end session
 SESSION_ARMOR_MAX_SESSIONS = None     # sessions a user may have at once
 SESSION_ARMOR_SESSION_LIMIT_ACTION = "evict_oldest"  # or "refuse"
 SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL = 60
+
+# 1.3 or later (docs/session-keys.md). As Django's engine of the same name, with
+# a hash of the session key in the table; there are .cached_db and .cache too.
+SESSION_ENGINE = "session_armor.adapters.django.backends.db"  # not the default
+# True while you change to it: sessions stored under their key are accepted.
+SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS = False
 ```
 
 > **Note on audit IP hashing.** Audit logs pseudonymize the client IP with a
@@ -206,7 +219,8 @@ SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL = 60
 ## Checking your setup
 
 Add the adapter to `INSTALLED_APPS` to have Django review the setup. The app has
-no models, migrations, URLs or templates; it only registers system checks.
+no models, migrations, URLs or templates. It registers system checks and, new
+after 1.2, has the command `hash_session_keys`.
 
 ```python
 INSTALLED_APPS = [
@@ -250,6 +264,9 @@ arrives.
 | `session_armor.W020` | `SESSION_ARMOR_CLIENT_IP_HEADER`, or `X-Forwarded-For` with a proxy depth, is believed from public networks and no `SESSION_ARMOR_PROXY_SECRET_HEADER` is set |
 | `session_armor.W025` | `SESSION_ARMOR_PROXY_SECRET_HEADER` has a name that Django's error reports do not hide |
 | `session_armor.W026` | The database registry's MySQL or MariaDB uses `REPEATABLE READ`, under which ending all sessions inside a transaction can miss one |
+| `session_armor.W027` | `SESSION_ENGINE` stores each session under its key, so whoever reads the store has the cookie of every session ([Session keys](https://github.com/Tunet-xyz/session_armor/blob/main/docs/session-keys.md)) |
+| `session_armor.W028` | `SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS` is `True`: the change to an engine that stores no keys is not finished |
+| `session_armor.W029` | The engine stores no keys, but `allauth.usersessions` does |
 | `session_armor.E006` | `SESSION_ARMOR_REGISTRY` is the database registry, but its app is not in `INSTALLED_APPS` |
 | `session_armor.E007` | `SESSION_ARMOR_NIST_AAL` is not `1`, `2`, `3` or `None` |
 | `session_armor.W021` to `W024` | Only with `SESSION_ARMOR_NIST_AAL` set: a timeout over the level's limit, a session cookie without the `__Host-` prefix, a cookie that outlives the session, session data held in the cookie ([NIST SP 800-63B-4](https://github.com/Tunet-xyz/session_armor/blob/main/docs/nist-800-63b.md)) |
@@ -595,6 +612,10 @@ order, how each session begins and ends:
 | `session.refused` (*new after 1.2*) | A sign-in got no session: the session limit, or the identity provider had ended it |
 | `session.ended` (*new after 1.2*) | A sign-out, or another way in which somebody ended the session |
 | `session.terminated` | SessionArmor refused the session and ended it |
+
+With one of the engines that store no session keys there is also
+`session.store_leaked` (*new after 1.2*), at `CRITICAL`: somebody has read the
+session store and tried to use what they found.
 
 Each has the `uid` from `get_subject_identifier()`, the `sid`, and the keyed
 `ip_hash` that request events carry, never a path, User-Agent, or raw address.

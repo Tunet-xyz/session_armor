@@ -615,7 +615,10 @@ Recording an authentication method writes `session.authentication_recorded`;
 see [Step-up authentication](step-up.md#state-and-audit). A session used in a
 user's place lives on the record of the person using it and writes
 `session.impersonation_started` and `session.impersonation_ended`; see
-[Impersonation](impersonation.md#audit-events).
+[Impersonation](impersonation.md#audit-events). With an engine that stores
+[session keys only as hashes](session-keys.md#when-somebody-has-read-the-store),
+Django also writes `session.store_leaked` when somebody tries to use what they
+read in the session store.
 
 ## Network binding
 

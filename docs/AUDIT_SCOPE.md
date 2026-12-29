@@ -9,8 +9,8 @@ are not release evidence.
 - All code under `src/session_armor`: the assurance contracts, gate decisions,
   the framework-neutral session engine, the session registry and its Django
   database store, the receivers of identity providers' messages, the Django
-  session, gate, and audit middleware, the Starlette and Flask adapters, and
-  the MCP server.
+  session, gate, and audit middleware, the Django session engines that store
+  hashed keys, the Starlette and Flask adapters, and the MCP server.
 - The packaged MCP contract and the documented public extension hooks.
 - Build, dependency, and release configuration.
 
@@ -35,7 +35,8 @@ traversal, gate cache identity and version binding, audit reserved-field
 handling, the checks on an identity provider's message
 (`identity_provider.py`) and the order in which it and a sign-in are stored
 (`_provider_records.py`), how a session that a request dropped is noticed and
-ended (`_served.py`, and `_Journal` in the Django adapter), and the
-SessionArmor–AccessGate context bridge.
+ended (`_served.py`, and `_Journal` in the Django adapter), how a session
+engine tells a key from the hash it stores (`adapters/django/backends/_names.py`
+and `_rows.py`), and the SessionArmor–AccessGate context bridge.
 Record tool versions, and distinguish automated findings from manual design
 conclusions.

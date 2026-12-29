@@ -149,6 +149,13 @@ EVENTS: dict[str, dict[str, object]] = {
         "ip_hash": HASH,
         "factors": ["ip"],
     },
+    "leaked": {
+        "event": "session.store_leaked",
+        "uid": "42",
+        "sid": SID,
+        "ip_hash": HASH,
+        "rid": REQUEST["rid"],
+    },
     "methods": {
         "event": "session.authentication_recorded",
         "uid": "42",
@@ -227,7 +234,7 @@ def test_every_event_the_library_writes_has_its_place() -> None:
             text = path.read_text(encoding="utf-8")
             names.update(re.findall(r'"((?:session|request)\.[a-z_]+)"', text))
 
-    assert len(names) == 12
+    assert len(names) == 13
     assert names == set(module._OCSF_EVENTS) == set(module._ECS_EVENTS)
 
 
@@ -302,6 +309,7 @@ def test_random_events_are_valid_and_complete() -> None:
         ("nobody", "Authentication: Logoff", "Success", "Access Revoked"),
         ("ended", "Authentication: Logoff", "Success", None),
         ("binding", "Authentication: Binding Changed", None, "Detected"),
+        ("leaked", "Authentication: Logon", "Failure", "Blocked"),
         ("methods", "Authentication: Authentication Recorded", "Success", None),
         ("impersonation started", "Authentication: Account Switch", "Success", None),
         ("impersonation ended", "Authentication: Logoff", "Success", None),
@@ -337,6 +345,7 @@ def test_ocsf_says_what_happened(
         ("nobody", "session", "end", None),
         ("ended", "session", "end", None),
         ("binding", "session", "info", None),
+        ("leaked", "intrusion_detection", "denied", "failure"),
         ("methods", "authentication", "info", "success"),
         ("impersonation started", "session", "start", "success"),
         ("impersonation ended", "session", "end", None),
@@ -353,6 +362,14 @@ def test_ecs_says_what_happened(name: str, category: str, kind: str, outcome: st
     assert (event["category"], event["type"]) == (category.split(), [kind])
     assert event.get("outcome") == outcome
     assert event["action"] == EVENTS[name]["event"]
+
+
+@pytest.mark.parametrize("name", EVENTS)
+def test_only_what_no_mistake_causes_is_an_alert(name: str) -> None:
+    alert = name == "leaked"
+
+    assert ocsf(EVENTS[name]).get("is_alert") == (True if alert else None)
+    assert ecs(EVENTS[name])["event"]["kind"] == ("alert" if alert else "event")
 
 
 def test_a_whole_event_in_both_forms() -> None:
@@ -437,6 +454,8 @@ def test_a_sign_in_says_how_and_where_the_user_signed_in() -> None:
     first = EVENTS["bound on first use"]
     assert ocsf(first)["unmapped"] == {"first_use": True}
     assert ecs(first)["session_armor"]["first_use"] is True
+    # Of a request, a field with that name is the application's own.
+    assert ecs({**REQUEST, "first_use": True})["event"]["category"] == ["web"]
 
 
 @pytest.mark.parametrize("name", ["signed in", "signed out", "request"])

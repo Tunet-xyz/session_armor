@@ -58,7 +58,9 @@ LOGIN_REDIRECT_URL = "/"
 LOGOUT_REDIRECT_URL = "/login/"
 
 # Server-side sessions: terminating one deletes it for every copy of the cookie.
-SESSION_ENGINE = "django.contrib.sessions.backends.db"
+# As Django's own engine, but the table has a hash in place of what the cookie
+# holds: whoever reads the database cannot use anybody's session.
+SESSION_ENGINE = "session_armor.adapters.django.backends.db"
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"
 # True in production. False here because runserver speaks plain HTTP.

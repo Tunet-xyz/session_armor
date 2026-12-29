@@ -7,6 +7,7 @@ SessionArmor adds reviewable session-integrity, audit, and request-gate controls
 - Reuse of a session from a request context whose configured IP or User-Agent fingerprint has changed.
 - Sessions remaining usable beyond configured absolute or idle timeouts.
 - Sessions remaining usable after a password change or a reported compromise, when `get_sessions_valid_after()` is implemented, including signed-cookie sessions that cannot be deleted server-side.
+- Sessions being taken over by whoever reads the session table, a backup of it or a log of its queries, with one of the [session engines that store no keys](session-keys.md).
 - A session cookie being bound to the wrong client when it was never bound at login (`SESSION_ARMOR_REQUIRE_ESTABLISH`).
 - Selected authenticated claims changing without the session being re-established.
 - Missing or unsafe audit events for authenticated requests and for the beginning and end of sessions, including control-character log injection and reversible IPv4 pseudonyms.
@@ -30,6 +31,7 @@ SessionArmor assumes the application already uses:
 - IP binding can produce false positives on mobile networks, corporate egress pools, VPNs, and privacy relays. Override `get_fingerprint_factors()` or disable individual inputs when the deployment requires it. For IPv6 clients that change address inside their network, bind to the network (`SESSION_ARMOR_BIND_IPV6_PREFIX = 64`) before turning the binding off; see [network binding](sessions.md#network-binding).
 - A session registry puts its store on the path of every protected request, and a store that cannot be read refuses requests. A session limit is checked at sign-in and is not exact under simultaneous sign-ins. Ending a session takes effect when the store's write commits, and a failed removal at sign-out leaves a cookie-held session valid until it times out. A session needs the state key it was established under for as long as it lives, so removing a retired key early ends the sessions from before the rotation. See [session records](sessions.md).
 - A session here outlives the one at the identity provider unless the provider sends a message, it arrives, and you serve a receiver for it. Some providers send none. See [Sign-outs an identity provider orders](identity-provider.md).
+- With Django's own session engines the server stores what the cookie holds. The [engines that store a hash](session-keys.md) protect against a reader of the store, not against somebody who can write to it, and do not hide what is in a session.
 - The exact User-Agent changes at every browser update, which ends the session. `SESSION_ARMOR_USER_AGENT_BINDING = "stable"` binds to the header without its version numbers; see [User-Agent binding](sessions.md#user-agent-binding).
 - `SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"` is a measurement: a binding change is audited and the session is kept, so a copied cookie is not stopped by the binding, and evidence names no binding factors. See [Observing before you enforce](sessions.md#observing-before-you-enforce).
 - Trusting the wrong `X-Forwarded-For` hop can make the fingerprint attacker-controlled. Set the proxy depth from the actual deployment topology, not from a generic example.
@@ -71,6 +73,7 @@ guide.
 | IP binding | Enabled | Tune for mobile, VPN, and proxy behavior. |
 | Network binding | Exact address | Shorten `SESSION_ARMOR_BIND_IPV6_PREFIX` to 64 where IPv6 clients are signed out by address changes. Shorten the IPv4 prefix only with a reason: a /24 can be a whole office or carrier range. |
 | Session registry and limit | Off | Turn the registry on, with `SESSION_ARMOR_REQUIRE_ESTABLISH = True`, to list and end single sessions; it signs every user out once. Prefer `"evict_oldest"` to `"refuse"` for a limit. |
+| Session keys in the store | Stored by Django's own engine | Change `SESSION_ENGINE` to SessionArmor's engine of the same name, which stores a hash. Everybody signs in again once, unless you let the sessions go on; see [the guide](session-keys.md). |
 | Sign-outs an identity provider orders | Off | Where users sign in through a provider that sends them, record the sign-in and serve a receiver. Without one, the absolute timeout is how long a disabled account stays signed in. |
 | User-Agent binding | Enabled, exact header | Treat as a weak continuity signal, not identity proof. Set `SESSION_ARMOR_USER_AGENT_BINDING = "stable"` for browser users, or every browser update signs them out. |
 | Binding enforcement | Enforced | Use `"observe"` for a limited time to count changes by factor before enforcing on an existing population; `check --deploy` warns while it is on. |
@@ -84,10 +87,11 @@ guide.
 1. Add `"session_armor.adapters.django"` to `INSTALLED_APPS` and run `python manage.py check --deploy` in the release pipeline; resolve or deliberately silence each `session_armor.*` message.
 2. Verify middleware ordering after Django session and authentication middleware (the checks cover Django's own middleware, not a custom authentication middleware).
 3. Bind sessions at login (`establish()` or the `establish_on_login` receiver), then set `SESSION_ARMOR_REQUIRE_ESTABLISH = True`.
-4. Confirm proxy depth using requests observed through the production ingress path.
-5. Exercise fingerprint changes, idle/absolute expiry, claim drift, exempt paths, and custom rejection responses.
-6. Verify that audit output contains no secrets or unnecessary personal data from custom hooks.
-7. Test gate invalidation and revocation behavior, including long-lived sessions. With an identity provider, end a session there and see it end here.
-8. Roll out with observable rejection reasons (each `session.terminated` audit event names one) and a documented recovery path for false positives.
+4. Set `SESSION_ENGINE` to an engine that [stores no session keys](session-keys.md), and send its `session.store_leaked` event to somebody who acts on it.
+5. Confirm proxy depth using requests observed through the production ingress path.
+6. Exercise fingerprint changes, idle/absolute expiry, claim drift, exempt paths, and custom rejection responses.
+7. Verify that audit output contains no secrets or unnecessary personal data from custom hooks.
+8. Test gate invalidation and revocation behavior, including long-lived sessions. With an identity provider, end a session there and see it end here.
+9. Roll out with observable rejection reasons (each `session.terminated` audit event names one) and a documented recovery path for false positives.
 
 For vulnerability reporting and supported versions, see [`SECURITY.md`](../SECURITY.md).

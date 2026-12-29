@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import sys
+from importlib import import_module
+from types import ModuleType
+
 import pytest
 from django.apps import apps
+from django.conf import settings
+from django.contrib.sessions.backends.base import SessionBase
 from django.core import checks as django_checks
 from django.test import override_settings
 
@@ -20,11 +26,13 @@ AUTH = "django.contrib.auth.middleware.AuthenticationMiddleware"
 ARMOR = "session_armor.adapters.django.SessionSecurityMiddleware"
 GOOD = [SESSIONS, AUTH, ARMOR]
 LONG_KEY = "k" * 32
+ENGINES = "session_armor.adapters.django.backends"
 
 HARDENED = {
     "MIDDLEWARE": GOOD,
     "SECRET_KEY": LONG_KEY,
     "SESSION_ARMOR_AUDIT_PEPPER": "p" * 32,
+    "SESSION_ENGINE": f"{ENGINES}.db",
     "SESSION_COOKIE_SECURE": True,
     "SESSION_COOKIE_HTTPONLY": True,
     "SESSION_COOKIE_SAMESITE": "Lax",
@@ -139,6 +147,7 @@ def test_missing_middleware_is_reported(middleware) -> None:
         {"SESSION_ARMOR_REQUIRE_BINDING": "true"},
         {"SESSION_ARMOR_REQUIRE_ESTABLISH": 0},
         {"SESSION_ARMOR_NO_STORE": "on"},
+        {"SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS": "yes"},
         {"SESSION_ARMOR_LAST_ACTIVE_RESOLUTION": 1_800},
         {"SESSION_ARMOR_IDLE_TIMEOUT": 60, "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION": 61},
     ],
@@ -327,7 +336,110 @@ def test_the_defaults_of_a_new_project_get_actionable_advice() -> None:
     with override_settings(MIDDLEWARE=GOOD, SECRET_KEY=LONG_KEY):
         messages = armor_checks.check_deployment()
 
-    assert ids(messages) == ["session_armor.W010", "session_armor.W013", "session_armor.W015"]
+    assert ids(messages) == [
+        "session_armor.W010",
+        "session_armor.W013",
+        "session_armor.W015",
+        "session_armor.W027",
+    ]
+
+
+# --- whether the server stores session keys ----------------------------------------------------
+
+
+def engine_of_the_site(monkeypatch: pytest.MonkeyPatch, *bases: type) -> str:
+    """An engine that the site itself has, made from these."""
+
+    module = ModuleType("engine_of_the_site")
+    module.SessionStore = type("SessionStore", bases, {})  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module.__name__
+
+
+@pytest.mark.parametrize(
+    ("engine", "ours"),
+    [("db", "db"), ("cached_db", "cached_db"), ("cache", "cache"), ("file", "db")],
+)
+@pytest.mark.parametrize("extended", [False, True])
+def test_an_engine_that_stores_session_keys_is_reported_with_ours(
+    monkeypatch, engine: str, ours: str, extended: bool
+) -> None:
+    name = f"django.contrib.sessions.backends.{engine}"
+    if extended:
+        name = engine_of_the_site(monkeypatch, import_module(name).SessionStore)
+
+    with override_settings(**{**HARDENED, "SESSION_ENGINE": name}):
+        [message] = armor_checks.check_deployment()
+
+    assert (message.id, message.level) == ("session_armor.W027", django_checks.WARNING)
+    assert message.msg.startswith(f"SESSION_ENGINE is {name}, ")
+    assert message.hint.startswith(f"Use {ENGINES}.{ours}, or extend it ")
+    # What it advises is there, and the check is content with it.
+    assert deployment(SESSION_ENGINE=f"{ENGINES}.{ours}") == []
+
+
+def test_the_default_engine_is_djangos_and_stores_session_keys() -> None:
+    with override_settings(**HARDENED):
+        del settings.SESSION_ENGINE
+        assert ids(armor_checks.check_deployment()) == ["session_armor.W027"]
+
+
+def test_nothing_is_said_about_an_engine_that_is_none_of_these(monkeypatch) -> None:
+    ours = import_module(f"{ENGINES}.cached_db").SessionStore
+
+    assert deployment(SESSION_ENGINE=engine_of_the_site(monkeypatch, ours)) == []
+    # Whether that one stores keys is not known.
+    assert deployment(SESSION_ENGINE=engine_of_the_site(monkeypatch, SessionBase)) == []
+    # Django itself says that there is no such engine, at the first request.
+    for missing in ("no.such.engine", "session_armor", "", None):
+        assert deployment(SESSION_ENGINE=missing) == []
+
+
+@pytest.mark.parametrize(
+    ("engine", "says", "advises"),
+    [
+        (f"{ENGINES}.db", "are accepted", "run manage.py hash_session_keys and remove"),
+        (f"{ENGINES}.cached_db", "are accepted", "run manage.py hash_session_keys and remove"),
+        (f"{ENGINES}.cache", "does nothing with", "Remove it."),
+        ("django.contrib.sessions.backends.db", "does nothing with", "Remove it."),
+        ("django.contrib.sessions.backends.signed_cookies", "does nothing with", "Remove it."),
+    ],
+)
+def test_the_transition_to_our_engine_does_not_go_on_unnoticed(
+    engine: str, says: str, advises: str
+) -> None:
+    changed = {"SESSION_ENGINE": engine, "SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS": True}
+
+    with override_settings(**{**HARDENED, **changed}):
+        messages = armor_checks.check_deployment()
+
+    [message] = [found for found in messages if found.id == "session_armor.W028"]
+    assert message.level == django_checks.WARNING
+    assert says in message.msg and advises in message.hint
+    changed["SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS"] = False
+    assert "session_armor.W028" not in deployment(**changed)
+
+
+@pytest.mark.parametrize(
+    ("engine", "clears"),
+    [(f"{ENGINES}.db", True), (f"{ENGINES}.cached_db", True), (f"{ENGINES}.cache", False)],
+)
+def test_a_list_of_sessions_that_has_their_keys_is_reported(
+    monkeypatch, engine: str, clears: bool
+) -> None:
+    monkeypatch.setattr(
+        armor_checks.apps, "is_installed", lambda name: name == "allauth.usersessions"
+    )
+
+    with override_settings(**{**HARDENED, "SESSION_ENGINE": engine}):
+        [message] = armor_checks.check_deployment()
+
+    assert (message.id, message.level) == ("session_armor.W029", django_checks.WARNING)
+    assert ("clear_usersessions" in message.msg) == clears
+    assert ("clear_usersessions" in message.hint) == clears
+    # With an engine that stores the keys itself, that list is not what gives them away.
+    found = deployment(SESSION_ENGINE="django.contrib.sessions.backends.db")
+    assert found == ["session_armor.W027"]
 
 
 def test_the_checks_are_registered_with_django() -> None:

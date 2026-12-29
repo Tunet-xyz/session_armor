@@ -163,6 +163,7 @@ _ECS_EVENTS: dict[str, tuple[tuple[str, ...], str, str | None]] = {
     "session.terminated": (("session",), "end", None),
     "session.ended": (("session",), "end", None),
     "session.binding_changed": (("session",), "info", None),
+    "session.store_leaked": (("intrusion_detection",), "denied", "failure"),
     "session.provider_signal": (("session",), "info", None),
     "session.authentication_recorded": (("authentication",), "info", "success"),
     "session.impersonation_started": (("session",), "start", "success"),
@@ -171,6 +172,8 @@ _ECS_EVENTS: dict[str, tuple[tuple[str, ...], str, str | None]] = {
     "request.completed": (("web",), "access", None),
     "request.failed": (("web",), "error", None),
 }
+# Events that no mistake of a user, a browser or a network causes.
+_ALERTS = frozenset({"session.store_leaked"})
 
 
 def _text(value: object) -> str | None:
@@ -322,6 +325,9 @@ def _authentication(event: _Event, service: str) -> dict[str, object]:
             outcome, control = _FAILURE, _BLOCKED
     elif name == "session.binding_changed":
         activity, outcome, control = (99, "Binding Changed"), {}, _DETECTED
+    elif name == "session.store_leaked":
+        # Somebody tried to get in as this user, with what the store has.
+        activity, outcome, control = (1, "Logon"), _FAILURE, _BLOCKED
     elif name == "session.authentication_recorded":
         activity, more = (99, "Authentication Recorded"), _factors(event)
     expires_at = event.number("expires_at")
@@ -330,6 +336,7 @@ def _authentication(event: _Event, service: str) -> dict[str, object]:
         **outcome,
         "status_detail": detail,
         **control,
+        "is_alert": True if name in _ALERTS else None,
         "user": user,
         "actor": actor,
         "session": _without_nothing(
@@ -410,6 +417,7 @@ _OCSF_EVENTS = {
             "session.terminated",
             "session.ended",
             "session.binding_changed",
+            "session.store_leaked",
             "session.authentication_recorded",
             "session.impersonation_started",
             "session.impersonation_ended",
@@ -608,7 +616,7 @@ def _ecs_event(
     # its fields mean is not known here, so they keep their names.
     if native.name in _ECS_EVENTS:
         categories, kind, outcome = _ECS_EVENTS[native.name]
-        if native.left.get("first_use") is True:
+        if native.name == "session.established" and native.left.get("first_use") is True:
             # A request bound the session. Nobody signed in with it.
             categories = ("session",)
         about = {"category": list(categories), "type": [kind], "outcome": outcome}
@@ -624,7 +632,7 @@ def _ecs_event(
         {
             "event": _without_nothing(
                 {
-                    "kind": "event",
+                    "kind": "alert" if native.name in _ALERTS else "event",
                     "action": native.name,
                     **about,
                     "module": NAMESPACE,
