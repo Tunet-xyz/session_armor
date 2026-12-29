@@ -17,7 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import NamedTuple, cast
 
 from django.conf import settings
-from django.http.response import HttpResponseBase
+from django.http.response import HttpResponseBase, HttpResponseNotAllowed, JsonResponse
 from django.shortcuts import redirect
 from django.utils.functional import Promise
 from django.utils.module_loading import import_string
@@ -26,6 +26,18 @@ from ... import _connections
 from ... import authentication as _authentication
 from ... import binding as _binding
 from ... import impersonation as _impersonation
+from ..._activity import (
+    STATUS_METHODS,
+    Deadlines,
+    TimeLeft,
+    check_passive_paths,
+    check_status_path,
+    deadlines,
+    is_passive,
+    left_until,
+    opens_events,
+    page_status,
+)
 from ..._primitives import (
     _frame,
     _stored_timestamp,
@@ -438,11 +450,12 @@ class _Limits(NamedTuple):
     def times_out(self, assurance: SessionAssurance) -> float:
         """When a session that was just verified times out if nobody uses it before."""
 
-        established, active = assurance.established_at, assurance.last_activity_at
-        return min(
-            math.inf if established is None else established + self.absolute_timeout,
-            math.inf if active is None else active + self.idle_timeout,
-            assurance.impersonation_expires_at or math.inf,
+        ends = self.deadlines(assurance)
+        return math.inf if ends is None else min(ends)
+
+    def deadlines(self, assurance: SessionAssurance) -> Deadlines | None:
+        return deadlines(
+            assurance, idle_timeout=self.idle_timeout, absolute_timeout=self.absolute_timeout
         )
 
 
@@ -465,9 +478,30 @@ def _read_limits() -> _Limits:
     _binding_enforcement()
     _clear_site_data()
     _session_ledger()
+    _passive_paths()
     if limits.recheck_interval is not None:
         live_media_types()
     return limits
+
+
+def _passive_paths() -> tuple[str, ...]:
+    """The paths that a page asks by itself."""
+
+    name = "SESSION_ARMOR_PASSIVE_PATHS"
+    return check_passive_paths(getattr(settings, name, ()), name)
+
+
+def _status_path() -> str | None:
+    """Where a page asks how long its session still lasts."""
+
+    name = "SESSION_ARMOR_STATUS_PATH"
+    return check_status_path(getattr(settings, name, None), name)
+
+
+def _status(left: TimeLeft | None) -> HttpResponseBase:
+    """What a page is told that asks how long its session still lasts."""
+
+    return JsonResponse(page_status(left), headers={"Cache-Control": "private, no-store"})
 
 
 class SessionSecurityMiddleware:
@@ -512,7 +546,11 @@ class SessionSecurityMiddleware:
         # Before the session is loaded, so that nothing which ends it later is missed.
         since = _connections.calls()
         request.session_assurance = SessionAssurance.unverified("not_evaluated")
-        if self._is_exempt(request):
+        status_path = _status_path()
+        asks = status_path is not None and request.path_info == status_path
+        if asks and request.method not in STATUS_METHODS:
+            return HttpResponseNotAllowed(STATUS_METHODS)
+        if not asks and self._is_exempt(request):
             request.session_assurance = SessionAssurance.unverified("exempt_path")
             # Nothing is evaluated here, and the session is not read unless
             # an audit event asks who made the request, and in which session.
@@ -521,7 +559,7 @@ class SessionSecurityMiddleware:
             return self.get_response(request)
         if not is_authenticated(request):
             request.session_assurance = SessionAssurance.unverified("unauthenticated")
-            return self.get_response(request)
+            return _status(None) if asks else self.get_response(request)
         if not hasattr(request, "session"):
             raise SessionConfigurationError(
                 "SessionSecurityMiddleware must run after Django SessionMiddleware."
@@ -545,6 +583,10 @@ class SessionSecurityMiddleware:
                 raise SessionConfigurationError(
                     "last-active resolution must be smaller than the idle timeout."
                 )
+            # To ask at the status path is no activity, and to POST there is one.
+            passive = request.method != "POST" if asks else self.is_passive(request)
+            if not isinstance(passive, bool):
+                raise TypeError("is_passive() must return True or False.")
 
             require_establish = _boolean("SESSION_ARMOR_REQUIRE_ESTABLISH", False)
             if "_sa_version" not in request.session:
@@ -567,10 +609,11 @@ class SessionSecurityMiddleware:
                     clock_skew=limits.clock_skew,
                     notes=notes,
                     rebind=True,
+                    passive=passive,
                 )
             if violation is None:
                 previous = float(request.session["_sa_seen_at"])
-                if now - previous >= resolution:
+                if not passive and now - previous >= resolution:
                     request.session["_sa_seen_at"] = now
                     request.session["_sa_state_mac"] = self._state_mac(request)
                 evidence = self._assurance(request, now, notes)
@@ -593,13 +636,17 @@ class SessionSecurityMiddleware:
                     self.on_timeout(request, violation.removesuffix("_timeout"))
                 except Exception:
                     logger.exception("SessionArmor timeout hook failed")
-            return self._terminate(
+            answer = self._terminate(
                 request,
                 violation,
                 notes.get("changed") if violation == "fingerprint_mismatch" else None,
                 notes.get("impersonator"),
                 self._audited_name(request, notes),
             )
+            if asks:
+                answer = _status(None)
+                self._clear_site_data(answer)
+            return answer
         if notes.get("observed"):
             noted = notes.get("changed")
             changed: tuple[str, ...] = noted if isinstance(noted, tuple) else ()
@@ -608,6 +655,8 @@ class SessionSecurityMiddleware:
                 self.on_binding_change(request, changed)
             except Exception:
                 logger.exception("SessionArmor binding-change hook failed")
+        if asks:
+            return _status(left_until(limits.deadlines(evidence), now))
 
         # Application exceptions retain their normal Django behavior. Only the
         # security evaluation above is contained as a session violation.
@@ -1085,6 +1134,23 @@ class SessionSecurityMiddleware:
         from django.contrib.auth import SESSION_KEY, get_user
 
         return get_user(request) if SESSION_KEY in request.session else request.user
+
+    def is_passive(self, request) -> bool:
+        """Whether a page sent this request by itself, so that it is no activity
+        of the user: it asks for news every minute, or reconnects.
+
+        Such a request is verified, and refused, like any other. The session is
+        not marked as used, so that it times out although the page goes on
+        asking. These are the paths of ``SESSION_ARMOR_PASSIVE_PATHS`` and those
+        below them, and with ``SESSION_ARMOR_RECHECK_INTERVAL`` the requests of
+        an ``EventSource``, which come again whenever a stream is cut. Override
+        it to tell others, and return a bool.
+        """
+
+        return is_passive(request.path_info, _passive_paths()) or (
+            recheck_interval() is not None
+            and opens_events(request.method, request.META.get("HTTP_ACCEPT", ""))
+        )
 
     def get_login_url(self, request) -> str:
         return getattr(settings, "LOGIN_URL", "/")
@@ -2453,6 +2519,7 @@ class SessionSecurityMiddleware:
         user=None,
         rebind: bool = False,
         passive: bool = False,
+        again: bool = False,
     ) -> str | None:
         """Why the session is not usable, or ``None``.
 
@@ -2464,10 +2531,10 @@ class SessionSecurityMiddleware:
         a session bound to this client, and reported by the caller, so that
         one change is reported once.
 
-        ``passive`` is a look at a session that is not being used, by a
-        request that :func:`~._live.as_stored` made: its record is read and
-        not marked as seen, and ``notes`` receives ``until``, when it times
-        out if nobody uses it.
+        A ``passive`` request does not mark the session's record as seen.
+        ``again`` is a look at a session that is not being used, by a request
+        that :func:`~._live.as_stored` made. It does not either, and ``notes``
+        receives ``until``, when the session times out if nobody uses it.
         """
 
         claims_user = request.user if user is None else user
@@ -2556,7 +2623,7 @@ class SessionSecurityMiddleware:
         owner = subject if grant is None else grant.actor
         known: SessionRecord | None = None
         idle_since = seen
-        if passive:
+        if again:
             book = _session_book()
             if book is not None:
                 known = book.look(nonce, owner)
@@ -2623,7 +2690,11 @@ class SessionSecurityMiddleware:
             request.session["_sa_state_mac"] = self._state_mac(request, user=user)
         book = _session_book()
         if book is not None:
-            record = book.find(nonce, owner, now) if known is None else known.session_identifier
+            record = (
+                book.find(nonce, owner, None if passive else now)
+                if known is None
+                else known.session_identifier
+            )
             if record is None:
                 # Ended from another session, by an administrator, or by the limit.
                 return "session_ended"
@@ -2677,7 +2748,7 @@ class SessionSecurityMiddleware:
             idle_timeout=limits.idle_timeout,
             clock_skew=limits.clock_skew,
             notes=notes,
-            passive=True,
+            again=True,
         )
         if violation is not None:
             return _connections.Found(violation), None

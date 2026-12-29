@@ -29,6 +29,7 @@ from flask import (
     current_app,
     g,
     has_request_context,
+    jsonify,
     redirect,
     request,
     session,
@@ -36,6 +37,14 @@ from flask import (
 from flask.wrappers import Response as FlaskResponse
 from werkzeug.wrappers import Response
 
+from .._activity import (
+    STATUS_METHODS,
+    TimeLeft,
+    check_passive_paths,
+    check_status_path,
+    is_passive,
+    page_status,
+)
 from .._primitives import clear_site_data_value, path_is_exempt, require_plain
 from .._served import Watch
 from ..assurance import SessionAssurance
@@ -99,6 +108,17 @@ class FlaskSessionArmor:
     A session that a view cleared, or replaced with another user's, without
     calling :meth:`sign_out` ends when the request is answered: its registry
     record is removed and the audit log says so.
+
+    ``passive_paths`` are the paths, and those below them, that a page asks by
+    itself, such as one that shows how many messages are new. A request for one
+    is verified like any other, but is no activity of the user: the session
+    times out although the page goes on asking.
+
+    ``status_path`` is where a page can ask how long its session still lasts.
+    The extension answers there itself, in seconds: ``{"signed_in": true,
+    "idle_timeout_in": 1650, "absolute_timeout_in": 27000}``, or
+    ``{"signed_in": false}``. A ``GET`` is no activity. A ``POST`` is, and
+    keeps the user signed in.
     """
 
     def __init__(
@@ -113,6 +133,8 @@ class FlaskSessionArmor:
         no_store: bool = True,
         on_binding_change: BindingChangeHandler | None = None,
         clear_site_data: Iterable[str] = (),
+        passive_paths: Iterable[str] = (),
+        status_path: str | None = None,
     ) -> None:
         if not isinstance(guard, SessionGuard):
             raise SessionConfigurationError("guard must be a SessionGuard.")
@@ -147,6 +169,8 @@ class FlaskSessionArmor:
         self.on_binding_change = on_binding_change
         self.client_factors = client_factors
         self.no_store = no_store
+        self.passive_paths = check_passive_paths(passive_paths)
+        self.status_path = check_status_path(status_path)
 
     def init_app(self, app: Flask) -> None:
         """Install the check on ``app``, ahead of every other ``before_request`` function."""
@@ -376,18 +400,32 @@ class FlaskSessionArmor:
         setattr(request, _KEPT, _Kept(watch, outer))
         setattr(g, _VERIFIED_FLAG, False)
         g.session_assurance = SessionAssurance.unverified("not_evaluated")
-        if path_is_exempt(request.path, self.exempt_paths):
+        asks = self.status_path is not None and request.path == self.status_path
+        if asks and request.method not in STATUS_METHODS:
+            return current_app.response_class(
+                status=405, headers={"Allow": ", ".join(STATUS_METHODS)}
+            )
+        if not asks and path_is_exempt(request.path, self.exempt_paths):
             g.session_assurance = SessionAssurance.unverified("exempt_path")
             return None
         identity = self.identity_resolver()
         if identity is None:
             g.session_assurance = SessionAssurance.unverified("unauthenticated")
-            return None
+            return self._status(None) if asks else None
         if not isinstance(identity, SessionIdentity):
             raise SessionConfigurationError(
                 "identity_resolver must return a SessionIdentity or None."
             )
-        verdict = self.guard.evaluate(session, identity, self.context(), now=time.time())
+        verdict = self.guard.evaluate(
+            session,
+            identity,
+            self.context(),
+            now=time.time(),
+            # To ask at the status path is no activity, and to POST there is one.
+            passive=(
+                request.method != "POST" if asks else is_passive(request.path, self.passive_paths)
+            ),
+        )
         g.session_assurance = verdict.assurance
         if verdict.violation is None:
             setattr(g, _VERIFIED_FLAG, True)
@@ -396,8 +434,13 @@ class FlaskSessionArmor:
                     self.on_binding_change(verdict.changed_factors)
                 except Exception:
                     logger.exception("SessionArmor binding-change hook failed")
-            return None
-        return self._violation_response(verdict.violation)
+            if not asks:
+                return None
+            return self._status(
+                self.guard.time_left(verdict.assurance, now=verdict.assurance.verified_at)
+            )
+        answer = self._violation_response(verdict.violation)
+        return self._cleared(self._status(None)) if asks else answer
 
     def _teardown_request(self, _error: BaseException | None) -> None:
         kept = getattr(request, _KEPT, None)
@@ -417,6 +460,14 @@ class FlaskSessionArmor:
         if self._clear_site_data is not None and "_sa_version" not in session:
             # The request arrived with a verified session and leaves without one.
             response.headers.setdefault("Clear-Site-Data", self._clear_site_data)
+        return response
+
+    @staticmethod
+    def _status(left: TimeLeft | None) -> Response:
+        """What a page is told that asks how long its session still lasts."""
+
+        response = jsonify(page_status(left))
+        response.headers["Cache-Control"] = "private, no-store"
         return response
 
     def _cleared(self, response: Response) -> Response:

@@ -1,5 +1,6 @@
 """Framework-neutral session-assurance contracts with an optional Django adapter for session integrity, privacy-aware audit logging, and configurable request gates."""
 
+from ._activity import TimeLeft
 from .assurance import (
     ASSURANCE_CONTEXT_KEY,
     ASSURANCE_SCHEMA,
@@ -50,6 +51,7 @@ __all__ = [
     "SessionRegistry",
     "SessionVerdict",
     "StepUpRequirement",
+    "TimeLeft",
     "parse_audit_line",
     "verify_audit_entry",
     "verify_audit_log",

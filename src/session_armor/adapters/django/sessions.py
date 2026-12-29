@@ -28,17 +28,19 @@ takes as ``sessions``; with a subclass, pass :func:`using` of it.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager
 from typing import Any
 
 from django.http.response import HttpResponseBase
 
+from ..._activity import TimeLeft, left_until
 from ...assurance import SessionAssurance
 from ...exceptions import SessionConfigurationError
 from ...identity_provider import ProviderSession, ProviderSessions
 from ...registry import SessionRecord
-from .session import SessionSecurityMiddleware, _session_ledger
+from .session import SessionSecurityMiddleware, _read_limits, _session_ledger
 
 __all__ = [
     "credential_changed",
@@ -57,6 +59,7 @@ __all__ = [
     "record_expires_at",
     "require_provider_registry",
     "session_records",
+    "time_left",
     "using",
 ]
 
@@ -118,6 +121,22 @@ def record_expires_at(record: SessionRecord) -> float:
     if ledger is None:
         raise SessionConfigurationError("SESSION_ARMOR_REGISTRY is not set.")
     return ledger.expires_at(record)
+
+
+def time_left(request: Any) -> TimeLeft | None:
+    """How many seconds the session of this request has left, or ``None``
+    without a verified one.
+
+    ``time_left(request).idle`` is until it times out if nobody uses it, and
+    ``.absolute`` until it ends in any case. Use it in an answer or a template
+    of your own. A page that asks at ``SESSION_ARMOR_STATUS_PATH`` is told
+    without a view.
+    """
+
+    evidence = getattr(request, "session_assurance", None)
+    if not isinstance(evidence, SessionAssurance):
+        return None
+    return left_until(_read_limits().deadlines(evidence), time.time())
 
 
 def current_session_identifier(

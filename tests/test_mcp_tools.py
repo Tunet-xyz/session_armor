@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import json
 import logging
 import os
@@ -492,6 +493,39 @@ def test_the_public_api_list_names_real_exports() -> None:
         assert importlib.util.find_spec(module) is not None, module
 
 
+def test_the_extension_points_are_the_hooks_that_the_middleware_has() -> None:
+    from session_armor.adapters.django import (
+        AuditMiddleware,
+        GateMiddleware,
+        SessionSecurityMiddleware,
+    )
+
+    classes = (SessionSecurityMiddleware, AuditMiddleware, GateMiddleware)
+    listed = mcp_server._resource_data(CONTRACT, "public-apis")["extensionPoints"]
+    named: set[str] = set()
+    for entry in listed:
+        parsed = re.match(r"(?:(\w+)\.)?(\w+)(?:\(([^)]*)\))?", entry)
+        assert parsed is not None, entry
+        owner, name, arguments = parsed.groups()
+        owners = [each for each in classes if owner in (None, each.__name__)]
+        having = [each for each in owners if hasattr(each, name)]
+        assert having, entry
+        if arguments is not None:
+            real = [
+                each
+                for each in inspect.signature(getattr(having[0], name)).parameters
+                if each != "self"
+            ]
+            assert re.findall(r"(?:^|, )(\w+)", arguments) == real, entry
+        named.add(name)
+
+    hook = re.compile(r"(?:get|on|is|before|after|reload|format)_\w+|check")
+    for each in classes:
+        for name, value in vars(each).items():
+            if hook.fullmatch(name) and callable(getattr(each, name)) and value is not None:
+                assert name in named, f"{each.__name__}.{name} is not in extensionPoints"
+
+
 def test_recipes_import_only_public_names() -> None:
     adapter = session_armor.adapters.django.__all__
     for name, recipe in REFERENCE["recipes"].items():
@@ -506,7 +540,12 @@ def test_recipes_import_only_public_names() -> None:
 
 def test_the_recipe_settings_pass_the_review() -> None:
     namespace: dict[str, Any] = {}
-    for name in ("install_middleware", "bind_sessions_at_login", "behind_a_proxy"):
+    for name in (
+        "install_middleware",
+        "bind_sessions_at_login",
+        "behind_a_proxy",
+        "warn_before_a_timeout",
+    ):
         exec(compile(REFERENCE["recipes"][name]["code"], name, "exec"), namespace)  # noqa: S102
     settings = {
         name: list(value) if isinstance(value, tuple) else value

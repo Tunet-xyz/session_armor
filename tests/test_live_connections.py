@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import json
 import logging
@@ -19,7 +20,7 @@ pytest.importorskip("itsdangerous")
 from starlette.applications import Starlette  # noqa: E402
 from starlette.middleware.base import BaseHTTPMiddleware  # noqa: E402
 from starlette.middleware.gzip import GZipMiddleware  # noqa: E402
-from starlette.requests import Request  # noqa: E402
+from starlette.requests import ClientDisconnect, Request  # noqa: E402
 from starlette.responses import StreamingResponse  # noqa: E402
 from starlette.routing import Route, WebSocketRoute  # noqa: E402
 from starlette.websockets import WebSocket, WebSocketDisconnect  # noqa: E402
@@ -592,6 +593,51 @@ def test_a_connection_ends_when_its_session_times_out(caplog: pytest.LogCaptureF
         await connection.done()
         (entry,) = closed(caplog)
         assert entry["reason"] == "absolute_timeout"
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("kind", ["websocket", "stream"])
+def test_a_page_that_connects_again_and_again_times_out(
+    kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """As it does when something cuts its connections every minute."""
+
+    async def events() -> Any:
+        yield "data: 1\n\n"
+        await asyncio.sleep(LONG)
+
+    async def scenario() -> None:
+        world = World(
+            echo if kind == "websocket" else stream(events),
+            guard=engine(idle_timeout=1, registry_touch_interval=0),
+        )
+
+        async def connect() -> Server:
+            if kind == "websocket":
+                connection = world.websocket()
+            else:
+                accept = [(b"user-agent", AGENT.encode()), (b"accept", b"text/event-stream")]
+                connection = world.request(headers=accept)
+            await connection.until(1)
+            return connection
+
+        started = time.monotonic()
+        while time.monotonic() - started < 0.7:
+            connection = await connect()
+            gone = "websocket.disconnect" if kind == "websocket" else "http.disconnect"
+            connection.incoming.put_nowait({"type": gone, "code": 1006})
+            with contextlib.suppress(WebSocketDisconnect, ClientDisconnect):
+                await connection.done()
+        connection = await connect()
+        count = len(connection.sent)
+
+        last = OVER if kind == "websocket" else LAST
+        assert await connection.until(count + 1) == last
+        assert 0.9 < time.monotonic() - started < 2.5
+        await connection.done()
+        (entry,) = closed(caplog)
+        assert entry["reason"] == "idle_timeout"
 
     run(scenario)
 

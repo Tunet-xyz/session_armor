@@ -637,13 +637,18 @@ class SessionLedger:
             raise TypeError("The session registry returned an invalid record.")
         return record
 
-    def check(self, subject: str, session_identifier: str, now: float) -> bool:
-        """Whether the session is still registered. Refreshes ``last_seen_at`` when stale."""
+    def check(self, subject: str, session_identifier: str, now: float | None) -> bool:
+        """Whether the session is still registered. Refreshes ``last_seen_at``
+        when it is stale, unless ``now`` is ``None``: then it is not being used."""
 
         record = self.look(subject, session_identifier)
         if record is None:
             return False
-        if now - record.last_seen_at >= self._touch_interval and now > record.last_seen_at:
+        if (
+            now is not None
+            and now - record.last_seen_at >= self._touch_interval
+            and now > record.last_seen_at
+        ):
             self.registry.touch(subject, session_identifier, now)
         return True
 

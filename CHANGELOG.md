@@ -101,6 +101,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has them looked at now, and the middleware's `reload_user(request)` can be
   overridden for users that something other than Django's `login()` signs in.
   Off by default. See `docs/connections.md`.
+- Requests that a page sends by itself do not keep its session alive. A page that
+  asks for news every minute did, for as long as it was open, so its session
+  never timed out for want of activity. `passive_paths=("/unread",)` on the
+  Starlette and Flask adapters and `SESSION_ARMOR_PASSIVE_PATHS` in Django name
+  such paths. Their requests are verified like all others, and leave the time of
+  the last activity as it is, in the session and in its registry record. In
+  Django `SessionSecurityMiddleware.is_passive(request)` can be overridden, and
+  with the engine it is `SessionGuard.evaluate(..., passive=True)`. With
+  `recheck_interval` the requests of an `EventSource` are no activity either: a
+  browser repeats them by itself. `check --deploy` warns
+  (`session_armor.W030`) when `SESSION_SAVE_EVERY_REQUEST` is `True` with them:
+  the answer to a slow one then undoes what the user did meanwhile. See
+  `docs/timeouts.md`.
+- A page can ask how long its session lasts. With `status_path="/session"`
+  (`SESSION_ARMOR_STATUS_PATH`) the middleware answers there with the seconds
+  until each of the two timeouts, or that nobody is signed in. To ask is no
+  activity; a `POST` says that the user is there. The guide has a script that
+  keeps whoever works in a page signed in, warns whoever does not two minutes
+  before the end, as WCAG 2.2 asks for, and goes to the login page when the
+  session is over, and another one that opens a WebSocket or an `EventSource`
+  again. `SessionGuard.time_left(assurance)` and
+  `sessions.time_left(request)` (Django) return the same as `TimeLeft`.
 - WebSockets of a Django site are verified like its requests. Nothing in
   `MIDDLEWARE` runs for a WebSocket, and the stack that Channels brings asks
   nothing about the session, so a stolen cookie that every page refuses opened

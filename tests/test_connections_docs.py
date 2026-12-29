@@ -17,6 +17,7 @@ pytest.importorskip("itsdangerous")
 from fastapi import Depends, FastAPI, Request, WebSocket  # noqa: E402
 from starlette.middleware.sessions import SessionMiddleware  # noqa: E402
 from starlette.responses import StreamingResponse  # noqa: E402
+from starlette.testclient import WebSocketDenialResponse  # noqa: E402
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
 from session_armor import (  # noqa: E402
@@ -49,7 +50,7 @@ from .test_live_connections import (  # noqa: E402
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 GUIDE = (DOCS / "connections.md").read_text(encoding="utf-8")
 # Those of Django are run in tests/test_django_live.py and test_django_channels.py.
-STARLETTE, OTHER_PROCESSES, OTHER_FRAMEWORKS = (
+STARLETTE, FOR_USERS, OTHER_PROCESSES, OTHER_FRAMEWORKS = (
     block
     for block in re.findall(r"```python\n(.*?)```", GUIDE, re.DOTALL)
     if "SESSION_ARMOR_" not in block and "adapters.django" not in block
@@ -171,6 +172,53 @@ def test_an_event_source_that_comes_back_is_refused() -> None:
 
     run(scenario)
     assert "SessionArmor lets an anonymous request through, so the route must refuse it" in TEXT
+
+
+def test_a_websocket_route_refuses_visitors() -> None:
+    def build(source: str) -> Any:
+        app = FastAPI()
+        app.add_middleware(
+            SessionArmorMiddleware,
+            guard=engine(),
+            identity_resolver=lambda connection: (
+                SessionIdentity(connection.session["user"])
+                if "user" in connection.session
+                else None
+            ),
+            recheck_interval=20,
+        )
+        app.add_middleware(SessionMiddleware, secret_key="c" * 32)
+
+        @app.post("/login")
+        async def login(request: Request) -> None:
+            request.session["user"] = "alice"
+            establish_session(request, ALICE)
+
+        execute(
+            source,
+            app=app,
+            WebSocket=WebSocket,
+            Depends=Depends,
+            require_trusted_session=require_trusted_session,
+        )
+        return connected(app, client=("192.0.2.7", 50_000))
+
+    client = build(FOR_USERS.replace("    ...\n", "    await websocket.close()\n"))
+    with pytest.raises(WebSocketDenialResponse) as refused, client.websocket_connect("/ws/chat/"):
+        pass
+    assert (refused.value.status_code, refused.value.json()) == (
+        401,
+        {"detail": "trusted_session_required"},
+    )
+    client.post("/login")
+    with client.websocket_connect("/ws/chat/"):
+        pass
+
+    client = build(FOR_USERS.replace("session()", 'session(authentication_methods=["otp"])'))
+    client.post("/login")
+    with pytest.raises(WebSocketDenialResponse) as refused, client.websocket_connect("/ws/chat/"):
+        pass
+    assert refused.value.status_code == 403
 
 
 @pytest.mark.parametrize("how", ["ended", "of the user", "of the actor"])

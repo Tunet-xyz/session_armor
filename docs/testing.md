@@ -1,5 +1,7 @@
 # Testing code that uses SessionArmor
 
+*New after 1.2.*
+
 Since 1.2, the Django adapter and AccessGate accept only a real
 `SessionAssurance` as a trusted session. An object that merely has a
 `status` attribute is refused, in tests as in production. `session_armor.testing`

@@ -69,7 +69,7 @@ guide.
 | Control | Default | Deployment decision |
 | --- | --- | --- |
 | Absolute timeout | 8 hours | Match account sensitivity and reauthentication policy. |
-| Idle timeout | 30 minutes | Balance exposure against expected user workflows. |
+| Idle timeout | 30 minutes | Balance exposure against expected user workflows. If your pages poll, name the paths in `SESSION_ARMOR_PASSIVE_PATHS` (`passive_paths`), or an open page keeps its session until the absolute timeout; and warn the user before the end. See [the guide](timeouts.md). |
 | IP binding | Enabled | Tune for mobile, VPN, and proxy behavior. |
 | Network binding | Exact address | Shorten `SESSION_ARMOR_BIND_IPV6_PREFIX` to 64 where IPv6 clients are signed out by address changes. Shorten the IPv4 prefix only with a reason: a /24 can be a whole office or carrier range. |
 | Session registry and limit | Off | Turn the registry on, with `SESSION_ARMOR_REQUIRE_ESTABLISH = True`, to list and end single sessions; it signs every user out once. Prefer `"evict_oldest"` to `"refuse"` for a limit. |
@@ -91,7 +91,7 @@ guide.
 3. Bind sessions at login (`establish()` or the `establish_on_login` receiver), then set `SESSION_ARMOR_REQUIRE_ESTABLISH = True`.
 4. Set `SESSION_ENGINE` to an engine that [stores no session keys](session-keys.md), and send its `session.store_leaked` event to somebody who acts on it.
 5. Confirm proxy depth using requests observed through the production ingress path.
-6. Exercise fingerprint changes, idle/absolute expiry, claim drift, exempt paths, and custom rejection responses.
+6. Exercise fingerprint changes, idle/absolute expiry, claim drift, exempt paths, and custom rejection responses. Leave a page open for longer than the idle timeout, and see that its session has ended.
 7. Verify that audit output contains no secrets or unnecessary personal data from custom hooks.
 8. Test gate invalidation and revocation behavior, including long-lived sessions and connections that are open when the session ends. With an identity provider, end a session there and see it end here.
 9. Roll out with observable rejection reasons (each `session.terminated` audit event names one) and a documented recovery path for false positives.

@@ -88,8 +88,9 @@ class SessionBook:
 
     # -- one session --------------------------------------------------------
 
-    def find(self, nonce: str, owner: str, now: float) -> str | None:
-        """The name of the session's record, marked as seen, or ``None`` without one."""
+    def find(self, nonce: str, owner: str, now: float | None) -> str | None:
+        """The name of the session's record, or ``None`` without one. It is
+        marked as seen ``now``, if a time is given."""
 
         for key in self._keys:
             name = self.name(nonce, owner, key)

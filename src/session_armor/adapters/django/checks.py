@@ -36,9 +36,11 @@ from .session import (
     _fallback_keys,
     _impersonation_lifetime,
     _key,
+    _passive_paths,
     _registry_settings,
     _seconds,
     _session_ledger,
+    _status_path,
     _user_agent_binding,
 )
 from .utils import (
@@ -363,6 +365,8 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
         _session_ledger,
         recheck_interval,
         live_media_types,
+        _passive_paths,
+        _status_path,
     ]
     readers.extend(
         (lambda name=name, default=default: _boolean(name, default))
@@ -583,6 +587,7 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
         proxy_networks = _proxy_networks(getattr(settings, "SESSION_ARMOR_TRUSTED_PROXY_CIDRS", ()))
         registry = _registry_settings()[0]
         observing = _binding_enforcement() == OBSERVE
+        passive_paths = _passive_paths()
         nist_aal = _nist_aal()
         nist = [] if nist_aal is None else _nist_warnings(nist_aal)
     except SessionConfigurationError:
@@ -750,6 +755,21 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
                 hint="Observe to measure how often bindings change, then set "
                 'SESSION_ARMOR_BINDING_ENFORCEMENT = "enforce".',
                 id="session_armor.W019",
+            )
+        )
+    if getattr(settings, "SESSION_SAVE_EVERY_REQUEST", False) and (
+        passive_paths or middleware.is_passive is not SessionSecurityMiddleware.is_passive
+    ):
+        messages.append(
+            Warning(
+                "SESSION_SAVE_EVERY_REQUEST is True, so the answer to a request that is no "
+                "activity of the user stores the session as that request found it. What the "
+                "user did while it was being answered is forgotten: with long polling they "
+                "are signed out although they work.",
+                hint="Set SESSION_SAVE_EVERY_REQUEST = False. For users who are signed in it "
+                "is not needed: SessionArmor stores the session at each request that is "
+                "activity, and with that Django renews the cookie.",
+                id="session_armor.W030",
             )
         )
     messages.extend(_session_key_warnings())

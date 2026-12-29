@@ -47,6 +47,19 @@ sign-out is noticed without a registry too, unless they are in `signed_cookies`.
 
 ### FastAPI and Starlette
 
+**SessionArmor lets visitors through**, and that includes their WebSockets and event streams.
+Where only users belong, the route has to refuse everybody else. In FastAPI the dependency for
+[sensitive routes](frameworks.md#fastapi-and-starlette) does it for a WebSocket as well, with
+all that it can require. The handshake is answered with a 401, or a 403 if the session does not
+meet a requirement:
+
+```python
+@app.websocket("/ws/chat/")
+async def chat(websocket: WebSocket, _=Depends(require_trusted_session())):
+    await websocket.accept()
+    ...
+```
+
 Your `identity_resolver` is called for each look, on the connection as it was when
 it was opened. If it reads the user from the session, it finds the same user each
 time. Have it ask the database when a disabled or deleted account must lose its
@@ -141,7 +154,7 @@ they were at the handshake. Do not save that session: it would undo what request
 stored in it since.
 
 A page cannot tell a refused handshake from a connection that was cut. Both close with code
-1006, so have it [ask](#what-each-side-sees) before it tries again.
+1006, so have it [ask](#in-the-page) before it tries again.
 
 ## What each side sees
 
@@ -152,61 +165,82 @@ A page cannot tell a refused handshake from a connection that was cut. Both clos
 
 So an application needs no code for it, and neither learns why the session is over. 3000 is
 the code for [Unauthorized](https://www.iana.org/assignments/websocket/websocket.xhtml). Go
-by it and not by the reason, which daphne does not send.
-The [audit log](sessions.md#audit-events) says that: `session.connection_closed` has the
-`reason`, the `connection` (`websocket` or `stream`), and the `uid`, `sid` and
-`ip_hash` of the session it was opened with.
+by it and not by the reason text, which daphne does not send. Why the session is over is in the
+[audit log](sessions.md#audit-events): `session.connection_closed` has the `reason`, the
+`connection` (`websocket` or `stream`), and the `uid`, `sid` and `ip_hash` of the session
+that the connection was opened with.
 
 Other responses are finished. A download that has begun is not cut off in the middle,
 because it comes to an end by itself. The responses that have no end are those of the
 media types `text/event-stream` and `multipart/x-mixed-replace`; name others with
 `live_media_types` (`SESSION_ARMOR_LIVE_MEDIA_TYPES`).
 
-A browser opens an `EventSource` again when it ends, now without a session.
-**SessionArmor lets an anonymous request through, so the route must refuse it**, for
-example with `Depends(require_trusted_session())`, or in Django with the decorator
+A browser opens an `EventSource` again when it ends, now without a session. SessionArmor
+lets an anonymous request through, so the route must refuse it: with
+`Depends(require_trusted_session())` as above, or in Django with the decorator
 `@require_trusted_session()`. The browser gives up when the answer is not an event stream.
-In the page:
+
+### In the page
+
+A connection ends because its session is over, and just as well because the network was gone
+or the server was started anew. The page need not find out which. After a moment it asks
+whether its user is still signed in, at the [`status_path`](timeouts.md#ask-how-long-it-lasts),
+and connects again or goes to the login page:
 
 ```js
-socket.addEventListener("close", async (event) => {
-  if (event.code !== 3000) return;
-  const answer = await fetch("/still-here");
-  if (answer.ok && !answer.redirected) connect();
-  else location.assign("/login");
-});
-events.addEventListener("error", () => {
-  if (events.readyState === EventSource.CLOSED) location.assign("/login");
-});
-```
+let tries = 0;
+let last = 0;
 
-`connect()` is your function that opens the WebSocket, and `/still-here` a route of yours
-that answers whoever is signed in and refuses everybody else, like the one of the events.
+async function reconnect(connect) {
+  // Up to 1, 2, 4 ... 60 seconds, and not every page at the same moment. When the
+  // connection had lasted for a minute, it begins with a short pause again.
+  if (Date.now() - last > 60_000) tries = 0;
+  const longest = Math.min(2 ** tries, 60);
+  tries += 1;
+  await new Promise((done) => setTimeout(done, Math.random() * longest * 1000));
+  last = Date.now();
+  try {
+    const answer = await fetch("/session");
+    const session = await answer.json();
+    if (session.signed_in) connect();
+    else location.assign("/login");
+  } catch {
+    reconnect(connect); // The network is still gone.
+  }
+}
+
+function chat() {
+  const socket = new WebSocket(`wss://${location.host}/ws/chat/`);
+  socket.addEventListener("message", (event) => show(event.data));
+  socket.addEventListener("close", () => reconnect(chat));
+}
+
+function news() {
+  const events = new EventSource("/events/");
+  events.addEventListener("message", (event) => show(event.data));
+  events.addEventListener("error", () => {
+    // Otherwise the browser itself tries again.
+    if (events.readyState === EventSource.CLOSED) reconnect(news);
+  });
+}
+```
 
 ## An open connection is no activity
 
-A page that is left open keeps its connections open. If that kept the session alive, no
-session would ever time out for want of activity. So neither an open connection nor a
-message on it counts: only ordinary requests do.
+A page that is left open keeps its connections open, and opens them again when they are cut.
+If that kept the session alive, no session would ever time out for want of activity. So
+nothing of it counts: neither that a WebSocket is opened, which is so without
+`recheck_interval` too, nor that an `EventSource` connects, nor an open connection, nor a
+message on it. [Timeouts and activity](timeouts.md) says what does.
 
-If people work in your application over a WebSocket alone, have the page send a request
-to that route now and then while they do, well within the idle timeout:
+If people work in your application over a WebSocket alone, the page has to say now and then
+that they are there. [The script that warns them](timeouts.md#warn-before-the-session-ends)
+before their session ends does that as well.
 
-```js
-let active = false;
-for (const kind of ["pointerdown", "keydown"]) {
-  addEventListener(kind, () => { active = true; }, { passive: true });
-}
-setInterval(() => {
-  if (active) fetch("/still-here");
-  active = false;
-}, 240_000);
-```
-
-The idle timeout of an open connection runs from the last request of its session, and
-comes up to `registry_touch_interval` later than for a request, because that is how
-exactly the registry knows. Without a registry nobody knows about the other requests,
-so it runs from the request that opened the connection.
+The idle timeout of an open connection runs from the last activity of its session. In
+Django the stored session has that time. In FastAPI and Starlette the registry has it, up to
+`registry_touch_interval` late. Without a registry nobody knows there about the other
+requests, so it runs from what was known when the connection was opened.
 
 ## Decide about each message
 

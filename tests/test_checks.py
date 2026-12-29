@@ -155,6 +155,13 @@ def test_missing_middleware_is_reported(middleware) -> None:
         {"SESSION_ARMOR_LIVE_MEDIA_TYPES": "text/event-stream"},
         {"SESSION_ARMOR_LIVE_MEDIA_TYPES": None},
         {"SESSION_ARMOR_LIVE_MEDIA_TYPES": ["text/event-stream; charset=utf-8"]},
+        {"SESSION_ARMOR_PASSIVE_PATHS": "/unread/"},
+        {"SESSION_ARMOR_PASSIVE_PATHS": None},
+        {"SESSION_ARMOR_PASSIVE_PATHS": ["unread/"]},
+        {"SESSION_ARMOR_PASSIVE_PATHS": ["/unread/?all=1"]},
+        {"SESSION_ARMOR_STATUS_PATH": "session/"},
+        {"SESSION_ARMOR_STATUS_PATH": "/"},
+        {"SESSION_ARMOR_STATUS_PATH": ["/session/"]},
         {"SESSION_ARMOR_LAST_ACTIVE_RESOLUTION": 1_800},
         {"SESSION_ARMOR_IDLE_TIMEOUT": 60, "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION": 61},
     ],
@@ -176,7 +183,6 @@ def test_the_deployment_check_leaves_an_invalid_setting_to_the_configuration_che
 ) -> None:
     assert configuration(**settings) == ["session_armor.E001"]
     assert "session_armor.W019" not in deployment(**settings)
-
 
 
 def test_every_invalid_setting_is_reported_at_once() -> None:
@@ -454,6 +460,21 @@ def test_a_list_of_sessions_that_has_their_keys_is_reported(
     # With an engine that stores the keys itself, that list is not what gives them away.
     found = deployment(SESSION_ENGINE="django.contrib.sessions.backends.db")
     assert found == ["session_armor.W027"]
+
+
+class ByQueryMiddleware(SessionSecurityMiddleware):
+    def is_passive(self, request) -> bool:
+        return request.GET.get("query") == "unread-count"
+
+
+def test_saving_the_session_with_every_answer_undoes_activity() -> None:
+    polling = {"SESSION_ARMOR_PASSIVE_PATHS": ["/unread/"]}
+    own = {"MIDDLEWARE": [SESSIONS, AUTH, "tests.test_checks.ByQueryMiddleware"]}
+    every = {"SESSION_SAVE_EVERY_REQUEST": True}
+
+    assert deployment(**polling, **every) == ["session_armor.W030"]
+    assert deployment(**own, **every) == ["session_armor.W030"]
+    assert deployment(**every) == deployment(**polling) == deployment(**own) == []
 
 
 def test_the_checks_are_registered_with_django() -> None:

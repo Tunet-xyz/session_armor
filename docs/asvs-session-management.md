@@ -91,7 +91,10 @@ one stays cryptographically valid until it times out unless a registry or
 
 **7.3.1 (level 2): an inactivity timeout.** Covered: `idle_timeout`. An idle
 session ends with `idle_timeout`, is audited as `session.terminated`, and the
-user must sign in again.
+user must sign in again. If your pages send requests by themselves, name their
+paths (`passive_paths`, *1.3*), or a session does not become idle while a page is
+open. What [counts as activity](timeouts.md) belongs in the document that 7.1.1
+asks for.
 
 **7.3.2 (level 2): an absolute maximum lifetime.** Covered: `absolute_timeout`,
 counted from when the session was established and not extended by activity.

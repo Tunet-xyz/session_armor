@@ -17,7 +17,7 @@ Two additions, both off by default:
 | --- | --- |
 | `subject` | The user, as `get_subject_identifier()` (Django) or `SessionIdentity.subject` names them |
 | `session_identifier` | A keyed digest of the session's nonce: the same value evidence carries as `session_assurance.session_identifier` |
-| `established_at`, `last_seen_at` | Unix times |
+| `established_at`, `last_seen_at` | Unix times: when the user signed in, and when the session was last [used](timeouts.md) |
 | `ip_hash` | The keyed pseudonym of the client address that audit events carry, or `None` |
 | `client_label` | A description of the client, by default its User-Agent, sanitised and cut to 200 characters |
 | `provider` | *New after 1.2.* Which sign-in at an [identity provider](identity-provider.md) the session came from, or `None`: a digest of the issuer and the user there, one of the issuer and the provider's session, and the time the ID token was issued |
@@ -310,7 +310,7 @@ the limit to what is stored, for a store that has to do this some other way.
 | `SESSION_ARMOR_REGISTRY` | `None` | The dotted path of a registry class that is created without arguments, or a registry object (not a class). One registry is created for each process. Requires `SESSION_ARMOR_REQUIRE_ESTABLISH = True`. |
 | `SESSION_ARMOR_MAX_SESSIONS` | `None` | The most sessions a user may have at once, 1 to 1000. Needs a registry. |
 | `SESSION_ARMOR_SESSION_LIMIT_ACTION` | `"evict_oldest"` | Or `"refuse"`. |
-| `SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL` | `60` | Write `last_seen_at` at most this often, in seconds. `0` writes on every request. |
+| `SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL` | `60` | Write `last_seen_at` at most this often, in seconds. `0` writes on every request that is [activity](timeouts.md). |
 | `SESSION_ARMOR_BIND_IPV4_PREFIX` | `32` | Bind to an IPv4 network of this prefix length, 24 to 32. `32` is the exact address. |
 | `SESSION_ARMOR_BIND_IPV6_PREFIX` | `128` | Bind to an IPv6 network of this prefix length, 48 to 128. `128` is the exact address. |
 | `SESSION_ARMOR_CLIENT_IP_HEADER` | `None` | A header in which your CDN writes the one client address. Read only from `SESSION_ARMOR_TRUSTED_PROXY_CIDRS`, with the proxy depth at `0`. See [Behind a CDN](#behind-a-cdn). |
@@ -320,7 +320,9 @@ the limit to what is stored, for a store that has to do this some other way.
 | `SESSION_ARMOR_USER_AGENT_BINDING` | `"exact"` | `"stable"` binds to the User-Agent without its version numbers, so a browser update does not end the session. See [User-Agent binding](#user-agent-binding). |
 | `SESSION_ARMOR_BINDING_ENFORCEMENT` | `"enforce"` | `"observe"` audits a binding change and keeps the session. See [Observing before you enforce](#observing-before-you-enforce). |
 | `SESSION_ARMOR_CLEAR_SITE_DATA` | `()` | *New after 1.2.* What the browser is asked to drop when a session ends, such as `("cache", "storage")`. See [Clearing the browser when a session ends](#clearing-the-browser-when-a-session-ends). |
-| `SESSION_ARMOR_RECHECK_INTERVAL` | `None` | *New after 1.2.* Look at the session of an open event stream again after this many seconds, 1 to 86400, and end the stream when the session is over. See [Connections that stay open](connections.md). |
+| `SESSION_ARMOR_PASSIVE_PATHS` | `()` | *New after 1.2.* Path prefixes of requests that a page sends by itself, such as `["/unread/"]`. They are verified and do not keep the session alive. See [Timeouts and activity](timeouts.md#requests-that-a-page-sends-by-itself). |
+| `SESSION_ARMOR_STATUS_PATH` | `None` | *New after 1.2.* Where a page can ask how long its session lasts, such as `"/session"`. See [Timeouts and activity](timeouts.md#ask-how-long-it-lasts). |
+| `SESSION_ARMOR_RECHECK_INTERVAL` | `None` | *New after 1.2.* Look at the session of an open event stream or WebSocket again after this many seconds, 1 to 86400, and close it when the session is over. See [Connections that stay open](connections.md). |
 | `SESSION_ARMOR_LIVE_MEDIA_TYPES` | `("text/event-stream", "multipart/x-mixed-replace")` | *New after 1.2.* The media types of the streamed responses that this applies to: those that have no end of their own. |
 
 `manage.py check` reports an invalid value as `session_armor.E001`.

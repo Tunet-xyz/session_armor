@@ -17,7 +17,6 @@ import functools
 import hmac
 import json
 import logging
-import math
 import secrets
 import time
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
@@ -27,6 +26,7 @@ from . import _connections
 from . import authentication as _authentication
 from . import binding as _binding
 from . import impersonation as _impersonation
+from ._activity import Deadlines, TimeLeft, deadlines, left_until
 from ._primitives import (
     _frame,
     _ip,
@@ -1105,6 +1105,7 @@ class SessionGuard:
         *,
         now: float | None = None,
         require_established: bool | None = None,
+        passive: bool = False,
     ) -> SessionVerdict:
         """Verify the session for one request of a signed-in user.
 
@@ -1117,6 +1118,11 @@ class SessionGuard:
         request whatever ``config.require_establish`` says. An adapter uses it
         where it cannot store a new binding, such as a WebSocket handshake.
         It can only tighten the configured behaviour: ``False`` is ignored.
+
+        ``passive=True`` is for a request that a page sends by itself: it asks
+        for news every minute, or reconnects. It is verified, and refused, like
+        any other, but is no activity of the user: the session is not marked as
+        used, so that it times out although the page goes on asking.
         """
 
         self._check_identity(identity)
@@ -1135,11 +1141,11 @@ class SessionGuard:
                     self._init(session, identity, client, current, first_use=True)
             if violation is None:
                 violation = self._validate(
-                    session, identity, client, current, notes, rebind=True
+                    session, identity, client, current, notes, rebind=True, passive=passive
                 )
             if violation is None:
                 previous = float(session["_sa_seen_at"])  # type: ignore[arg-type]
-                if current - previous >= self.config.last_active_resolution:
+                if not passive and current - previous >= self.config.last_active_resolution:
                     session["_sa_seen_at"] = current
                     session["_sa_state_mac"] = self._state_mac(session, identity)
                 assurance = self._assurance(session, identity, client, current, notes)
@@ -1215,9 +1221,9 @@ class SessionGuard:
         nothing, and the session's record is not marked as seen, because an
         open connection is no activity of its user. What the user does
         elsewhere counts. With a registry the idle timeout runs from the last
-        request of the session, up to ``registry_touch_interval`` late.
-        Without one nobody knows of those requests: it runs from the request
-        that opened the connection.
+        activity of the session, up to ``registry_touch_interval`` late.
+        Without one nobody knows of other requests: it runs from the last
+        activity that ``session`` has.
 
         A failure of the check itself is ``session_evaluation_error`` here as
         well. One such answer can be a database that is being restarted: look
@@ -1225,6 +1231,20 @@ class SessionGuard:
         """
 
         return self._recheck(session, identity, client, time.time() if now is None else now)[0]
+
+    def time_left(
+        self, assurance: SessionAssurance, *, now: float | None = None
+    ) -> TimeLeft | None:
+        """How many seconds the session has left, or ``None`` if it was not verified.
+
+        ``time_left(assurance).idle`` is until it times out if nobody uses it,
+        and ``.absolute`` until it ends in any case. Tell a page, so that it can
+        warn the user in time. The adapters answer a page that asks at their
+        ``status_path``. In an answer of your own, take care that the request
+        for it is ``passive``.
+        """
+
+        return left_until(self._deadlines(assurance), time.time() if now is None else now)
 
     def recheck_connections(self, subject: str) -> int:
         """Check the open connections of a user's sessions now, not when their
@@ -1263,7 +1283,7 @@ class SessionGuard:
                 partial = self.has_state(state)
                 violation = "partial_security_state" if partial else "session_not_established"
             else:
-                violation = self._validate(state, identity, client, now, notes, passive=True)
+                violation = self._validate(state, identity, client, now, notes, again=True)
             if violation is None:
                 assurance = self._assurance(state, identity, client, now, notes)
         except SessionConfigurationError:
@@ -1277,16 +1297,18 @@ class SessionGuard:
         reason = violation or "session_evaluation_error"
         return SessionVerdict(SessionAssurance.unverified(reason), reason), None
 
+    def _deadlines(self, assurance: SessionAssurance) -> Deadlines | None:
+        return deadlines(
+            assurance,
+            idle_timeout=self.config.idle_timeout,
+            absolute_timeout=self.config.absolute_timeout,
+        )
+
     def _times_out(self, assurance: SessionAssurance) -> float | None:
         """When a session that was just verified times out if nobody uses it before."""
 
-        if assurance.established_at is None or assurance.last_activity_at is None:
-            return None
-        return min(
-            assurance.established_at + self.config.absolute_timeout,
-            assurance.last_activity_at + self.config.idle_timeout,
-            assurance.impersonation_expires_at or math.inf,
-        )
+        ends = self._deadlines(assurance)
+        return None if ends is None else min(ends)
 
     def _rests_on(self, session: Mapping[str, object], identity: SessionIdentity) -> set[str]:
         """The subjects whose sessions a connection with this session depends
@@ -1883,6 +1905,7 @@ class SessionGuard:
         *,
         rebind: bool = False,
         passive: bool = False,
+        again: bool = False,
     ) -> str | None:
         """Why the session is not usable, or ``None``.
 
@@ -1894,10 +1917,12 @@ class SessionGuard:
         with ``rebind`` is such a session bound to this client, and reported
         by the caller, so that one change is reported once.
 
-        ``passive`` is a look at a session that is not being used: its record
-        is read and not marked as seen, and says how far its other requests
-        got. ``session`` receives that as well, so it has to be a copy, and
-        ``notes`` receives ``until``, when it times out if nobody uses it.
+        A ``passive`` request does not mark the session's record as seen.
+        ``again`` is a look at the session of a connection that is still open.
+        It does not either, and the record says how far the session's other
+        requests got. ``session`` receives that as well, so it has to be a
+        copy, and ``notes`` receives ``until``, when it times out if nobody
+        uses it.
         """
 
         if session.get("_sa_version") != _STATE_VERSION or isinstance(
@@ -1978,7 +2003,7 @@ class SessionGuard:
         owner = identity.subject if grant is None else grant.actor
         known: SessionRecord | None = None
         idle_since = seen
-        if passive:
+        if again:
             if self._book is not None:
                 known = self._book.look(nonce, owner)
                 if known is None:
@@ -2035,7 +2060,9 @@ class SessionGuard:
             session["_sa_state_mac"] = self._state_mac(session, identity)
         if self._book is not None:
             record = (
-                self._book.find(nonce, owner, now) if known is None else known.session_identifier
+                self._book.find(nonce, owner, None if passive else now)
+                if known is None
+                else known.session_identifier
             )
             if record is None:
                 # Ended from another session, by an administrator, or by the limit.

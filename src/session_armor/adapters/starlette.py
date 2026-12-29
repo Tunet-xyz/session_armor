@@ -30,6 +30,15 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from starlette.websockets import WebSocketDisconnect
 
+from .._activity import (
+    STATUS_METHODS,
+    TimeLeft,
+    check_passive_paths,
+    check_status_path,
+    is_passive,
+    opens_events,
+    page_status,
+)
 from .._connections import (
     LIVE_MEDIA_TYPES,
     Found,
@@ -154,6 +163,19 @@ class SessionArmorMiddleware:
     the session is over (a WebSocket with code 3000), and until then
     ``state.session_assurance`` is evidence of the last look. Other responses
     are finished: ``live_media_types`` are those that have no end of their own.
+
+    ``passive_paths`` are the paths, and those below them, that a page asks by
+    itself, such as one that shows how many messages are new. A request for one
+    is verified like any other, but is no activity of the user: the session
+    times out although the page goes on asking. A WebSocket handshake is none
+    either, nor, with ``recheck_interval``, the request of an ``EventSource``:
+    a page repeats both by itself whenever a connection is cut.
+
+    ``status_path`` is where a page can ask how long its session still lasts.
+    The middleware answers there itself, in seconds: ``{"signed_in": true,
+    "idle_timeout_in": 1650, "absolute_timeout_in": 27000}``, or
+    ``{"signed_in": false}``. A ``GET`` is no activity. A ``POST`` is, and
+    keeps the user signed in.
     """
 
     def __init__(
@@ -172,6 +194,8 @@ class SessionArmorMiddleware:
         clear_site_data: Iterable[str] = (),
         recheck_interval: int | None = None,
         live_media_types: Iterable[str] = LIVE_MEDIA_TYPES,
+        passive_paths: Iterable[str] = (),
+        status_path: str | None = None,
     ) -> None:
         if not isinstance(guard, SessionGuard):
             raise SessionConfigurationError("guard must be a SessionGuard.")
@@ -209,6 +233,8 @@ class SessionArmorMiddleware:
         self.evaluate_in_thread = evaluate_in_thread
         self.recheck_interval = check_interval(recheck_interval)
         self.live_media_types = check_media_types(live_media_types)
+        self.passive_paths = check_passive_paths(passive_paths)
+        self.status_path = check_status_path(status_path)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -240,7 +266,13 @@ class SessionArmorMiddleware:
         state = scope.setdefault("state", {})
         state["session_assurance"] = SessionAssurance.unverified("not_evaluated")
         scope[_SCOPE_KEY] = self
-        if path_is_exempt(scope.get("path", ""), self.exempt_paths):
+        path = scope.get("path", "")
+        asks = scope["type"] == "http" and self.status_path is not None and path == self.status_path
+        if asks and scope["method"] not in STATUS_METHODS:
+            refused = Response(status_code=405, headers={"Allow": ", ".join(STATUS_METHODS)})
+            await refused(scope, receive, send)
+            return
+        if not asks and path_is_exempt(path, self.exempt_paths):
             state["session_assurance"] = SessionAssurance.unverified("exempt_path")
             await self.app(scope, receive, send)
             return
@@ -253,10 +285,10 @@ class SessionArmorMiddleware:
         identity = await self._identity(connection)
         if identity is None:
             state["session_assurance"] = SessionAssurance.unverified("unauthenticated")
-            await self.app(scope, receive, send)
+            await (_status(None) if asks else self.app)(scope, receive, send)
             return
-        if self.recheck_interval is None:
-            await self._serve_signed_in(connection, identity, receive, send, None)
+        if self.recheck_interval is None or asks:
+            await self._serve_signed_in(connection, identity, receive, send, None, asks=asks)
             return
         require_asyncio()
         # Before the session is verified, so that nothing which ends it later is missed.
@@ -283,10 +315,14 @@ class SessionArmorMiddleware:
         receive: Receive,
         send: Send,
         opened: Opened | None,
+        *,
+        asks: bool = False,
     ) -> None:
         scope = connection.scope
         state = scope["state"]
         websocket = scope["type"] == "websocket"
+        # To ask at the status path is no activity, and to POST there is one.
+        passive = scope["method"] != "POST" if asks else self._is_passive(connection)
         client = self.context(connection)
 
         def evaluate() -> SessionVerdict:
@@ -296,6 +332,7 @@ class SessionArmorMiddleware:
                 client,
                 now=time.time(),
                 require_established=websocket,
+                passive=passive,
             )
 
         verdict = await run_in_threadpool(evaluate) if self.evaluate_in_thread else evaluate()
@@ -305,6 +342,8 @@ class SessionArmorMiddleware:
                 await send({"type": "websocket.close", "code": _POLICY_VIOLATION})
                 return
             response = await self._violation_response(connection, verdict.violation)
+            if asks:
+                response = self._cleared(_status(None))
             await response(scope, receive, send)
             return
         if verdict.binding_changed and self.on_binding_change is not None:
@@ -314,6 +353,10 @@ class SessionArmorMiddleware:
                     await told
             except Exception:
                 logger.exception("SessionArmor binding-change hook failed")
+        if asks:
+            left = self.guard.time_left(verdict.assurance, now=verdict.assurance.verified_at)
+            await _status(left)(scope, receive, send)
+            return
 
         async def application(receive: Receive, send: Send) -> None:
             await self.app(scope, receive, self._with_headers(scope, send))
@@ -323,6 +366,17 @@ class SessionArmorMiddleware:
         else:
             live = self._live(connection, client, verdict.assurance, receive, send, opened)
             await live.serve(application, _GONE)
+
+    def _is_passive(self, connection: HTTPConnection) -> bool:
+        """Whether a page sends this by itself, so that it is no activity of its user."""
+
+        scope = connection.scope
+        if scope["type"] == "websocket":
+            return True
+        return is_passive(scope.get("path", ""), self.passive_paths) or (
+            self.recheck_interval is not None
+            and opens_events(scope["method"], connection.headers.get("accept", ""))
+        )
 
     def _live(
         self,
@@ -432,6 +486,12 @@ class SessionArmorMiddleware:
         if self._clear_site_data is not None:
             response.headers.setdefault("Clear-Site-Data", self._clear_site_data)
         return response
+
+
+def _status(left: TimeLeft | None) -> JSONResponse:
+    """What a page is told that asks how long its session still lasts."""
+
+    return JSONResponse(page_status(left), headers={"Cache-Control": "private, no-store"})
 
 
 def _middleware(connection: HTTPConnection) -> SessionArmorMiddleware:

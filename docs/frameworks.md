@@ -1,5 +1,7 @@
 # FastAPI, Starlette, Flask and other frameworks
 
+*New after 1.2:* everything on this page. Version 1.2 has the Django adapter only.
+
 SessionArmor's session checks are not tied to Django. `SessionGuard` is the
 engine: it binds a session to the client and the user's critical claims, and on
 every later request verifies that binding, the idle and absolute timeouts, and
@@ -34,7 +36,7 @@ application at start-up, not on the first request.
 | `state_key` | required | Signs the session state. At least 16 bytes; use 32 or more random bytes. |
 | `state_key_fallbacks` | `()` | Retired keys, accepted to verify existing state and never used to sign. State verified with one is re-signed with `state_key`. |
 | `absolute_timeout` | `28800` | Seconds a session may live after it was established. |
-| `idle_timeout` | `1800` | Seconds a session may go without a request. |
+| `idle_timeout` | `1800` | Seconds a session may go without activity. Requests count, unless [a page sends them by itself](timeouts.md). |
 | `clock_skew` | `60` | Seconds a stored time may lead this server's clock. |
 | `last_active_resolution` | `0` | Write the last-activity time at most this often, to save session writes. |
 | `require_establish` | `False` | Refuse a session that `establish()` did not bind. Without it, the first request that presents a session binds it. Set it to `True` once the login view calls `establish()`. |
@@ -137,11 +139,11 @@ What the middleware does on each HTTP request:
    different response.
 4. Adds `Cache-Control: private, no-store` to the response of a verified
    request unless the application set its own (`no_store=False` turns it off).
-5. *New after 1.2.* With `clear_site_data=("cache", "storage")`, adds a
+5. With `clear_site_data=("cache", "storage")`, adds a
    `Clear-Site-Data` header to a violation response and to the response of a
    request that signed the user out
    ([what it clears](sessions.md#clearing-the-browser-when-a-session-ends)).
-6. *New after 1.2.* Ends the session if the application dropped it, by clearing
+6. Ends the session if the application dropped it, by clearing
    it or by storing another user in its place, and did not call
    `sign_out_session()`: its registry record is removed, and the
    [audit log](sessions.md#audit-events) says that the user signed out.
@@ -160,17 +162,29 @@ method later, and use
 Flask has the same three under `armor`. See
 [Step-up authentication](step-up.md).
 
-Other options: `client_factors(connection)` returns extra binding factors such
-as a device identifier; `evaluate_in_thread=True` runs the check in the thread
-pool, which you want when `sessions_valid_after` queries a database.
+Other options:
+
+- `client_factors(connection)` returns extra binding factors such as a device
+  identifier.
+- `evaluate_in_thread=True` runs the check in the thread pool, which you want
+  when `sessions_valid_after` queries a database.
+- `passive_paths=("/unread",)` names requests that a page sends by itself. They
+  are verified and do not keep a session alive. See
+  [Timeouts and activity](timeouts.md#requests-that-a-page-sends-by-itself).
+- `status_path="/session"`: there the middleware tells a page how long its
+  session lasts, so that it can
+  [warn the user](timeouts.md#warn-before-the-session-ends) in time.
+- `recheck_interval=20` closes WebSockets and event streams when their session is
+  over. See [Connections that stay open](connections.md).
 
 **WebSockets.** A handshake has no response that could carry a session cookie,
 so it is accepted only for a session an HTTP request or `establish_session()`
-already bound, and a refused handshake is closed with code 1008. The session is
-checked at the handshake, and the connection goes on when the session has ended.
-*New after 1.2:* with `recheck_interval=20`, WebSockets and event streams are
-closed when their session is over. See
-[Connections that stay open](connections.md).
+already bound, and a refused handshake is closed with code 1008. Visitors get
+through, as with requests: refuse them in the route, for which
+`Depends(require_trusted_session())` works as well. The session is checked at
+the handshake, and without `recheck_interval` the connection goes on when the
+session has ended. A handshake is no [activity](timeouts.md) of the user, because
+a page repeats it by itself.
 
 **Behind a proxy.** Either let the server rewrite the client address (uvicorn's
 `--proxy-headers` with `--forwarded-allow-ips`) and leave
@@ -226,7 +240,8 @@ def create_api_key():
 including ones registered earlier, so no hook or view sees a session that has
 not been verified. The evidence is `flask.g.session_assurance`. Violations,
 dropped sessions, `exempt_paths`, `on_violation(reason)`, `client_factors()`,
-`no_store` and `clear_site_data` work as in the Starlette adapter. Behind
+`no_store`, `clear_site_data`, `passive_paths` and `status_path` work as in the
+Starlette adapter. Behind
 Werkzeug's `ProxyFix`, leave `trusted_proxy_depth=0`. With `client_ip_header`,
 do not use `ProxyFix` for the client address
 ([behind a CDN](sessions.md#behind-a-cdn)).
@@ -283,6 +298,11 @@ request_evidence = verdict.assurance
 `evaluate()` fails closed: an error inside the check is the violation
 `session_evaluation_error`, not an accepted request. Only a
 `SessionConfigurationError` propagates.
+
+For a request that a page sends by itself pass `passive=True` to `evaluate()`:
+it is verified and [does not keep the session alive](timeouts.md). To tell a page
+how long its session lasts, `guard.time_left(verdict.assurance)` returns the
+seconds that are left.
 
 A connection that stays open is verified once by this. `guard.recheck()` looks
 at its session again ([how](connections.md#in-another-framework)).
