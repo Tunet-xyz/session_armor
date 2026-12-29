@@ -15,7 +15,7 @@ from asgiref.sync import async_to_sync
 from django.contrib.auth.models import AnonymousUser
 from django.contrib.sessions.models import Session
 from django.core.handlers.asgi import ASGIRequest
-from django.db import OperationalError, connection
+from django.db import OperationalError, connection, connections, transaction
 from django.middleware.csrf import CsrfViewMiddleware
 from django.test import Client, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -1226,13 +1226,37 @@ def test_a_handshake_in_a_test_case_sees_what_the_test_did() -> None:
     assert Noting.where == [(threading.get_ident(), True)]
 
 
+def test_a_handshake_closes_old_connections_and_none_in_a_transaction(monkeypatch) -> None:
+    """Whoever waits for the handshake goes on with theirs."""
+
+    ours = connections["default"]
+    closed: list[bool] = []
+    monkeypatch.setattr(ours, "close", lambda: closed.append(ours.in_atomic_block))
+    # As Django sets it for CONN_MAX_AGE = 0, which means after each request.
+    monkeypatch.setattr(ours, "close_at", 0.0)
+
+    async def scenario() -> None:
+        socket = await Socket(http).opened()
+        socket.leave()
+        await socket.done()
+
+    http = signed_in()
+    with transaction.atomic():
+        async_to_sync(scenario)()
+        assert closed == []
+    async_to_sync(scenario)()
+    assert closed == [False, False]
+
+
 @pytest.mark.parametrize("registry", [None, RECORDS])
 def test_a_handshake_asks_for_the_session_its_user_and_its_record(registry) -> None:
     def handshake(http: Client) -> int:
         with CaptureQueriesContext(connection) as queries:
             async_to_sync(attempt)(http)
-        assert all(each["sql"].startswith("SELECT ") for each in queries)
-        return len(queries)
+        # MySQL is told how a new connection is to behave.
+        asked = [each["sql"] for each in queries if not each["sql"].startswith("SET ")]
+        assert all(each.startswith("SELECT ") for each in asked)
+        return len(asked)
 
     async def attempt(http: Client) -> None:
         socket = Socket(http, allow_anonymous=True)

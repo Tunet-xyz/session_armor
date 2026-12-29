@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from django.conf import settings
 from django.contrib.sessions.backends.base import SessionBase
 from django.contrib.sessions.backends.signed_cookies import SessionStore as SignedCookies
-from django.db import close_old_connections, connections
+from django.db import connections
 
 from ..._connections import (
     LIVE_MEDIA_TYPES,
@@ -158,11 +158,23 @@ def with_usable_connections(work: Callable[[], _Result]) -> _Result:
     """Do it outside of a request, for which Django would look after the
     database connections of the thread."""
 
-    close_old_connections()
+    _close_old_connections()
     try:
         return work()
     finally:
-        close_old_connections()
+        _close_old_connections()
+
+
+def _close_old_connections() -> None:
+    """What Django does between two requests, except in a transaction.
+
+    That is of a ``TestCase``, or of the code that waits for this. Django's own
+    function would close the connection under it, save with SQLite.
+    """
+
+    for each in connections.all(initialized_only=True):
+        if not each.in_atomic_block:
+            each.close_if_unusable_or_obsolete()
 
 
 def _beside(work: Callable[[], _Result]) -> Awaitable[_Result]:

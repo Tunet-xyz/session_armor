@@ -73,7 +73,10 @@ jobs:
           sudo systemctl start postgresql.service
           sudo -u postgres createuser --superuser "$USER"
           sudo -u postgres createdb --owner "$USER" session_armor
-      - name: Test the session registry
+      - name: Test what uses the database
         env:
           SESSION_ARMOR_TEST_DATABASE: '{"ENGINE": "django.db.backends.postgresql", "NAME": "session_armor", "HOST": "/var/run/postgresql"}'
-        run: pytest tests/test_registry_database.py tests/test_django_registry.py tests/test_django_impersonation.py
+        run: >-
+          pytest tests/test_registry_database.py tests/test_django_registry.py
+          tests/test_django_impersonation.py tests/test_django_live.py
+          tests/test_django_websockets.py tests/test_django_activity.py
