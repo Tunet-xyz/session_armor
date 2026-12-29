@@ -9,7 +9,7 @@ import pytest
 
 pytest.importorskip("flask")
 
-from flask import Flask, g, jsonify, make_response, session  # noqa: E402
+from flask import Flask, g, jsonify, make_response, request, session  # noqa: E402
 
 from session_armor import (  # noqa: E402
     SessionArmorConfig,
@@ -247,11 +247,17 @@ def test_the_extension_installs_once_and_decorates_only_views() -> None:
         armor.require_trusted_session()(None)
 
 
+async def _never_awaited(*arguments: object) -> None:
+    """A hook the adapter, which awaits nothing, would silently never run."""
+
+
 @pytest.mark.parametrize(
     "options",
     [
         {"guard": object()},
         {"identity_resolver": None},
+        {"identity_resolver": _never_awaited},
+        {"on_binding_change": _never_awaited},
         {"on_violation": "no"},
         {"client_factors": 1},
         {"on_binding_change": "log"},
@@ -628,6 +634,26 @@ def test_a_chunked_signal_is_read() -> None:
 
     assert response.status_code == 200
     assert http.get("/me", headers=UA).status_code == 401
+
+
+def test_a_signal_survives_whatever_reads_the_form_first() -> None:
+    app = provider_app()
+
+    @app.before_request
+    def log_what_was_posted() -> None:
+        str(request.form)
+
+    http = app.test_client()
+    http.post("/login/alice/laptop", headers=UA)
+
+    response = app.test_client().post(
+        "/logout", data=logout_body(app, sid="laptop"), content_type=FORM
+    )
+
+    assert response.status_code == 200
+    assert http.get("/me", headers=UA).status_code == 401
+    twice = logout_body(app, sid="laptop") + b"&logout_token=x"
+    assert app.test_client().post("/logout", data=twice, content_type=FORM).status_code == 400
 
 
 def test_a_signal_view_is_named_after_its_receiver_and_needs_one() -> None:

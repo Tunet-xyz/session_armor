@@ -55,9 +55,11 @@ from .exceptions import SessionConfigurationError
 from .identity_provider import ProviderSession
 from .registry import (
     LIMIT_EVICT_OLDEST,
+    ProviderKeys,
     SessionLedger,
     SessionRecord,
     SessionRegistry,
+    record_expires_at,
     validate_limit,
 )
 
@@ -259,6 +261,23 @@ class SessionArmorConfig:
             raise SessionConfigurationError(
                 "impersonation_lifetime must be no greater than one day."
             )
+
+    def record_expires_at(self, record: SessionRecord) -> float:
+        """The moment after which a session registry may drop ``record``.
+
+        For a store whose entries expire by themselves, such as Redis. Compute
+        it again whenever the record is written or touched. Do not count from
+        the moment of the write instead: a record can be dated ahead, and one
+        that is dropped early lets something back in that was ended.
+        """
+
+        return record_expires_at(
+            record,
+            absolute_timeout=self.absolute_timeout,
+            idle_timeout=self.idle_timeout,
+            touch_interval=self.registry_touch_interval,
+            clock_skew=self.clock_skew,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,8 +497,10 @@ class SessionGuard:
         comes from, so that the provider can end it
         (``session_armor.identity_provider``). It needs a registry. Raises
         :class:`~session_armor.identity_provider.ProviderSessionEnded` when
-        the provider ended the sign-in after it issued the ID token; the
-        session is then not bound.
+        the provider ended the sign-in after it issued the ID token, or issued
+        it longer ago than ``absolute_timeout`` or a day, when nobody can tell
+        any more; the session is then not bound. A session that is established
+        again without it still counts as one from the sign-in it came from.
 
         Raises ``PermissionError``, changing nothing, for an impersonated
         session: establishing it would make it an ordinary session of the
@@ -808,6 +829,18 @@ class SessionGuard:
         """The subject's live sessions, most recently seen first. Needs a registry."""
 
         return self._registry_book().ledger.live(subject, time.time() if now is None else now)
+
+    def prune_sessions(self, *, now: float | None = None) -> int:
+        """Delete the registry's records of sessions that can no longer be used.
+
+        For a scheduled job, with a registry that keeps every record until it
+        is told otherwise, such as a database table. Returns how many went.
+        The registry needs a method ``prune(*, established_before,
+        last_seen_before) -> int``; without one this raises
+        :class:`~session_armor.SessionConfigurationError`.
+        """
+
+        return self._registry_book().ledger.prune(time.time() if now is None else now)
 
     def end_session(self, subject: str, session_identifier: str) -> bool:
         """End one session by its identifier. Returns whether it existed.
@@ -1242,7 +1275,7 @@ class SessionGuard:
         identity: SessionIdentity,
         client: ClientContext,
         now: float,
-        provider: ProviderSession | None,
+        provider: ProviderKeys | None,
     ) -> SessionRecord:
         ip = self.client_ip(client)
         label = client.user_agent if self._client_label is None else self._client_label(client)
@@ -1255,7 +1288,7 @@ class SessionGuard:
             last_seen_at=now,
             ip_hash=self.hash_ip(ip, length=32) if ip else None,
             client_label=label if isinstance(label, str) else "",
-            provider=None if provider is None else provider_keys(provider),
+            provider=provider,
         )
 
     def _factor_items(
@@ -1454,7 +1487,12 @@ class SessionGuard:
     ) -> None:
         binding = self._binding_mac(client)
         claims = self._claims_mac(identity)
-        if self._ledger is not None:
+        came_from = None if provider is None else provider_keys(provider)
+        if self._book is not None:
+            if came_from is None:
+                # Nobody said otherwise: it is still a session from the sign-in
+                # it came from, which the provider can end.
+                came_from = self._book.came_from(session.get("_sa_nonce"), identity.subject)
             # Establishing again replaces the session: its old record goes too,
             # so the same session is never counted twice against the limit.
             self._forget(session, identity)
@@ -1480,10 +1518,12 @@ class SessionGuard:
             )
         if self._ledger is not None:
             try:
-                record = self._record(session, identity, client, now, provider)
+                record = self._record(session, identity, client, now, came_from)
+                if provider is not None and came_from is not None:
+                    self._provider_book().admit(came_from, now)
                 evicted = self._ledger.register(record, now, on_settled=self._audit_limit)
                 self._audit_limit(evicted)
-                if provider is not None:
+                if came_from is not None:
                     self._provider_book().confirm(record, self._audit_provider_ended)
             except BaseException:
                 # A session that is not registered must not stay bound.

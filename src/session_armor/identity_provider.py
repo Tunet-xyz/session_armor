@@ -43,6 +43,7 @@ come with SessionArmor can.
 from __future__ import annotations
 
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -55,7 +56,7 @@ from types import MappingProxyType
 from typing import Any, ClassVar, NamedTuple, NoReturn, Protocol
 from urllib.parse import parse_qsl
 
-from ._primitives import sanitize_for_log
+from ._primitives import require_plain, sanitize_for_log
 from .exceptions import SessionArmorError, SessionConfigurationError
 
 __all__ = [
@@ -150,8 +151,9 @@ class ProviderSessionEnded(SessionArmorError):
     """The identity provider ended this sign-in before it was complete.
 
     ``establish()`` raises it, having stored nothing, when the provider ended
-    the user's session after it issued the ID token. Treat it as a sign-in
-    that failed.
+    the user's session after it issued the ID token. It also does when the
+    token was issued so long ago, more than the absolute timeout or a day,
+    that nobody can tell any more. Treat it as a sign-in that failed.
     """
 
 
@@ -272,9 +274,7 @@ class ProviderSignal:
     session_id: str | None = None
     users: tuple[Any, ...] = ()
     ended: int = 0
-    events: Mapping[str, Mapping[str, object]] = field(
-        default_factory=lambda: MappingProxyType({})
-    )
+    events: Mapping[str, Mapping[str, object]] = field(default_factory=lambda: MappingProxyType({}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,9 +437,7 @@ class _Accepted:
     token: _Token
     named: _Named
     identifier: Mapping[str, object] | None = None
-    events: Mapping[str, Mapping[str, object]] = field(
-        default_factory=lambda: MappingProxyType({})
-    )
+    events: Mapping[str, Mapping[str, object]] = field(default_factory=lambda: MappingProxyType({}))
     #: Whether the signal ends sessions, or only informs.
     ends: bool = True
     #: When its token is of no use any more, where a token may be used once.
@@ -490,11 +488,14 @@ class SignalReceiver:
                 raise SessionConfigurationError(
                     "sessions must be a SessionGuard, or the Django adapter's sessions module."
                 )
-        if not callable(verify):
-            raise SessionConfigurationError("verify must be callable.")
-        for name, hook in (("find_users", find_users), ("on_signal", on_signal)):
-            if hook is not None and not callable(hook):
+        for name, hook in (
+            ("verify", verify),
+            ("find_users", find_users),
+            ("on_signal", on_signal),
+        ):
+            if not callable(hook) and (hook is not None or name == "verify"):
                 raise SessionConfigurationError(f"{name} must be callable.")
+            require_plain(name, hook)
         if isinstance(issuer_aliases, str):
             raise SessionConfigurationError("issuer_aliases must be a sequence of names.")
         if isinstance(leeway, bool) or not isinstance(leeway, int) or not 0 <= leeway <= 600:
@@ -514,7 +515,7 @@ class SignalReceiver:
         self._sessions = sessions
         self._verify = verify
         self._find_users = find_users
-        self._on_signal = on_signal
+        self._on_signal: Callable[[ProviderSignal], object] | None = on_signal
         self._leeway = leeway
         sessions.require_provider_registry()
 
@@ -542,9 +543,11 @@ class SignalReceiver:
             if not isinstance(body, bytes) or len(body) > MAX_SIGNAL_BYTES:
                 _refuse("invalid_request", "The request is too large.")
             accepted = self._accept(content_type, body, authorization, current)
-            signal = self._act(accepted, current)
-            if self._on_signal is not None:
-                self._on_signal(signal)
+            try:
+                self._report(self._act(accepted, current))
+            except SignalError:
+                self._done(accepted, current)
+                raise
             self._done(accepted, current)
         except SignalError as error:
             logger.warning("SessionArmor refused %s: %s", self._what, error.description)
@@ -554,8 +557,7 @@ class SignalReceiver:
             return self._unavailable()
         except Exception:
             logger.error(
-                "SessionArmor could not act on %s: sessions the provider ended may still "
-                "be alive",
+                "SessionArmor could not act on %s: sessions the provider ended may still be alive",
                 self._what,
                 exc_info=True,
             )
@@ -580,7 +582,21 @@ class SignalReceiver:
         return SignalResponse(503)
 
     def _done(self, accepted: _Accepted, now: float) -> None:
-        """What is left to do once the signal was acted on."""
+        """What is left to do once there is an answer to the signal, unless it
+        is that acting on it failed."""
+
+    def _report(self, signal: ProviderSignal) -> None:
+        """Tell the application."""
+
+        if self._on_signal is None:
+            return
+        answer = self._on_signal(signal)
+        if inspect.isawaitable(answer):
+            # From a function that wraps an async one. What that one was to do
+            # has not been done.
+            if inspect.iscoroutine(answer):
+                answer.close()
+            raise TypeError("on_signal must be an ordinary function, not an async one.")
 
     # -- the token -----------------------------------------------------------
 
@@ -841,9 +857,7 @@ class SecurityEvents(SignalReceiver):
         authorization_header: str | None = None,
         require_type: bool = True,
     ) -> None:
-        self._ending = (
-            frozenset() if isinstance(ending_events, str) else frozenset(ending_events)
-        )
+        self._ending = frozenset() if isinstance(ending_events, str) else frozenset(ending_events)
         if isinstance(ending_events, str) or not all(
             isinstance(name, str) and name for name in self._ending
         ):
@@ -970,7 +984,9 @@ class GlobalTokenRevocation(SignalReceiver):
     The provider is answered 204; 401 when the request is not authenticated,
     400 when it is malformed or names the user in a way nobody here
     understands, 404 when there is no such user and 422 when the sessions
-    could not be ended. The token that authenticates a request works once.
+    could not be ended. The token that authenticates a request works once,
+    whatever the answer was, unless it was that the sessions could not be
+    ended: the provider may then send the request again.
     """
 
     _what = "a global token revocation"
@@ -994,6 +1010,25 @@ class GlobalTokenRevocation(SignalReceiver):
         # could name another user with it.
         if self._sessions.provider_signal_seen(self.issuer, token.signal_id, now=now):
             _refuse("unauthorized", "The token was used before.")
+        good_until = expires_at + self._leeway
+        try:
+            identifier, named = self._requested(content_type, body)
+        except SignalError:
+            self._spend(token, good_until, now)
+            raise
+        return _Accepted(
+            signal_type="global-token-revocation",
+            token=token,
+            named=named,
+            identifier=identifier,
+            good_until=good_until,
+        )
+
+    def _requested(
+        self, content_type: str | None, body: bytes
+    ) -> tuple[Mapping[str, object], _Named]:
+        """Whom the request names, in the request's words and in ours."""
+
         if _media_type(content_type) != "application/json":
             _refuse("invalid_request", "The request is not of the type application/json.")
         identifier = _identifier(_json_object(body, "The request").get("sub_id"))
@@ -1002,23 +1037,17 @@ class GlobalTokenRevocation(SignalReceiver):
             named.subject is None and self._find_users is None
         ):
             _refuse("invalid_request", "The subject identifier is of an unsupported format.")
-        return _Accepted(
-            signal_type="global-token-revocation",
-            token=token,
-            named=named,
-            identifier=identifier,
-            good_until=expires_at + self._leeway,
-        )
+        return identifier, named
 
     def _unknown(self, named: _Named) -> None:
         _refuse("not_found", "There is no such user.")
 
     def _done(self, accepted: _Accepted, now: float) -> None:
+        self._spend(accepted.token, accepted.good_until, now)
+
+    def _spend(self, token: _Token, good_until: float, now: float) -> None:
         self._sessions.provider_signal_seen(
-            self.issuer,
-            accepted.token.signal_id,
-            remember_until=accepted.good_until,
-            now=now,
+            self.issuer, token.signal_id, remember_until=good_until, now=now
         )
 
     def _refused(self, error: SignalError) -> SignalResponse:

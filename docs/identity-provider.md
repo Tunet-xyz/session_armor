@@ -111,9 +111,13 @@ the other.
 `guard.establish(session, identity, client, provider=...)`.
 
 `ProviderSessionEnded` means that the provider ended this very sign-in after it
-issued the ID token. Nothing was established. Clear the session and show a
-page with a link to sign in again. Do not send the user straight back to the
-provider: if it goes on ending the sign-in, that is a loop.
+issued the ID token, or issued it too long ago to tell
+([below](#what-a-signal-ends)). Nothing was established. Clear the session and
+show a page with a link to sign in again. Do not send the user straight back to
+the provider: if it goes on ending the sign-in, that is a loop.
+
+A session that is established again without `provider`, for example to start its
+timeouts again, still counts as one from the sign-in it came from.
 
 The record holds digests of the issuer, the user and the provider's session,
 and the time the ID token was issued. It does not hold their values.
@@ -225,10 +229,18 @@ signal counts as earlier.
 **A sign-in that is under way ends too.** Between the ID token and the session
 there can be a sign-up form or a second factor. If the signal arrives in that
 time, `establish()` raises `ProviderSessionEnded`. To know that, the registry
-keeps a note of each signal for an hour, or for the absolute timeout if that is
-shorter and `prune_session_records` runs. With Django the notes are rows of the
-session table whose subject begins with `session-armor:`. The admin leaves them
-out.
+keeps a note of each signal for as long as a session may last (the absolute
+timeout), and for a day at most. With Django the notes are rows of the session
+table whose subject begins with `session-armor:`. The admin leaves them out,
+and `prune_session_records` deletes them when their time is up. In a store of
+your own, let them expire [by their own times](sessions.md#your-own-store).
+
+**An ID token from before a signal is never good again.** Some providers issue
+ID tokens that are valid for hours, longer than a note is kept. So a sign-in
+whose ID token is older than the absolute timeout, or than a day, is refused
+with `ProviderSessionEnded` too: nobody could tell any more whether the
+provider has ended it. It matters where a mobile or single-page application
+trades an ID token for a session.
 
 ### `find_users`
 
@@ -255,8 +267,14 @@ one customer can sign out another's.
 Called with a `ProviderSignal` once the sessions have ended, for what else is
 yours to end: refresh tokens, API keys, open WebSockets. Keep it short, because
 the provider waits for the answer; hand longer work to a queue. If it raises,
-the provider is told that the signal failed and may send it again, so it has
-to be safe to run twice.
+the provider is told that the signal failed and may send it again.
+
+It is an ordinary function, not an `async` one, and it has to be safe to run
+twice: RFC 8935 lets a provider send an event any number of times. Events can
+also arrive late and out of order. Ending things is safe then. Before you
+*undo* something, such as enabling an account again on `ACCOUNT_ENABLED`,
+compare `signal.issued_at` with that of the last signal you acted on for the
+user, or an old event sent again would undo a newer one.
 
 ## Back-channel logout
 
@@ -360,9 +378,11 @@ Okta names the user by e-mail address, or, where it provisions your users, by
 your own identifier (`iss_sub`, with your issuer), so `find_users` is needed.
 
 The token authenticates the request, and its signature does not cover the user
-named beside it. It is therefore accepted once, for as long as it is valid,
-which may not be more than an hour. Two copies that arrive in the same instant
-can both be accepted.
+named beside it. It is therefore accepted once, whatever the answer was: also
+one that said there is no such user uses it up. Only after a failure here
+(422 or 503) may the provider send the same request again. A token that is
+valid for more than an hour is refused. Two copies that arrive in the same
+instant can both be accepted.
 
 Behind Apache with mod_wsgi, set `WSGIPassAuthorization On`, or the token never
 arrives.
@@ -412,7 +432,9 @@ sessions.end_provider_sessions("https://login.example.com", subject="24828976100
 ```
 
 `session_id=` names a session there, `users=` your own users, and `issued_at=`
-the provider's time of the message; without it the time is now. With the
+the provider's time of the message, in seconds since 1970; without it the time
+is now. A time more than ten minutes in the future, such as one in
+milliseconds, raises `ValueError`: it would keep the user signed out. With the
 engine it is `guard.end_provider_sessions(...)`. For a SAML sign-in, build the
 record yourself:
 

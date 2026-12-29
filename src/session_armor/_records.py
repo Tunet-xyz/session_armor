@@ -18,7 +18,13 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from . import impersonation as _impersonation
-from .registry import SessionLedger, SessionRecord, reserved_subject
+from .registry import (
+    ProviderKeys,
+    ProviderSessionRegistry,
+    SessionLedger,
+    SessionRecord,
+    reserved_subject,
+)
 
 IDENTIFIER_PURPOSE = "session-armor:identifier:v1"
 
@@ -101,6 +107,26 @@ class SessionBook:
                 if self.ledger.registry.get(owner, name) is not None:
                     return name
         return self.name(nonce, owner)
+
+    def came_from(self, nonce: object, owner: str) -> ProviderKeys | None:
+        """Which sign-in at an identity provider the session came from.
+
+        ``nonce`` is whatever the session holds under that name: a session
+        that was never established has none, and one of somebody else gives a
+        name under which ``owner`` has no record.
+        """
+
+        if (
+            not isinstance(nonce, str)
+            or len(nonce) != 64
+            or not isinstance(self.ledger.registry, ProviderSessionRegistry)
+        ):
+            return None
+        for key in self._keys:
+            record = self.ledger.registry.get(owner, self.name(nonce, owner, key))
+            if record is not None:
+                return record.provider
+        return None
 
     def move(self, record: str, nonce: str, owner: str) -> bool:
         """Give the session's record the name of a new nonce. False when the

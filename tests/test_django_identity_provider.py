@@ -11,6 +11,7 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.contrib.sessions.backends.db import SessionStore
+from django.core.management import call_command
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.http import HttpResponse
@@ -39,6 +40,16 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "session_armor.adapters.django.SessionSecurityMiddleware",
 ]
+
+
+def reads_the_form(get_response):
+    """A middleware that looks at every form, as one that logs requests does."""
+
+    def middleware(request):
+        str(request.POST)
+        return get_response(request)
+
+    return middleware
 
 
 @pytest.fixture
@@ -149,10 +160,10 @@ def test_a_revocation_names_users_of_this_application(site, users) -> None:
     sessions_of_ann = [sign_in("ann", {}), sign_in("ann", id_token(site))]
     bo = sign_in("bo", {})
     now = time.time()
-    claims = {"iss": site.ISSUER, "aud": site.REVOCATION, "iat": now, "exp": now + 300, "jti": "1"}
+    claims = {"iss": site.ISSUER, "aud": site.REVOCATION, "iat": now, "exp": now + 300}
 
-    def revoke(email: str):
-        bearer = site.provider.token(claims, "global-token-revocation+jwt")
+    def revoke(email: str, jti: str = "1"):
+        bearer = site.provider.token({**claims, "jti": jti}, "global-token-revocation+jwt")
         return Client(enforce_csrf_checks=True).post(
             "/revoke/",
             {"sub_id": {"format": "email", "email": email}},
@@ -160,7 +171,7 @@ def test_a_revocation_names_users_of_this_application(site, users) -> None:
             HTTP_AUTHORIZATION=f"Bearer {bearer}",
         )
 
-    assert revoke("nobody@example.com").status_code == 404
+    assert revoke("nobody@example.com", "0").status_code == 404
     response = revoke("ann@example.com")
 
     assert (response.status_code, response.content) == (204, b"")
@@ -170,6 +181,55 @@ def test_a_revocation_names_users_of_this_application(site, users) -> None:
     again = revoke("bo@example.com")
     assert again.status_code == 401 and again["WWW-Authenticate"] == "Bearer"
     assert signed_in(bo) == "bo"
+
+
+def test_an_id_token_from_before_a_logout_is_no_good_after_the_records_are_pruned(
+    site, users, settings, monkeypatch
+) -> None:
+    settings.SESSION_ARMOR_ABSOLUTE_TIMEOUT = 14_400
+    claims = id_token(site, sid="laptop")
+    assert deliver(site, sub="ann-there", sid="laptop").status_code == 200
+    real = time.time
+    for minutes in (30, 95, 200, 239, 241, 600):
+        monkeypatch.setattr(time, "time", lambda minutes=minutes: real() + minutes * 60)
+        call_command("prune_session_records", verbosity=0)
+
+        response = browser().post("/callback/", {"user": "ann", **claims}, content_type=JSON)
+
+        assert response.status_code == 403, f"signed in {minutes} minutes later"
+    assert not SessionEntry.objects.filter(subject=str(users[0].pk)).exists()
+
+
+def test_a_login_in_the_same_session_does_not_cut_it_off_from_the_provider(
+    site, users, settings, monkeypatch
+) -> None:
+    settings.SESSION_ARMOR_ABSOLUTE_TIMEOUT = 1_800
+    settings.SESSION_ARMOR_IDLE_TIMEOUT = 1_200
+    http = sign_in("ann", id_token(site, sid="laptop"))
+    real = time.time
+    # Logins that say nothing of a provider, such as after a second factor. The
+    # last is later than a new sign-in could be with that ID token.
+    for minutes in (0, 15, 29, 40):
+        monkeypatch.setattr(time, "time", lambda minutes=minutes: real() + minutes * 60)
+        assert signed_in(http) == "ann"
+        assert http.post("/callback/", {"user": "ann"}, content_type=JSON).status_code == 200
+    assert signed_in(http) == "ann"
+
+    assert deliver(site, sub="ann-there", sid="laptop").status_code == 200
+
+    assert signed_in(http) is None
+
+
+def test_a_middleware_that_reads_the_form_first_does_not_matter(site, users, settings) -> None:
+    settings.MIDDLEWARE = [
+        "tests.test_django_identity_provider.reads_the_form",
+        *settings.MIDDLEWARE,
+    ]
+    http = sign_in("ann", id_token(site, sid="laptop"))
+
+    assert deliver(site, sid="laptop").status_code == 200
+
+    assert signed_in(http) is None
 
 
 def test_a_view_can_pick_the_receiver_for_each_request(site, users) -> None:

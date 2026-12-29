@@ -35,9 +35,10 @@ from typing import Any
 from django.http.response import HttpResponseBase
 
 from ...assurance import SessionAssurance
+from ...exceptions import SessionConfigurationError
 from ...identity_provider import ProviderSession, ProviderSessions
 from ...registry import SessionRecord
-from .session import SessionSecurityMiddleware
+from .session import SessionSecurityMiddleware, _session_ledger
 
 __all__ = [
     "credential_changed",
@@ -52,6 +53,7 @@ __all__ = [
     "impersonator",
     "provider_signal_seen",
     "record_authentication",
+    "record_expires_at",
     "require_provider_registry",
     "session_records",
     "using",
@@ -100,6 +102,21 @@ def session_records(
     """The signed-in user's live sessions, most recently seen first."""
 
     return _instance(middleware).list_sessions(request.user)
+
+
+def record_expires_at(record: SessionRecord) -> float:
+    """The moment after which a registry of your own may drop ``record``.
+
+    For a store whose entries expire by themselves, such as Redis. Compute it
+    again whenever the record is written or touched. Do not count from the
+    moment of the write instead: a record can be dated ahead, and one that is
+    dropped early lets something back in that was ended.
+    """
+
+    ledger = _session_ledger()
+    if ledger is None:
+        raise SessionConfigurationError("SESSION_ARMOR_REGISTRY is not set.")
+    return ledger.expires_at(record)
 
 
 def current_session_identifier(

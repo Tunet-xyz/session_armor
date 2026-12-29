@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import math
 import re
@@ -38,6 +39,19 @@ def _secret_bytes(value: object, name: str) -> bytes:
     if len(encoded) < 16:
         raise SessionConfigurationError(f"{name} must contain at least 16 bytes.")
     return encoded
+
+
+def require_plain(name: str, hook: object) -> None:
+    """Refuse a hook that is async where nobody awaits it: what it was to do
+    would never be done."""
+
+    if any(
+        inspect.iscoroutinefunction(function)
+        for function in (hook, getattr(hook, "__call__", None))  # noqa: B004
+    ):
+        raise SessionConfigurationError(
+            f"{name} must be an ordinary function, not an async one: nothing awaits it."
+        )
 
 
 def _proxy_network(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:

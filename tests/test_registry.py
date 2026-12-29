@@ -194,6 +194,82 @@ def test_a_record_is_dead_only_after_the_idle_timeout_plus_the_touch_interval() 
     assert book.live("alice", NOW + 600 + 61) == ()
 
 
+@pytest.mark.parametrize(
+    ("established_at", "last_seen_at"),
+    [(NOW, NOW), (NOW, NOW + 20_000), (NOW, NOW + 40_000), (NOW + 500, NOW + 90_000)],
+)
+def test_a_store_whose_records_expire_keeps_each_as_long_as_it_counts(
+    established_at: float, last_seen_at: float
+) -> None:
+    config = SessionArmorConfig(
+        state_key=KEY, require_establish=True, clock_skew=7, registry_touch_interval=11
+    )
+    old = record(established_at=established_at, last_seen_at=last_seen_at)
+    ends = config.record_expires_at(old)
+    engine = SessionGuard(config, registry=InMemorySessionRegistry())
+    rules = engine._registry_book().ledger
+
+    rules.registry.add(old)
+    assert rules.live("alice", ends) == (old,)
+    assert rules.live("alice", ends + 0.001) == ()
+
+
+def test_old_records_do_not_pile_up_in_memory() -> None:
+    registry = InMemorySessionRegistry()
+    engine = guard(registry)
+    for number in range(50):
+        # Each a user who never comes back, so that nothing meets the record again.
+        sign_in(engine, identity=SessionIdentity(f"visitor-{number}"))
+    assert len(registry._records) == 50
+
+    sign_in(engine, now=NOW + 1_000)
+    assert len(registry._records) == 51, "none of them has timed out"
+    sign_in(engine, now=NOW + 1_921)
+
+    assert [found.subject for found in engine.sessions("alice", now=NOW + 1_921)] == ["alice"] * 2
+    assert set(registry._records) == {"alice"}
+
+
+def test_old_records_in_memory_are_looked_for_once_a_minute(monkeypatch) -> None:
+    registry = InMemorySessionRegistry()
+    engine = guard(registry)
+    looked: list[float] = []
+    monkeypatch.setattr(
+        registry, "prune", lambda **limits: looked.append(limits["last_seen_before"]) or 0
+    )
+
+    for seconds in (0, 1, 30, 59, 60, 61, 119, 120):
+        sign_in(engine, now=NOW + seconds)
+
+    assert [round(limit - NOW) + 1_920 for limit in looked] == [0, 60, 120]
+
+
+def test_a_scheduled_job_can_delete_old_records() -> None:
+    registry = InMemorySessionRegistry()
+    engine = guard(registry)
+    sign_in(engine, now=NOW)
+    sign_in(engine, now=NOW + 1_000)
+
+    assert engine.prune_sessions(now=NOW + 1_920) == 0
+    assert engine.prune_sessions(now=NOW + 1_921) == 1
+    assert engine.prune_sessions() == 1
+    assert registry._records == {}
+
+
+def test_a_registry_that_cannot_delete_old_records_says_so() -> None:
+    class Minimal:
+        def add(self, record): ...
+        def get(self, subject, session_identifier): ...
+        def touch(self, subject, session_identifier, seen_at): ...
+        def remove(self, subject, session_identifier): ...
+        def records(self, subject): ...
+
+    with pytest.raises(SessionConfigurationError, match="prune"):
+        guard(Minimal()).prune_sessions()
+    with pytest.raises(SessionConfigurationError, match="registry"):
+        SessionGuard(SessionArmorConfig(state_key=KEY)).prune_sessions()
+
+
 def test_check_reports_a_missing_record_and_touches_only_when_stale() -> None:
     registry = InMemorySessionRegistry()
     book = ledger(registry, touch_interval=60)

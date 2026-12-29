@@ -43,6 +43,7 @@ from ...exceptions import SessionConfigurationError
 from ...identity_provider import ProviderSession
 from ...registry import (
     LIMIT_EVICT_OLDEST,
+    ProviderKeys,
     SessionLedger,
     SessionRecord,
     SessionRegistry,
@@ -1080,7 +1081,13 @@ class SessionSecurityMiddleware:
             return False
         return True
 
-    def _register(self, request, user, now: float, provider: ProviderSession | None) -> None:
+    def _register(
+        self, request, user, now: float, provider: ProviderKeys | None, *, new: bool
+    ) -> None:
+        """Store the session's record. ``provider`` is the sign-in at an
+        identity provider it comes from, and ``new`` whether that is one the
+        user has just completed."""
+
         book = _session_book()
         if book is None:
             return
@@ -1095,8 +1102,10 @@ class SessionSecurityMiddleware:
                 last_seen_at=now,
                 ip_hash=hash_ip(ip, length=32) if ip else None,
                 client_label=label if isinstance(label, str) else "",
-                provider=None if provider is None else provider_keys(provider),
+                provider=provider,
             )
+            if provider is not None and new:
+                ProviderBook(book.ledger).admit(provider, now)
             evicted = book.ledger.register(record, now, on_settled=self._audit_limit)
             self._audit_limit(evicted)
             if provider is not None:
@@ -1732,8 +1741,11 @@ class SessionSecurityMiddleware:
         (``session_armor.identity_provider``); without it,
         :meth:`get_provider_session` is asked. It needs a registry. Raises
         :class:`~session_armor.identity_provider.ProviderSessionEnded` when
-        the provider ended the sign-in after it issued the ID token; the
-        session is then left unestablished.
+        the provider ended the sign-in after it issued the ID token, or issued
+        it longer ago than ``SESSION_ARMOR_ABSOLUTE_TIMEOUT`` or a day, when
+        nobody can tell any more; the session is then left unestablished. A
+        session that is established again without it still counts as one from
+        the sign-in it came from.
 
         Raises ``PermissionError``, changing nothing, for an impersonated
         session: :meth:`end_impersonation` returns it to its actor first. The
@@ -1932,8 +1944,14 @@ class SessionSecurityMiddleware:
         provider: ProviderSession | None = None,
     ) -> None:
         subject = request.user if user is None else user
-        refuse_reserved(self.get_subject_identifier(subject))
-        if _session_ledger() is not None:
+        owner = refuse_reserved(self.get_subject_identifier(subject))
+        came_from = None if provider is None else provider_keys(provider)
+        book = _session_book()
+        if book is not None:
+            if came_from is None:
+                # Nobody said otherwise: it is still a session from the sign-in
+                # it came from, which the provider can end.
+                came_from = book.came_from(request.session.get("_sa_nonce"), owner)
             # Establishing again replaces the session: its old record goes too,
             # so the same session is never counted twice against the limit.
             self._forget(request, subject)
@@ -1963,7 +1981,7 @@ class SessionSecurityMiddleware:
                 request.session["_sa_nonce"],
                 _authentication.recorded((), methods, now),
             )
-        self._register(request, subject, now, provider)
+        self._register(request, subject, now, came_from, new=provider is not None)
         self.on_session_init(request)
 
     def _validate_state(

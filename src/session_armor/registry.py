@@ -36,6 +36,8 @@ MAX_CLIENT_LABEL = 200
 #: asked to return for one subject.
 MAX_SESSIONS_PER_SUBJECT = 1_000
 _MAX_END_ALL_PASSES = 1_000
+#: How often, in seconds, old records are deleted from this process's memory.
+_PRUNE_INTERVAL = 60
 
 #: What the subject of every record begins with that is not a session of a
 #: user, such as the link of an impersonated session. No identity may use it.
@@ -151,6 +153,16 @@ class SessionRegistry(Protocol):
     returns ``True``; otherwise it returns ``False`` and does not call it.
     The limit is then applied again when every record can be seen. Without
     the method, such a store can hold more sessions than the limit.
+
+    A record may be dropped once its session can no longer be used, and not
+    earlier: some records stand for a session, or a sign-in, that was ended,
+    and are dated ahead. A store that deletes on demand also provides
+    ``prune(*, established_before, last_seen_before) -> int``, which deletes
+    the records established before the one time or last seen before the other
+    (see :meth:`~session_armor.SessionGuard.prune_sessions`). A store whose
+    records expire takes the moment from
+    :meth:`~session_armor.SessionArmorConfig.record_expires_at`, or with
+    Django from ``session_armor.adapters.django.sessions.record_expires_at()``.
     """
 
     def add(self, record: SessionRecord) -> None:
@@ -188,12 +200,14 @@ class InMemorySessionRegistry:
 
     Records are lost on restart, which ends every session, and are not shared
     between worker processes. Use a database- or cache-backed registry in
-    production.
+    production. The engine calls :meth:`prune` itself while sessions begin, at
+    most once a minute, so that the memory does not fill with old records.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._records: dict[str, dict[str, SessionRecord]] = {}
+        self._pruned_at = float("-inf")
 
     def add(self, record: SessionRecord) -> None:
         if not isinstance(record, SessionRecord):
@@ -235,6 +249,56 @@ class InMemorySessionRegistry:
                 if record.provider is not None
                 and key in (record.provider.subject, record.provider.session)
             )
+
+    def prune(self, *, established_before: float, last_seen_before: float) -> int:
+        """Delete the records established before the one time or last seen
+        before the other. Return how many there were."""
+
+        with self._lock:
+            dead = [
+                (record.subject, record.session_identifier)
+                for records in self._records.values()
+                for record in records.values()
+                if record.established_at < established_before
+                or record.last_seen_at < last_seen_before
+            ]
+            for subject, identifier in dead:
+                del self._records[subject][identifier]
+                if not self._records[subject]:
+                    del self._records[subject]
+            return len(dead)
+
+    def _prune_is_due(self, now: float) -> bool:
+        """Whether to call :meth:`prune` now. Says so once, then not for a while."""
+
+        with self._lock:
+            if 0 <= now - self._pruned_at < _PRUNE_INTERVAL:
+                return False
+            self._pruned_at = now
+            return True
+
+
+def record_expires_at(
+    record: SessionRecord,
+    *,
+    absolute_timeout: int,
+    idle_timeout: int,
+    touch_interval: int,
+    clock_skew: int,
+) -> float:
+    """The moment after which the record is of a session that can no longer be used.
+
+    ``last_seen_at`` trails real activity by up to ``touch_interval``, so only
+    a record idle for longer than both together is certainly dead.
+    """
+
+    return (
+        min(
+            record.established_at + absolute_timeout,
+            record.last_seen_at + idle_timeout + touch_interval,
+        )
+        + clock_skew
+    )
 
 
 def validate_limit(max_sessions: object, action: object, touch_interval: object) -> None:
@@ -293,7 +357,7 @@ class SessionLedger:
             )
         validate_limit(max_sessions, limit_action, touch_interval)
         self.registry = registry
-        self._absolute_timeout = absolute_timeout
+        self.absolute_timeout = absolute_timeout
         self._idle_timeout = idle_timeout
         self._max_sessions = max_sessions
         self._limit_action = limit_action
@@ -310,14 +374,49 @@ class SessionLedger:
             record.last_seen_at < last_seen_before
         )
 
+    def expires_at(self, record: SessionRecord) -> float:
+        """The moment after which the record can be dropped."""
+
+        return record_expires_at(
+            record,
+            absolute_timeout=self.absolute_timeout,
+            idle_timeout=self._idle_timeout,
+            touch_interval=self._touch_interval,
+            clock_skew=self.clock_skew,
+        )
+
     def dead_before(self, now: float) -> tuple[float, float]:
         """``(established_before, last_seen_before)``: a record older than
         either describes a session that can no longer be used."""
 
         return (
-            now - self._absolute_timeout - self.clock_skew,
+            now - self.absolute_timeout - self.clock_skew,
             now - self._idle_timeout - self._touch_interval - self.clock_skew,
         )
+
+    def prune(self, now: float) -> int:
+        """Delete every record of a session that can no longer be used.
+
+        Returns how many there were. Raises
+        :class:`~session_armor.SessionConfigurationError` when the registry
+        has no ``prune()``.
+        """
+
+        prune = getattr(self.registry, "prune", None)
+        if not callable(prune):
+            raise SessionConfigurationError(
+                "This session registry cannot delete old records: it has no prune()."
+            )
+        established_before, last_seen_before = self.dead_before(now)
+        return int(prune(established_before=established_before, last_seen_before=last_seen_before))
+
+    def add(self, record: SessionRecord, now: float) -> None:
+        """Store a record. In this process's memory, make room for it as well:
+        no scheduled job can."""
+
+        self.registry.add(record)
+        if isinstance(self.registry, InMemorySessionRegistry) and self.registry._prune_is_due(now):
+            self.prune(now)
 
     def records(self, subject: str) -> list[SessionRecord]:
         """What the registry holds for the subject, records of dead sessions included."""
@@ -398,7 +497,7 @@ class SessionLedger:
             for old in evicted
             if self.registry.remove(old.subject, old.session_identifier)
         ]
-        self.registry.add(record)
+        self.add(record, now)
         if self._max_sessions is not None:
             after = self.live(record.subject, now)
             if len(after) > self._max_sessions:
@@ -485,7 +584,7 @@ class SessionLedger:
         ]
         for old in others[MAX_SESSIONS_PER_SUBJECT - 1 :]:
             self.registry.remove(old.subject, old.session_identifier)
-        self.registry.add(record)
+        self.add(record, now)
 
     def migrate(self, subject: str, old_identifier: str, new_identifier: str) -> bool:
         """Move a record to a new identifier, for a session that gets a new nonce.

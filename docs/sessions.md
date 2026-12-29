@@ -364,7 +364,29 @@ the most recently seen first; SessionArmor asks again when it must reach all
 of them. Read from
 the store you write to: a replica that lags can show an ended session as live.
 `InMemorySessionRegistry` is the reference implementation, for tests and
-single-process applications.
+single-process applications. It deletes its old records itself.
+
+**Drop old records, but never early.** A record that is dropped while it still
+counts signs a user out, or lets back in what was ended: some records stand for
+a sign-out, and are dated ahead for that reason. So go by the record's own
+times, not by when it was written:
+
+- A store whose entries expire by themselves, such as Redis, takes the moment
+  from `config.record_expires_at(record)`, or with Django from
+  `sessions.record_expires_at(record)`, in seconds since 1970. Set it when a
+  record is added, and again when `touch` moves its `last_seen_at`.
+- A store that keeps everything, such as a database table, gets one more
+  method, and a scheduled job that calls `guard.prune_sessions()`:
+
+```python
+    def prune(self, *, established_before: float, last_seen_before: float) -> int:
+        """Delete the records established before the one time or last seen before
+        the other. Return how many went."""
+```
+
+`manage.py prune_session_records` calls the same method of the registry that
+`SESSION_ARMOR_REGISTRY` names. Guards that share a registry need the same
+timeouts, because each drops what is old by its own.
 
 To act on [sign-outs an identity provider orders](identity-provider.md), store
 `record.provider` with the record and add a sixth method:
@@ -406,6 +428,7 @@ guard = SessionGuard(
 | `guard.credential_changed(subject, keep=None, credential="password")` | After a password or second factor changed: end every session except `keep`, audited as `credential_changed` |
 | `guard.end_provider_sessions(issuer, subject=..., session_id=...)` | After an identity provider ended a user or a session of its own: see [Sign-outs an identity provider orders](identity-provider.md) |
 | `guard.sign_out(session, identity)` | At logout: remove the record and the state. `False` when the registry failed |
+| `guard.prune_sessions()` | In a scheduled job: delete the records of sessions that can no longer be used, from a registry that has a `prune` method |
 
 The adapters wrap the last one: `sign_out_session(request, identity)` in
 `session_armor.adapters.starlette` and `FlaskSessionArmor.sign_out(identity)`.

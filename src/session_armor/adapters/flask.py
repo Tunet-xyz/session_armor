@@ -20,12 +20,13 @@ import logging
 import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
+from urllib.parse import urlencode
 
 from flask import Flask, abort, current_app, g, redirect, request, session
 from flask.wrappers import Response as FlaskResponse
 from werkzeug.wrappers import Response
 
-from .._primitives import clear_site_data_value, path_is_exempt
+from .._primitives import clear_site_data_value, path_is_exempt, require_plain
 from ..assurance import SessionAssurance
 from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
@@ -89,6 +90,7 @@ class FlaskSessionArmor:
             raise SessionConfigurationError("guard must be a SessionGuard.")
         if not callable(identity_resolver):
             raise SessionConfigurationError("identity_resolver must be callable.")
+        require_plain("identity_resolver", identity_resolver)
         for name, hook in (
             ("on_violation", on_violation),
             ("client_factors", client_factors),
@@ -96,6 +98,7 @@ class FlaskSessionArmor:
         ):
             if hook is not None and not callable(hook):
                 raise SessionConfigurationError(f"{name} must be callable.")
+            require_plain(name, hook)
         if isinstance(exempt_paths, str):
             raise SessionConfigurationError("exempt_paths must be a sequence of path prefixes.")
         if login_url is not None and (not isinstance(login_url, str) or not login_url):
@@ -415,6 +418,9 @@ def signal_view(receiver: ReceiverOrChooser) -> Callable[..., Response]:
         else:
             # One byte more than is allowed says enough.
             body = request.stream.read(MAX_SIGNAL_BYTES + 1)
+        if not body and request.form:
+            # Something read the form before this view did, and took the body.
+            body = urlencode(list(request.form.items(multi=True))).encode("ascii")
         answer = chosen.handle(
             request.headers.get("Content-Type"),
             body,

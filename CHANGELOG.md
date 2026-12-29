@@ -66,7 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `signal_endpoint()` (FastAPI, Starlette) serve a receiver. A signal ends
   only sessions of sign-ins from before it, so a late or repeated one signs
   nobody out who has signed in since, and a sign-in it overtakes is refused
-  with `ProviderSessionEnded`. `end_provider_sessions()` is for a sign-out you
+  with `ProviderSessionEnded`. So is one whose ID token is older than the
+  absolute timeout or a day: nobody could tell any more whether the provider
+  has ended it. `end_provider_sessions()` is for a sign-out you
   learn of in another way. Audited as `session.provider_signal`, and as
   `session.ended` with the reason `identity_provider`. The function that
   checks the signature is the application's: the guide has one for PyJWT,
@@ -245,7 +247,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `prune_session_records` management command. It reads from the database it
   writes to, whatever the router says about reads. `SessionRegistry` is the
   five-method protocol for your own store; `InMemorySessionRegistry` is for
-  tests and single-process applications.
+  tests and single-process applications, and deletes its old records itself.
+  For other stores, `SessionArmorConfig.record_expires_at(record)` and
+  `sessions.record_expires_at(record)` (Django) say when a record may be
+  dropped, and `SessionGuard.prune_sessions()` or `prune_session_records`
+  deletes the old ones when the registry has a `prune()` method.
 - A limit on concurrent sessions: `SESSION_ARMOR_MAX_SESSIONS` with
   `SESSION_ARMOR_SESSION_LIMIT_ACTION` `"evict_oldest"` (the default) or
   `"refuse"` (`establish()` raises `SessionLimitExceeded`). With or without a

@@ -7,6 +7,7 @@ from the providers' own documentation. Only their times are moved.
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import logging
 from collections.abc import Iterator
@@ -89,9 +90,7 @@ class Site:
         started = NOW - ago if at is None else at
         session: dict[str, object] = {}
         provider = (
-            None
-            if subject is None
-            else ProviderSession(issuer, subject, started - 1, session_id)
+            None if subject is None else ProviderSession(issuer, subject, started - 1, session_id)
         )
         self.guard.establish(session, identity, DESK, now=started, provider=provider)
         return session
@@ -639,7 +638,135 @@ def test_what_ended_before_a_registry_failed_is_audited(site, audit) -> None:
     assert [(entry["count"], entry["sid"]) for entry in ended] == [(1, removed[0][:16])]
 
 
+def test_a_session_established_again_is_still_one_from_that_sign_in(site) -> None:
+    session = site.sign_in(session_id=SID)
+
+    # For example to start its timeouts again. Nobody said where it comes from.
+    site.guard.establish(session, ALICE, DESK, now=NOW - 30)
+
+    assert site.alive(session)
+    assert site.logout().status == 200
+    assert not site.alive(session)
+
+
+def test_a_session_kept_going_outlasts_what_a_sign_in_may_take() -> None:
+    site = Site(absolute_timeout=1_800, idle_timeout=900)
+    session = site.sign_in(session_id=SID, at=NOW - 5_000)
+
+    for ago in (4_200, 3_400, 2_600, 1_800, 1_000, 200):
+        assert site.guard.evaluate(session, ALICE, DESK, now=NOW - ago).ok
+        site.guard.establish(session, ALICE, DESK, now=NOW - ago)
+
+    # It was here all the time: a signal would have ended it, and still does.
+    assert site.alive(session)
+    assert site.logout().status == 200
+    assert not site.alive(session)
+
+
+def test_a_session_established_again_from_another_sign_in_is_from_that_one(site) -> None:
+    session = site.sign_in(session_id=SID)
+    site.guard.establish(
+        session, ALICE, DESK, now=NOW - 30, provider=ProviderSession(ISSUER, SUB, NOW - 31, "new")
+    )
+
+    site.guard.end_provider_sessions(ISSUER, session_id=SID, now=NOW)
+    assert site.alive(session)
+    site.guard.end_provider_sessions(ISSUER, session_id="new", now=NOW)
+    assert not site.alive(session)
+
+
+def test_the_next_user_of_a_browser_does_not_inherit_the_sign_in(site) -> None:
+    session = site.sign_in(session_id=SID)
+
+    site.guard.establish(session, BOB, DESK, now=NOW - 30)
+
+    assert site.logout().status == 200
+    assert site.alive(session, BOB)
+
+
 # --- a sign-in under way -------------------------------------------------------------------------
+
+
+def prune(site: Site, now: float) -> None:
+    """What a scheduled job does with a registry that lasts."""
+
+    site.guard.prune_sessions(now=now)
+
+
+def expire(site: Site, now: float) -> None:
+    """What a registry does whose records expire by themselves."""
+
+    for records in list(site.registry._records.values()):
+        for record in list(records.values()):
+            if now > site.guard.config.record_expires_at(record):
+                site.registry.remove(record.subject, record.session_identifier)
+
+
+@pytest.mark.parametrize("forget", [prune, expire])
+@pytest.mark.parametrize("absolute_timeout", [1_800, 28_800, 2_592_000])
+@pytest.mark.parametrize("named", [{"session_id": SID}, {"subject": SUB}, {"users": ["alice"]}])
+def test_an_id_token_from_before_a_sign_out_is_never_good_again(
+    named, absolute_timeout, forget
+) -> None:
+    site = Site(absolute_timeout=absolute_timeout, idle_timeout=900)
+    site.guard.end_provider_sessions(ISSUER, issued_at=NOW, now=NOW, **named)
+
+    later = NOW
+    while later < NOW + min(absolute_timeout, 86_400) * 1.5:
+        later += absolute_timeout / 7 if absolute_timeout < 86_400 else 9_000
+        forget(site, later)
+        for issued in (NOW - 30, NOW, NOW + 5):
+            with pytest.raises(ProviderSessionEnded):
+                site.guard.establish(
+                    {},
+                    ALICE,
+                    DESK,
+                    now=later,
+                    provider=ProviderSession(ISSUER, SUB, issued, SID),
+                )
+
+
+@pytest.mark.parametrize(("absolute_timeout", "longest"), [(1_800, 1_800), (2_592_000, 86_400)])
+def test_a_sign_in_may_take_as_long_as_its_end_is_remembered(absolute_timeout, longest) -> None:
+    site = Site(absolute_timeout=absolute_timeout, idle_timeout=900)
+    signed_in: dict[str, object] = {}
+    site.guard.establish(
+        signed_in, ALICE, DESK, now=NOW, provider=ProviderSession(ISSUER, SUB, NOW - longest)
+    )
+    assert site.alive(signed_in)
+
+    # Nobody could tell any more whether the provider has ended this one.
+    session = copy.deepcopy(signed_in)
+    with pytest.raises(ProviderSessionEnded, match="too long ago"):
+        site.guard.establish(
+            session, ALICE, DESK, now=NOW, provider=ProviderSession(ISSUER, SUB, NOW - longest - 1)
+        )
+
+    # It leaves nothing behind that would pass for a session.
+    assert session == {} and site.guard.sessions("alice", now=NOW) == ()
+
+
+def test_a_time_that_is_not_in_seconds_is_an_error(site) -> None:
+    milliseconds = ProviderSession(ISSUER, SUB, NOW * 1_000, SID)
+
+    # No signal would ever reach this session.
+    with pytest.raises(ValueError, match="seconds"):
+        site.guard.establish({}, ALICE, DESK, now=NOW, provider=milliseconds)
+    # This would keep the user from ever signing in again.
+    with pytest.raises(ValueError, match="seconds"):
+        site.guard.end_provider_sessions(ISSUER, subject=SUB, issued_at=NOW * 1_000, now=NOW)
+
+    assert site.registry._records == {}
+    site.sign_in(at=NOW)
+
+
+def test_a_provider_whose_clock_is_ahead_is_understood(site) -> None:
+    ahead: dict[str, object] = {}
+    site.guard.establish(
+        ahead, ALICE, DESK, now=NOW, provider=ProviderSession(ISSUER, SUB, NOW + 590, SID)
+    )
+
+    assert site.guard.end_provider_sessions(ISSUER, subject=SUB, issued_at=NOW + 595, now=NOW) == 1
 
 
 @pytest.mark.parametrize("sid", [SID, None])
@@ -1140,7 +1267,9 @@ def find_person(identifier):
     return PEOPLE.get(identifier.get("email") or identifier.get("id"))
 
 
-def revoke(site, content=BY_EMAIL, claims=OKTA_BEARER, *, typ="global-token-revocation+jwt", **more):
+def revoke(
+    site, content=BY_EMAIL, claims=OKTA_BEARER, *, typ="global-token-revocation+jwt", **more
+):
     options = {"find_users": find_person, "verify": site.provider.verify, **more}
     receiver = GlobalTokenRevocation(site.guard, issuer=OKTA, audience=ENDPOINT, **options)
     return receiver.handle(
@@ -1194,6 +1323,44 @@ def test_a_revocation_token_works_once(site) -> None:
     assert site.guard.evaluate(since, ALICE, DESK, now=NOW + 101).ok
 
 
+def _refusing(signal: ProviderSignal) -> None:
+    raise SignalError("forbidden", "Not this one.")
+
+
+@pytest.mark.parametrize(
+    ("content", "options", "status"),
+    [
+        ({"sub_id": {"format": "email", "email": "eve@example.com"}}, {}, 404),
+        ({"sub_id": {"format": "email"}}, {}, 400),
+        ([], {}, 400),
+        (BY_EMAIL, {"on_signal": _refusing}, 403),
+    ],
+)
+def test_a_revocation_token_is_used_up_whatever_became_of_the_request(
+    site, content, options, status
+) -> None:
+    session = site.sign_in(BOB, subject=None)
+    assert revoke(site, content, **options).status == status
+
+    # Whoever finds the token in a log could otherwise name anybody with it.
+    everybody = {"find_users": lambda identifier: "bob"}
+    assert revoke(site, **everybody).status == 401
+    assert site.alive(session, BOB)
+
+
+@pytest.mark.parametrize("forget", [prune, expire])
+def test_a_used_revocation_token_is_remembered_until_it_expires(forget) -> None:
+    site = Site(absolute_timeout=120, idle_timeout=61)
+    site.guard.provider_signal_seen(OKTA, "f5641", remember_until=NOW + 300, now=NOW)
+
+    forget(site, NOW + 299)
+    assert site.guard.provider_signal_seen(OKTA, "f5641", now=NOW + 299)
+
+    # And not for good.
+    forget(site, NOW + 300 + 120 + 61 + 60 + 61)
+    assert site.registry._records == {}
+
+
 def test_a_revocation_that_failed_may_be_sent_again(site) -> None:
     session = site.sign_in(subject=None)
     remove = site.registry.remove
@@ -1211,8 +1378,9 @@ def test_a_revocation_that_failed_may_be_sent_again(site) -> None:
 def test_a_provider_learns_that_there_is_no_such_user(site) -> None:
     content = {"sub_id": {"format": "email", "email": "eve@example.com"}}
 
-    assert answer(revoke(site, content))[1]["error"] == "not_found"
-    assert revoke(site, content).status == 404, "nothing was done, so the token is not used up"
+    response = revoke(site, content)
+
+    assert (response.status, answer(response)[1]["error"]) == (404, "not_found")
 
 
 @pytest.mark.parametrize(
@@ -1238,7 +1406,9 @@ def test_a_revocation_that_is_not_authenticated_ends_nothing(site, change, typ) 
     assert site.alive(session)
 
 
-@pytest.mark.parametrize("authorization", [None, "", "Bearer", "Basic abc", "Bearer a b", "Bearer x"])
+@pytest.mark.parametrize(
+    "authorization", [None, "", "Bearer", "Basic abc", "Bearer a b", "Bearer x"]
+)
 def test_a_revocation_needs_a_bearer_token(site, authorization) -> None:
     receiver = GlobalTokenRevocation(
         site.guard, issuer=OKTA, audience=ENDPOINT, verify=site.provider.verify
@@ -1329,6 +1499,17 @@ def test_a_signal_the_application_could_not_act_on_is_sent_again(site, caplog) -
     assert "the queue is down" in caplog.text
 
 
+def test_a_hook_that_returns_a_coroutine_has_not_run(site, caplog) -> None:
+    session = site.sign_in(session_id=SID)
+
+    response = site.logout(on_signal=lambda signal: _coroutine(signal))
+
+    # The refresh tokens it was to revoke are still good: that is no success.
+    assert response.status == 400 and answer(response)[1]["error"] == "server_error"
+    assert "ERROR" in [record.levelname for record in caplog.records]
+    assert not site.alive(session)
+
+
 def test_users_are_what_find_users_returns_each_once(site) -> None:
     claims = {**EVENT_FOR_ALICE, "sub_id": {"format": "email", "email": "a@example.com"}}
     for answered, users in (
@@ -1377,7 +1558,9 @@ def test_sessions_of_your_own_users_end_however_they_signed_in(site) -> None:
         site.sign_in(issuer="https://other.example.com", at=NOW + 90),
     ]
 
-    assert site.guard.end_provider_sessions(ISSUER, users=["alice"], issued_at=NOW, now=NOW + 95) == 2
+    assert (
+        site.guard.end_provider_sessions(ISSUER, users=["alice"], issued_at=NOW, now=NOW + 95) == 2
+    )
 
     assert not any(site.alive(session) for session in sessions)
     assert all(site.guard.evaluate(session, ALICE, DESK, now=NOW + 96).ok for session in since)
@@ -1442,6 +1625,14 @@ def test_no_user_can_be_named_like_what_a_signal_leaves_behind(site) -> None:
 # --- what a receiver is made of -------------------------------------------------------------------------
 
 
+async def _coroutine(*arguments: object) -> None:
+    """A hook that a receiver, which waits for nothing, would never run."""
+
+
+class _AsyncCallable:
+    async def __call__(self, signal: ProviderSignal) -> None: ...
+
+
 @pytest.mark.parametrize(
     "options",
     [
@@ -1454,6 +1645,11 @@ def test_no_user_can_be_named_like_what_a_signal_leaves_behind(site) -> None:
         {"verify": "RS256"},
         {"find_users": "alice"},
         {"on_signal": 7},
+        {"verify": _coroutine},
+        {"find_users": _coroutine},
+        {"on_signal": _coroutine},
+        {"on_signal": functools.partial(_coroutine)},
+        {"on_signal": _AsyncCallable()},
         {"issuer_aliases": ISSUER},
         {"issuer_aliases": [""]},
         {"leeway": -1},

@@ -15,6 +15,11 @@ A sign-in can be under way when a signal arrives: the ID token is issued, the
 session not yet stored. So a signal leaves a mark first and looks for sessions
 second, and a sign-in stores its record first and looks for marks second.
 Whichever comes last sees the other.
+
+A mark is not kept for ever, and an ID token may be good for longer: some
+providers issue them for ten hours. A sign-in is therefore refused once its
+token is older than a mark can be. An ID token from before a signal is never
+good for a session after it.
 """
 
 from __future__ import annotations
@@ -38,12 +43,16 @@ from .registry import (
 
 logger = logging.getLogger("session_armor.session")
 
-#: Seconds a mark is kept: longer than a sign-in takes from the ID token to
-#: the session, with a sign-up form or a second factor in between.
-MARK_LIFETIME = 3_600
+#: The longest a sign-in may take, in seconds, from the ID token to the session
+#: with a sign-up form or a second factor in between. It is also how long marks
+#: are kept. The absolute timeout, when that is shorter.
+LONGEST_SIGN_IN = 86_400
 #: A provider's servers do not share one clock. A sign-in this many seconds
 #: after a signal still counts as one from before it.
 TOLERANCE = 5.0
+#: How far a provider's clock may be ahead of this server's, in seconds. A time
+#: further ahead is no time in seconds: often one in milliseconds.
+AHEAD = 600
 
 #: The reason in the ``session.ended`` audit event.
 ENDED_REASON = "identity_provider"
@@ -132,15 +141,20 @@ class Order:
             if not isinstance(user, str) or not user or reserved_subject(user):
                 raise ValueError("users must hold the subjects of your users.")
         if self.subject is None and self.session_id is None and not self.users:
-            raise ValueError(
-                "Name the user or the session at the provider, or users of your own."
-            )
+            raise ValueError("Name the user or the session at the provider, or users of your own.")
 
     @property
     def until(self) -> float:
         """The last moment, on the provider's clock, a sign-in counts as earlier."""
 
         return self.issued_at + TOLERANCE
+
+
+def _refuse_future(issued_at: float, now: float) -> None:
+    if issued_at > now + AHEAD:
+        raise ValueError(
+            "issued_at lies in the future. It is the provider's time, in seconds since 1970."
+        )
 
 
 def order(
@@ -156,13 +170,16 @@ def order(
 
     if isinstance(users, str):
         raise TypeError("users must be a sequence of subjects, not a string.")
-    return Order(
+    found = Order(
         issuers=(issuer,) if isinstance(issuer, str) else tuple(issuer),
         issued_at=now if issued_at is None else issued_at,
         subject=subject,
         session_id=session_id,
         users=tuple(dict.fromkeys(users)),
     )
+    # It would refuse the user's sign-ins until then.
+    _refuse_future(found.issued_at, now)
+    return found
 
 
 def _names_session(record: SessionRecord) -> bool:
@@ -182,12 +199,29 @@ class ProviderBook:
             )
         self._ledger = ledger
         self._registry: ProviderSessionRegistry = ledger.registry
+        self._longest_sign_in = min(ledger.absolute_timeout, LONGEST_SIGN_IN)
 
     # -- a sign-in ----------------------------------------------------------
 
-    def confirm(
-        self, record: SessionRecord, ended_later: Callable[[SessionRecord], None]
-    ) -> None:
+    def admit(self, keys: ProviderKeys, now: float) -> None:
+        """Refuse a sign-in whose time leaves nothing to go by.
+
+        Call it for a new sign-in before its session is stored, not for a
+        session that is established again: that one was here all the time, and
+        a signal would have ended it. Raises :class:`ProviderSessionEnded` when
+        the ID token was issued so long ago that a signal since then may be
+        forgotten, and ``ValueError`` for a time in the future, after which no
+        signal would reach the session.
+        """
+
+        _refuse_future(keys.issued_at, now)
+        if now - keys.issued_at > self._longest_sign_in:
+            raise ProviderSessionEnded(
+                "The identity provider issued this sign-in too long ago to know whether it "
+                "has ended it since."
+            )
+
+    def confirm(self, record: SessionRecord, ended_later: Callable[[SessionRecord], None]) -> None:
         """Refuse a sign-in that the provider ended after it issued the ID token.
 
         Call it once the session's record is stored. Raises
@@ -287,8 +321,7 @@ class ProviderBook:
                 for owner, identifiers in ended.items():
                     report(owner, identifiers)
             return count + sum(
-                end_user(user, lambda record: self._earlier(record, order))
-                for user in order.users
+                end_user(user, lambda record: self._earlier(record, order)) for user in order.users
             )
 
         count = act()
@@ -322,7 +355,7 @@ class ProviderBook:
                 session_identifier=_digest("provider-mark", key, repr(until)),
                 # What it covers: the sign-ins up to this moment.
                 established_at=until,
-                last_seen_at=max(now, until) + MARK_LIFETIME,
+                last_seen_at=max(now, until) + self._longest_sign_in,
                 client_label=MARK_LABEL,
             ),
             now,
@@ -340,14 +373,17 @@ class ProviderBook:
         """Remember the signal at least until ``until``, when its token expires."""
 
         key = _digest("provider-signal", issuer, signal_id)
-        self._registry.add(
+        # Both times, or a job that removes old records could take it earlier.
+        last = max(now, until)
+        self._ledger.add(
             SessionRecord(
                 subject=SIGNAL_SUBJECT_PREFIX + key,
                 session_identifier=key,
-                established_at=now,
-                last_seen_at=max(now, until),
+                established_at=last,
+                last_seen_at=last,
                 client_label=SIGNAL_LABEL,
-            )
+            ),
+            now,
         )
 
     # -- transactions --------------------------------------------------------

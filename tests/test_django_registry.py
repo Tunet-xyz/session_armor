@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -25,7 +26,7 @@ from session_armor import (
 from session_armor.adapters.django import SessionSecurityMiddleware, checks, sessions
 from session_armor.adapters.django.registry.models import SessionEntry
 from session_armor.adapters.django.registry.store import DatabaseSessionRegistry
-from session_armor.adapters.django.session import _registry_from_path
+from session_armor.adapters.django.session import _registry_from_path, _session_ledger
 from session_armor.registry import InMemorySessionRegistry, SessionLimitExceeded, SessionRecord
 
 KEY = "k" * 32
@@ -626,14 +627,87 @@ def test_prune_deletes_only_records_of_sessions_that_are_over() -> None:
     _registry_from_path.cache_clear()
 
 
-def test_prune_refuses_to_run_without_the_database_registry() -> None:
+class _KeepsEverything:
+    """A registry of an application, over a store that never forgets."""
+
+    def __init__(self) -> None:
+        self.asked: list[dict[str, float]] = []
+
+    def add(self, record) -> None: ...
+    def get(self, subject, session_identifier): ...
+    def touch(self, subject, session_identifier, seen_at) -> None: ...
+    def remove(self, subject, session_identifier): ...
+    def records(self, subject): ...
+
+
+class _ForgetsWhenAsked(_KeepsEverything):
+    def prune(self, *, established_before: float, last_seen_before: float) -> int:
+        self.asked.append(
+            {"established_before": established_before, "last_seen_before": last_seen_before}
+        )
+        return 7
+
+
+def test_a_store_whose_records_expire_learns_when_from_the_settings() -> None:
+    now = 2_000_000.0
+    seen = record("a", established_at=now, last_seen_at=now)
+    late = record("b", established_at=now, last_seen_at=now + 28_000)
+
+    with override_settings(SESSION_ARMOR_STATE_KEY=KEY, SESSION_ARMOR_REGISTRY=_KeepsEverything()):
+        assert sessions.record_expires_at(seen) == now + 1_800 + 60 + 60
+        assert sessions.record_expires_at(late) == now + 28_800 + 60
+        with override_settings(
+            SESSION_ARMOR_IDLE_TIMEOUT=300,
+            SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL=10,
+            SESSION_ARMOR_CLOCK_SKEW=0,
+        ):
+            assert sessions.record_expires_at(seen) == now + 310
     with override_settings(SESSION_ARMOR_STATE_KEY=KEY):
-        with pytest.raises(CommandError, match="not a DatabaseSessionRegistry"):
-            call_command("prune_session_records")
+        with pytest.raises(SessionConfigurationError, match="SESSION_ARMOR_REGISTRY"):
+            sessions.record_expires_at(seen)
+
+
+def test_old_records_in_memory_are_looked_for_once_a_minute(monkeypatch) -> None:
+    registry = InMemorySessionRegistry()
+    looked: list[float] = []
+    monkeypatch.setattr(registry, "prune", lambda **limits: looked.append(1) or 0)
     with override_settings(
-        SESSION_ARMOR_STATE_KEY=KEY, SESSION_ARMOR_REGISTRY=InMemorySessionRegistry()
+        SESSION_ARMOR_STATE_KEY=KEY,
+        SESSION_ARMOR_REGISTRY=registry,
+        SESSION_ARMOR_REQUIRE_ESTABLISH=True,
     ):
-        with pytest.raises(CommandError, match="not a DatabaseSessionRegistry"):
+        for _ in range(5):
+            # The settings are read anew each time; the registry stays.
+            _session_ledger().add(record("a"), 2_000_000.0)
+
+    assert len(looked) == 1
+
+
+def test_prune_works_with_any_registry_that_can_delete_old_records(capsys) -> None:
+    registry = _ForgetsWhenAsked()
+    before = time.time()
+
+    with override_settings(SESSION_ARMOR_STATE_KEY=KEY, SESSION_ARMOR_REGISTRY=registry):
+        call_command("prune_session_records")
+
+    assert capsys.readouterr().out == "Deleted 7 session record(s).\n"
+    [asked] = registry.asked
+    assert asked["established_before"] == pytest.approx(before - 28_800 - 60, abs=30)
+    assert asked["last_seen_before"] == pytest.approx(before - 1_800 - 60 - 60, abs=30)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({}, "not set"),
+        # Another process's memory: "Deleted 0" would say that all is well.
+        ({"SESSION_ARMOR_REGISTRY": InMemorySessionRegistry()}, "memory of each server process"),
+        ({"SESSION_ARMOR_REGISTRY": _KeepsEverything()}, "has no prune"),
+    ],
+)
+def test_prune_says_why_it_cannot_delete_old_records(options, message) -> None:
+    with override_settings(SESSION_ARMOR_STATE_KEY=KEY, **options):
+        with pytest.raises(CommandError, match=message):
             call_command("prune_session_records")
 
 
