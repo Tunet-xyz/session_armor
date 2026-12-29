@@ -38,6 +38,7 @@ from ._primitives import (
     header_client_ip,
     impersonation_entry,
     keyed_hash,
+    provider_signal_entry,
     proxy_is_proved,
     proxy_network_is_too_broad,
     sanitize_for_log,
@@ -45,10 +46,13 @@ from ._primitives import (
     validate_client_ip_header,
     validate_proxy_secret,
 )
+from ._provider_records import ENDED_REASON, ProviderBook, provider_keys
+from ._provider_records import order as provider_order
 from ._records import IDENTIFIER_PURPOSE, SessionBook, asking_actor, refuse_reserved
 from .assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
 from .audit_integrity import AuditSealer
 from .exceptions import SessionConfigurationError
+from .identity_provider import ProviderSession
 from .registry import (
     LIMIT_EVICT_OLDEST,
     SessionLedger,
@@ -453,6 +457,7 @@ class SessionGuard:
         *,
         now: float | None = None,
         authentication_methods: Iterable[str] = (),
+        provider: ProviderSession | None = None,
     ) -> None:
         """Bind the session to this client and identity. Call it at login.
 
@@ -469,6 +474,13 @@ class SessionGuard:
         :class:`~session_armor.registry.SessionLimitExceeded` when the user
         already has ``max_sessions`` sessions. The session is then not bound.
 
+        ``provider`` says which sign-in at an identity provider the session
+        comes from, so that the provider can end it
+        (``session_armor.identity_provider``). It needs a registry. Raises
+        :class:`~session_armor.identity_provider.ProviderSessionEnded` when
+        the provider ended the sign-in after it issued the ID token; the
+        session is then not bound.
+
         Raises ``PermissionError``, changing nothing, for an impersonated
         session: establishing it would make it an ordinary session of the
         user, without the actor's name or the deadline. Return to the actor
@@ -477,12 +489,17 @@ class SessionGuard:
 
         self._check_identity(identity)
         methods = _authentication.method_names(authentication_methods)
+        if provider is not None:
+            provider_keys(provider)
+            self._provider_book()
         if _impersonation.STATE_KEY in session or _impersonation.MAC_KEY in session:
             raise PermissionError(
                 "An impersonated session cannot be established: end the impersonation, "
                 "or clear the session, before a sign-in."
             )
-        self._init(session, identity, client, time.time() if now is None else now, methods)
+        self._init(
+            session, identity, client, time.time() if now is None else now, methods, provider
+        )
 
     def record_authentication(
         self,
@@ -886,6 +903,101 @@ class SessionGuard:
             now=now,
         )
 
+    def end_provider_sessions(
+        self,
+        issuer: str | Sequence[str],
+        *,
+        subject: str | None = None,
+        session_id: str | None = None,
+        users: Iterable[str] = (),
+        issued_at: float | None = None,
+        signal_id: str | None = None,
+        signal_type: str = "logout",
+        now: float | None = None,
+    ) -> int:
+        """End the sessions that an identity provider says are over. Returns how many.
+
+        The receivers in ``session_armor.identity_provider`` call it for a
+        signal they verified. Call it yourself for a sign-out you learn of in
+        another way, such as a webhook, after you checked who sent it.
+
+        ``issuer`` is the provider, as the ID tokens name it; pass several
+        names if it goes by several. ``session_id`` ends the sessions that
+        came from that session at the provider, and those of ``subject``, the
+        user there, that did not record which session they came from.
+        ``subject`` alone ends all sessions that came from that user of the
+        provider. ``users`` are subjects of your own users, all of whose
+        sessions end, however they signed in. Impersonated sessions of theirs
+        end as well, and are not in the number returned.
+
+        Only sessions signed in up to ``issued_at``, the provider's time of
+        the signal, end: a signal that arrives late or twice does not sign a
+        user out who has signed in since. Without it, the time is now. A
+        sign-in that is under way from before it is refused
+        (:class:`~session_armor.identity_provider.ProviderSessionEnded`).
+        ``signal_id`` and ``signal_type`` are for the audit events.
+        """
+
+        current = time.time() if now is None else now
+        order = provider_order(
+            issuer,
+            subject=subject,
+            session_id=session_id,
+            users=users,
+            issued_at=issued_at,
+            now=current,
+        )
+
+        def end_user(user: str, only: Callable[[SessionRecord], bool]) -> int:
+            return self._end_all(
+                user, None, reason=ENDED_REASON, now=current, only=only, signal=signal_id
+            )
+
+        def report(owner: str, identifiers: Sequence[str]) -> None:
+            self._audit_ended(
+                owner,
+                identifiers[0] if len(identifiers) == 1 else None,
+                ENDED_REASON,
+                count=len(identifiers),
+                signal=signal_id,
+            )
+
+        count = self._provider_book().end(order, current, end_user=end_user, report=report)
+        self._audit(
+            lambda: provider_signal_entry(
+                signal_type, order.issuers[0], signal_id, order.issued_at, count
+            ),
+            routine=True,
+            what="an identity provider's signal",
+        )
+        return count
+
+    def require_provider_registry(self) -> None:
+        """Raise ``SessionConfigurationError`` unless :meth:`end_provider_sessions`
+        can work: it needs a registry that can find sessions by provider."""
+
+        self._provider_book()
+
+    def provider_signal_seen(
+        self,
+        issuer: str,
+        signal_id: str,
+        *,
+        remember_until: float | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Whether a signal was remembered before, for a token that may be used
+        once. With ``remember_until`` it is remembered from now on, at least
+        until then."""
+
+        book = self._provider_book()
+        seen = book.seen(issuer, signal_id)
+        if remember_until is not None and not seen:
+            book.remember(
+                issuer, signal_id, remember_until, time.time() if now is None else now
+            )
+        return seen
+
     def sign_out(self, session: MutableMapping[str, object], identity: SessionIdentity) -> bool:
         """Remove this session's record and its state. Call it at logout.
 
@@ -1015,6 +1127,9 @@ class SessionGuard:
             raise SessionConfigurationError("This SessionGuard has no session registry.")
         return self._book
 
+    def _provider_book(self) -> ProviderBook:
+        return ProviderBook(self._registry_book().ledger)
+
     def _session_id(
         self,
         session: Mapping[str, object],
@@ -1064,6 +1179,8 @@ class SessionGuard:
         impersonations: bool = True,
         actor: str | None = None,
         now: float | None = None,
+        only: Callable[[SessionRecord], bool] | None = None,
+        signal: str | None = None,
     ) -> int:
         refuse_reserved(subject)
         asked_by = asking_actor(actor)
@@ -1077,6 +1194,7 @@ class SessionGuard:
                 credential=credential,
                 impersonations=running,
                 actor=asked_by,
+                signal=signal,
             )
 
         return self._registry_book().end_all(
@@ -1085,6 +1203,7 @@ class SessionGuard:
             impersonations=impersonations,
             now=time.time() if now is None else now,
             report=report,
+            only=only,
         )
 
     def _forget(
@@ -1123,6 +1242,7 @@ class SessionGuard:
         identity: SessionIdentity,
         client: ClientContext,
         now: float,
+        provider: ProviderSession | None,
     ) -> SessionRecord:
         ip = self.client_ip(client)
         label = client.user_agent if self._client_label is None else self._client_label(client)
@@ -1135,6 +1255,7 @@ class SessionGuard:
             last_seen_at=now,
             ip_hash=self.hash_ip(ip, length=32) if ip else None,
             client_label=label if isinstance(label, str) else "",
+            provider=None if provider is None else provider_keys(provider),
         )
 
     def _factor_items(
@@ -1329,6 +1450,7 @@ class SessionGuard:
         client: ClientContext,
         now: float,
         methods: Sequence[str] = (),
+        provider: ProviderSession | None = None,
     ) -> None:
         binding = self._binding_mac(client)
         claims = self._claims_mac(identity)
@@ -1358,20 +1480,22 @@ class SessionGuard:
             )
         if self._ledger is not None:
             try:
-                evicted = self._ledger.register(
-                    self._record(session, identity, client, now),
-                    now,
-                    on_settled=self._audit_limit,
-                )
+                record = self._record(session, identity, client, now, provider)
+                evicted = self._ledger.register(record, now, on_settled=self._audit_limit)
+                self._audit_limit(evicted)
+                if provider is not None:
+                    self._provider_book().confirm(record, self._audit_provider_ended)
             except BaseException:
                 # A session that is not registered must not stay bound.
                 self.discard_state(session)
                 raise
-            self._audit_limit(evicted)
 
     def _audit_limit(self, ended: Sequence[SessionRecord]) -> None:
         for record in ended:
             self._audit_ended(record.subject, record.session_identifier, "session_limit")
+
+    def _audit_provider_ended(self, record: SessionRecord) -> None:
+        self._audit_ended(record.subject, record.session_identifier, ENDED_REASON)
 
     def _validate(
         self,
@@ -1676,15 +1800,23 @@ class SessionGuard:
         credential: str | None = None,
         impersonations: int = 0,
         actor: str | None = None,
+        signal: str | None = None,
     ) -> None:
         """Record sessions ended through the registry: by the user, an
-        administrator, the session limit or a changed credential. ``sid`` is a
-        prefix of the session identifier, enough to match evidence without
-        being the whole value."""
+        administrator, the session limit, a changed credential or an identity
+        provider. ``sid`` is a prefix of the session identifier, enough to
+        match evidence without being the whole value."""
 
         def entry() -> Mapping[str, object]:
             return ended_entry(
-                subject, session_identifier, reason, count, credential, impersonations, actor
+                subject,
+                session_identifier,
+                reason,
+                count,
+                credential,
+                impersonations,
+                actor,
+                signal,
             )
 
         self._audit(entry, routine=True, what="an ended session")

@@ -130,6 +130,7 @@ the package and passes the recipes' settings through `review_settings`.
 | `test_with_real_evidence` | Tests that use real evidence from `session_armor.testing` |
 | `list_and_end_sessions` | A session registry in Django: an "active sessions" page, ending a session, and a session limit |
 | `session_records_any_framework` | The same with `SessionGuard`, for FastAPI, Flask or any other framework |
+| `sign_out_with_the_identity_provider` | An identity provider ending sessions here: checking its signature, recording the sign-in, serving the receiver |
 | `ipv6_network_binding` | Binding to the client's network so IPv6 address changes do not sign users out |
 
 `settings` gives each setting's default, type, effect, and guidance;

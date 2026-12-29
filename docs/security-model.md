@@ -29,6 +29,7 @@ SessionArmor assumes the application already uses:
 - A fingerprint is not device identity. A stolen cookie replayed from a sufficiently similar request context may not be detected.
 - IP binding can produce false positives on mobile networks, corporate egress pools, VPNs, and privacy relays. Override `get_fingerprint_factors()` or disable individual inputs when the deployment requires it. For IPv6 clients that change address inside their network, bind to the network (`SESSION_ARMOR_BIND_IPV6_PREFIX = 64`) before turning the binding off; see [network binding](sessions.md#network-binding).
 - A session registry puts its store on the path of every protected request, and a store that cannot be read refuses requests. A session limit is checked at sign-in and is not exact under simultaneous sign-ins. Ending a session takes effect when the store's write commits, and a failed removal at sign-out leaves a cookie-held session valid until it times out. A session needs the state key it was established under for as long as it lives, so removing a retired key early ends the sessions from before the rotation. See [session records](sessions.md).
+- A session here outlives the one at the identity provider unless the provider sends a message, it arrives, and you serve a receiver for it. Some providers send none. See [Sign-outs an identity provider orders](identity-provider.md).
 - The exact User-Agent changes at every browser update, which ends the session. `SESSION_ARMOR_USER_AGENT_BINDING = "stable"` binds to the header without its version numbers; see [User-Agent binding](sessions.md#user-agent-binding).
 - `SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"` is a measurement: a binding change is audited and the session is kept, so a copied cookie is not stopped by the binding, and evidence names no binding factors. See [Observing before you enforce](sessions.md#observing-before-you-enforce).
 - Trusting the wrong `X-Forwarded-For` hop can make the fingerprint attacker-controlled. Set the proxy depth from the actual deployment topology, not from a generic example.
@@ -70,6 +71,7 @@ guide.
 | IP binding | Enabled | Tune for mobile, VPN, and proxy behavior. |
 | Network binding | Exact address | Shorten `SESSION_ARMOR_BIND_IPV6_PREFIX` to 64 where IPv6 clients are signed out by address changes. Shorten the IPv4 prefix only with a reason: a /24 can be a whole office or carrier range. |
 | Session registry and limit | Off | Turn the registry on, with `SESSION_ARMOR_REQUIRE_ESTABLISH = True`, to list and end single sessions; it signs every user out once. Prefer `"evict_oldest"` to `"refuse"` for a limit. |
+| Sign-outs an identity provider orders | Off | Where users sign in through a provider that sends them, record the sign-in and serve a receiver. Without one, the absolute timeout is how long a disabled account stays signed in. |
 | User-Agent binding | Enabled, exact header | Treat as a weak continuity signal, not identity proof. Set `SESSION_ARMOR_USER_AGENT_BINDING = "stable"` for browser users, or every browser update signs them out. |
 | Binding enforcement | Enforced | Use `"observe"` for a limited time to count changes by factor before enforcing on an existing population; `check --deploy` warns while it is on. |
 | Establishment required | Off | Turn `SESSION_ARMOR_REQUIRE_ESTABLISH` on once every login calls `establish()` (or the `establish_on_login` receiver is connected); until then the first request binds the session. |
@@ -85,7 +87,7 @@ guide.
 4. Confirm proxy depth using requests observed through the production ingress path.
 5. Exercise fingerprint changes, idle/absolute expiry, claim drift, exempt paths, and custom rejection responses.
 6. Verify that audit output contains no secrets or unnecessary personal data from custom hooks.
-7. Test gate invalidation and revocation behavior, including long-lived sessions.
+7. Test gate invalidation and revocation behavior, including long-lived sessions. With an identity provider, end a session there and see it end here.
 8. Roll out with observable rejection reasons (each `session.terminated` audit event names one) and a documented recovery path for false positives.
 
 For vulnerability reporting and supported versions, see [`SECURITY.md`](../SECURITY.md).

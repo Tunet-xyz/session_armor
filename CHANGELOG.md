@@ -51,9 +51,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `before_log` hook cannot change it, and a custom field of that name is
   left out of those events with a warning; on any other request `actor`
   remains a field name of the application's. No identity may have a subject
-  that begins with `session-armor:impersonated:`.
+  that begins with `session-armor:`.
   SessionArmor does not decide who may impersonate whom. See
   `docs/impersonation.md`.
+- Sign-outs an identity provider orders. `session_armor.identity_provider` has
+  a receiver for each way a provider says that a user's session is over:
+  `BackChannelLogout` (OpenID Connect; Keycloak, Auth0 and others),
+  `SecurityEvents` (CAEP and RISC events pushed as RFC 8935 describes; Okta,
+  Google) and `GlobalTokenRevocation` (Okta's Universal Logout). Each checks
+  the message as its specification asks and ends the sessions it names.
+  `establish(..., provider=ProviderSession.from_id_token(claims))` records
+  which sign-in a session came from, in every adapter; with django-allauth,
+  `connect()` does it. `signal_view()` (Django, Flask) and
+  `signal_endpoint()` (FastAPI, Starlette) serve a receiver. A signal ends
+  only sessions of sign-ins from before it, so a late or repeated one signs
+  nobody out who has signed in since, and a sign-in it overtakes is refused
+  with `ProviderSessionEnded`. `end_provider_sessions()` is for a sign-out you
+  learn of in another way. Audited as `session.provider_signal`, and as
+  `session.ended` with the reason `identity_provider`. The function that
+  checks the signature is the application's: the guide has one for PyJWT,
+  which the test suite runs against forged tokens. It needs a session
+  registry; the database registry gets three columns, so run
+  `manage.py migrate` before the new code serves requests, and a registry of
+  your own needs one more method, `provider_records()`. See
+  `docs/identity-provider.md`.
+- `sessions.establish()` (Django) binds the session in a login view without
+  building the middleware by hand.
 - `StepUpRequirement` and every `require_trusted_session` take
   `allow_impersonation`. By default an impersonated session meets no
   requirement about how or when the user authenticated (`max_age`,
@@ -288,6 +311,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `establish()` called twice in one request gives the Django session one new
+  key, not two, so that whatever noted the key in between, such as allauth's
+  `usersessions`, stays right.
 - Helpers the engine and the Django adapter share (log sanitising, exempt-path
   matching, address parsing, MAC framing) moved to a private framework-neutral
   module. The Django adapter's behaviour and its importable names are

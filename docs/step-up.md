@@ -206,6 +206,11 @@ session_armor_allauth.connect(
 `end_other_sessions_on=()` ends none. A failure to end them is logged as an
 error and never fails the change that allauth has already saved.
 
+With a registry, `connect()` also records which sign-in at an identity
+provider a social login came from (*new after 1.2*), so that the
+[provider can end it](identity-provider.md). It needs a login whose ID token
+allauth kept.
+
 | allauth's step | Recorded as |
 | --- | --- |
 | `password` | `pwd` |

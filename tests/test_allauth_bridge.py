@@ -5,8 +5,12 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import re
 import time
+from importlib.metadata import version
+from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -24,6 +28,7 @@ from django.http import HttpResponse  # noqa: E402
 from django.test import Client, RequestFactory  # noqa: E402
 
 from session_armor.adapters.django import allauth as bridge  # noqa: E402
+from session_armor.adapters.django import sessions  # noqa: E402
 from session_armor.adapters.django.allauth import (  # noqa: E402
     METHOD_NAMES,
     AllauthSessionSecurityMiddleware,
@@ -31,7 +36,10 @@ from session_armor.adapters.django.allauth import (  # noqa: E402
     connect,
 )
 from session_armor.adapters.django.session import SessionSecurityMiddleware  # noqa: E402
+from session_armor.identity_provider import ProviderSession  # noqa: E402
 from session_armor.registry import InMemorySessionRegistry  # noqa: E402
+
+from .provider_tokens import Provider  # noqa: E402
 
 PASSWORD = "correct horse battery staple"
 # From django-allauth 65.21, which needs Python 3.11, its records name a user.
@@ -76,10 +84,15 @@ def site(settings):
     settings.LOGIN_REDIRECT_URL = "/evidence/"
     connect()
     yield settings
+    disconnect()
+
+
+def disconnect() -> None:
     user_logged_in.disconnect(dispatch_uid="session_armor.allauth.establish")
     allauth_signals.authentication_step_completed.disconnect(
         dispatch_uid="session_armor.allauth.step"
     )
+    allauth_signals.user_logged_in.disconnect(dispatch_uid="session_armor.allauth.provider")
     disconnect_credential_changes()
 
 
@@ -356,7 +369,7 @@ def test_connect_without_the_signal_still_establishes_logins(caplog) -> None:
         assert "authentication_step_completed" in caplog.text
         assert user_logged_in.has_listeners()
     finally:
-        user_logged_in.disconnect(dispatch_uid="session_armor.allauth.establish")
+        disconnect()
 
 
 # --- a changed credential ends the other sessions ---------------------------------------------
@@ -465,7 +478,229 @@ def test_a_second_factor_change_needs_allauths_mfa_application() -> None:
                 getattr(mfa_signals, f"authenticator_{name}").disconnect(
                     dispatch_uid=f"session_armor.allauth.credential.mfa_{name}"
                 )
-    user_logged_in.disconnect(dispatch_uid="session_armor.allauth.establish")
-    allauth_signals.authentication_step_completed.disconnect(
-        dispatch_uid="session_armor.allauth.step"
+    disconnect()
+
+
+# --- a social login says which session at the provider it came from ---------------------------
+
+ISSUER = "https://idp.example.com"
+CLAIMS = {"iss": ISSUER, "sub": "00u1", "iat": 1_800_000_000, "sid": "s-1"}
+
+
+def social(extra_data: object) -> SimpleNamespace:
+    return SimpleNamespace(account=SimpleNamespace(extra_data=extra_data))
+
+
+@pytest.mark.parametrize(
+    ("sociallogin", "found"),
+    [
+        (social({"userinfo": {"sub": "00u1"}, "id_token": CLAIMS}), True),
+        (social(CLAIMS), True),  # as for Google
+        (social({"userinfo": {"sub": "00u1"}}), False),
+        (social({"id": 7, "login": "octocat"}), False),
+        (social({"id_token": "e30.e30.x"}), False),
+        (social({"id_token": {**CLAIMS, "iat": None}}), False),
+        (social(None), False),
+        (SimpleNamespace(), False),
+        (None, False),
+    ],
+)
+def test_the_providers_session_is_read_from_the_claims_allauth_decoded(sociallogin, found) -> None:
+    provider = bridge.provider_session(sociallogin)
+
+    assert provider == (ProviderSession(ISSUER, "00u1", 1_800_000_000, "s-1") if found else None)
+
+
+class StandIn:
+    """Answers the calls allauth makes to an OpenID Connect provider."""
+
+    email_verified = True
+
+    def __init__(self) -> None:
+        self.claims = {
+            "iss": ISSUER,
+            "aud": "app",
+            "sub": "00u1",
+            "sid": "s-1",
+            "iat": int(time.time()),
+            "exp": int(time.time()) + 300,
+        }
+
+    def __enter__(self) -> StandIn:
+        return self
+
+    def __exit__(self, *_error: object) -> None:
+        return None
+
+    def get(self, url: str, **_options: object):
+        if url == f"{ISSUER}/.well-known/openid-configuration":
+            content = {
+                "issuer": ISSUER,
+                "authorization_endpoint": f"{ISSUER}/authorize",
+                "token_endpoint": f"{ISSUER}/token",
+                "userinfo_endpoint": f"{ISSUER}/userinfo",
+                "jwks_uri": f"{ISSUER}/keys",
+            }
+        else:
+            assert url == f"{ISSUER}/userinfo", url
+            content = {
+                "sub": "00u1",
+                "email": "alice@idp.example.com",
+                "email_verified": self.email_verified,
+            }
+        return self._answer(content)
+
+    def request(self, method: str, url: str, **_options: object):
+        assert (method, url) == ("POST", f"{ISSUER}/token")
+        return self._answer(
+            {
+                "access_token": "opaque",
+                "token_type": "Bearer",
+                "id_token": Provider().token(self.claims, "JWT"),
+            }
+        )
+
+    @staticmethod
+    def _answer(content: dict[str, object]) -> SimpleNamespace:
+        return SimpleNamespace(
+            status_code=200,
+            headers={"content-type": "application/json"},
+            text=json.dumps(content),
+            content=json.dumps(content).encode(),
+            json=lambda: content,
+            raise_for_status=lambda: None,
+        )
+
+
+@pytest.fixture
+def social_site(site, registry, monkeypatch):
+    """The site with an OpenID Connect provider, through allauth's own views."""
+
+    if "allauth.socialaccount" not in site.INSTALLED_APPS:
+        pytest.skip('needs django-allauth\'s "socialaccount" extra')
+    if tuple(int(part) for part in version("django-allauth").split(".")[:2]) < (65, 11):
+        pytest.skip("this django-allauth release does not keep the claims of the ID token")
+    site.SOCIALACCOUNT_PROVIDERS = {
+        "openid_connect": {
+            "APPS": [
+                {
+                    "provider_id": "idp",
+                    "name": "IdP",
+                    "client_id": "app",
+                    "secret": "not a secret",
+                    "settings": {"server_url": ISSUER},
+                }
+            ]
+        }
+    }
+    provider = StandIn()
+    monkeypatch.setattr(
+        "allauth.socialaccount.adapter.DefaultSocialAccountAdapter.get_requests_session",
+        lambda self: provider,
     )
+    return provider
+
+
+def sign_in_through(http: Client, before_callback=lambda: None):
+    started = http.post("/accounts/oidc/idp/login/")
+    assert started.status_code == 302, started.content[:300]
+    state = parse_qs(urlsplit(started["Location"]).query)["state"][0]
+    before_callback()
+    return http.get("/accounts/oidc/idp/login/callback/", {"code": "c", "state": state})
+
+
+@pytest.mark.django_db
+def test_a_provider_can_end_a_session_that_began_with_a_social_login(social_site, registry) -> None:
+    http = browser()
+
+    assert sign_in_through(http)["Location"] == "/evidence/"
+
+    evidence = http.get("/evidence/").json()
+    user = get_user_model().objects.get(email="alice@idp.example.com")
+    (record,) = registry.records(str(user.pk))
+    assert evidence["status"] == "trusted"
+    assert record.provider is not None and record.provider.session is not None
+    assert sessions.end_provider_sessions(ISSUER, session_id="s-1") == 1
+    assert http.get("/evidence/").status_code == 302
+
+
+@needs_records_of_a_user
+@pytest.mark.django_db
+def test_a_social_login_records_its_method_beside_its_provider(social_site, registry) -> None:
+    http = browser()
+
+    sign_in_through(http)
+
+    assert http.get("/evidence/").json()["methods"] == ["social"]
+
+
+@pytest.mark.django_db
+def test_a_social_login_the_provider_ended_meanwhile_is_not_established(
+    social_site, registry, caplog
+) -> None:
+    http = browser()
+
+    response = sign_in_through(
+        http, before_callback=lambda: sessions.end_provider_sessions(ISSUER, subject="00u1")
+    )
+
+    # allauth's view goes on as if it had worked; the next request does not.
+    assert response["Location"] == "/evidence/"
+    assert "left a social login unestablished" in caplog.text
+    assert http.get("/evidence/").status_code == 302
+    user = get_user_model().objects.get(email="alice@idp.example.com")
+    assert registry.records(str(user.pk)) == ()
+
+
+@pytest.mark.django_db
+def test_a_provider_that_cannot_be_recorded_does_not_fail_allauths_view(
+    site, registry, alice, caplog, monkeypatch
+) -> None:
+    def broken(self, key):
+        raise RuntimeError("the registry")
+
+    monkeypatch.setattr(InMemorySessionRegistry, "records", broken)
+    request = RequestFactory().get("/")
+    request.user, request.session = alice, SessionStore()
+
+    AllauthSessionSecurityMiddleware.record_allauth_provider(
+        request=request, user=alice, sociallogin=social(CLAIMS)
+    )
+
+    assert "could not record the identity provider" in caplog.text
+    # Not established, so the next request is refused.
+    assert "_sa_nonce" not in request.session
+
+
+@pytest.mark.django_db
+def test_without_a_registry_a_social_login_stays_as_it_was(alice, caplog) -> None:
+    request = RequestFactory().get("/")
+    request.user, request.session = alice, SessionStore()
+
+    for sociallogin in (social(CLAIMS), social({}), None):
+        AllauthSessionSecurityMiddleware.record_allauth_provider(
+            request=request, user=alice, sociallogin=sociallogin, signal=None
+        )
+
+    assert dict(request.session.items()) == {} and caplog.records == []
+
+
+@pytest.mark.django_db
+def test_a_social_login_that_is_interrupted_is_recorded_when_it_is_complete(
+    social_site, registry, settings, mailoutbox
+) -> None:
+    settings.ACCOUNT_EMAIL_VERIFICATION = "mandatory"
+    settings.ACCOUNT_LOGIN_ON_EMAIL_CONFIRMATION = True
+    social_site.email_verified = False
+    http = browser()
+
+    # allauth keeps the login in the session until the address is confirmed.
+    assert sign_in_through(http)["Location"] == "/accounts/confirm-email/"
+    user = get_user_model().objects.get(email="alice@idp.example.com")
+    assert registry.records(str(user.pk)) == ()
+    link = re.search(r"http://testserver(/accounts/confirm-email/\S+)", mailoutbox[0].body)
+    assert http.post(link.group(1)).status_code == 302
+
+    assert http.get("/evidence/").json()["status"] == "trusted"
+    assert sessions.end_provider_sessions(ISSUER, session_id="s-1") == 1
+    assert http.get("/evidence/").status_code == 302

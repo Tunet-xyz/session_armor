@@ -20,6 +20,7 @@ Two additions, both off by default:
 | `established_at`, `last_seen_at` | Unix times |
 | `ip_hash` | The keyed pseudonym of the client address that audit events carry, or `None` |
 | `client_label` | A description of the client, by default its User-Agent, sanitised and cut to 200 characters |
+| `provider` | *New after 1.2.* Which sign-in at an [identity provider](identity-provider.md) the session came from, or `None`: a digest of the issuer and the user there, one of the issuer and the provider's session, and the time the ID token was issued |
 
 A record holds no cookie, session key, nonce, token or raw address. Someone who
 reads the store cannot use a record to present a session, and cannot work out
@@ -365,6 +366,24 @@ the store you write to: a replica that lags can show an ended session as live.
 `InMemorySessionRegistry` is the reference implementation, for tests and
 single-process applications.
 
+To act on [sign-outs an identity provider orders](identity-provider.md), store
+`record.provider` with the record and add a sixth method:
+
+```python
+    def provider_records(self, key: str) -> tuple[SessionRecord, ...]: ...
+```
+
+It returns the records of every subject whose `provider.subject` or
+`provider.session` is `key`. Both are digests of 64 characters: index them.
+`provider` is a `session_armor.ProviderKeys(subject, issued_at, session=None)`,
+or `None` for a session that came from no provider.
+Without the method nothing else changes, and a receiver for such sign-outs is
+refused as a configuration error when it is created.
+
+SessionArmor keeps a few records of its own under subjects that begin with
+`session-armor:`, for impersonated sessions and for the signals of identity
+providers. Store them like any other. No user may have such a subject.
+
 ## FastAPI, Starlette, Flask and other frameworks
 
 Pass the registry to the engine. The limit is part of the configuration:
@@ -385,6 +404,7 @@ guard = SessionGuard(
 | `guard.end_other_sessions(subject, keep)` | End every session except `keep` |
 | `guard.end_all_sessions(subject)` | End every session |
 | `guard.credential_changed(subject, keep=None, credential="password")` | After a password or second factor changed: end every session except `keep`, audited as `credential_changed` |
+| `guard.end_provider_sessions(issuer, subject=..., session_id=...)` | After an identity provider ended a user or a session of its own: see [Sign-outs an identity provider orders](identity-provider.md) |
 | `guard.sign_out(session, identity)` | At logout: remove the record and the state. `False` when the registry failed |
 
 The adapters wrap the last one: `sign_out_session(request, identity)` in
@@ -464,11 +484,12 @@ when an audit signing key is set:
 
 | Field | Value |
 | --- | --- |
-| `reason` | `ended_on_request` (a user or administrator ended it), `session_limit`, or `credential_changed` |
+| `reason` | `ended_on_request` (a user or administrator ended it), `session_limit`, `credential_changed`, or `identity_provider` (*new after 1.2*) |
 | `credential` | With `credential_changed`: what changed, as the application named it (`password`, `password_reset`, `mfa_removed`) |
 | `uid` | The subject |
 | `sid` | The first 16 characters of the session identifier, enough to match a record without naming the whole identifier |
 | `count` | With `ended_on_request` for several sessions at once: how many |
+| `signal` | With `identity_provider`: the identifier (`jti`) of the message that ended it, as in the `session.provider_signal` event ([its fields](identity-provider.md#audit-events)) |
 | `impersonations` | Present when impersonated sessions of the subject were ended as well: how many were still running. They are not in `count` |
 | `actor` | Present when an impersonated session asked: who was using it |
 

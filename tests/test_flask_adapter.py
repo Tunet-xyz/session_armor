@@ -483,3 +483,159 @@ def test_impersonation_names_the_actor_and_returns_to_them() -> None:
         "impersonator": None,
         "methods": ["pwd"],
     }
+
+
+# --- sign-outs an identity provider orders ----------------------------------------------------
+
+ISSUER = "https://idp.example.com"
+
+
+def provider_app(**options):
+    from session_armor import InMemorySessionRegistry
+    from session_armor.adapters.flask import signal_view
+    from session_armor.identity_provider import BackChannelLogout, ProviderSession
+
+    from .provider_tokens import Provider
+
+    guard = SessionGuard(
+        SessionArmorConfig(state_key=KEY, require_establish=True),
+        registry=InMemorySessionRegistry(),
+    )
+    provider = Provider()
+    app = Flask(__name__)
+    app.secret_key = "s" * 32
+    armor = FlaskSessionArmor(guard, identity_resolver=identity)
+    armor.init_app(app)
+    receiver = BackChannelLogout(
+        guard, issuer=ISSUER, audience="app", verify=provider.verify, **options
+    )
+    app.config.update(PROVIDER=provider, RECEIVER=receiver)
+
+    @app.post("/login/<user>/<sid>")
+    def login(user: str, sid: str):
+        session["user"] = user
+        armor.establish(
+            SessionIdentity(user, (user, f"{user}@example.com")),
+            provider=ProviderSession(ISSUER, user, time.time() - 1, sid),
+        )
+        return "", 204
+
+    @app.get("/me")
+    def me():
+        return jsonify(status=g.session_assurance.status.value, user=session.get("user"))
+
+    app.add_url_rule("/logout", view_func=signal_view(receiver))
+    app.add_url_rule(
+        "/<tenant>/logout",
+        endpoint="tenant_logout",
+        view_func=signal_view(lambda tenant: receiver if tenant == "acme" else None),
+    )
+    return app
+
+
+def logout_body(app: Flask, **claims) -> bytes:
+    from .provider_tokens import form
+
+    now = time.time()
+    events = {"http://schemas.openid.net/event/backchannel-logout": {}}
+    return form(
+        app.config["PROVIDER"].token(
+            {
+                "iss": ISSUER,
+                "aud": "app",
+                "iat": now,
+                "exp": now + 120,
+                "jti": "1",
+                "events": events,
+                **claims,
+            },
+            "logout+jwt",
+        )
+    )
+
+
+FORM = "application/x-www-form-urlencoded"
+
+
+@pytest.mark.parametrize("url", ["/logout", "/acme/logout"])
+def test_a_logout_at_the_provider_signs_the_user_out_here(url: str) -> None:
+    app = provider_app()
+    laptop, phone = app.test_client(), app.test_client()
+    laptop.post("/login/alice/laptop", headers=UA)
+    phone.post("/login/alice/phone", headers=UA)
+    assert laptop.get("/me", headers=UA).get_json() == {"status": "trusted", "user": "alice"}
+
+    response = app.test_client().post(
+        url, data=logout_body(app, sub="alice", sid="laptop"), content_type=FORM
+    )
+
+    assert (response.status_code, response.data) == (200, b"")
+    assert response.headers["Cache-Control"] == "no-store"
+    assert laptop.get("/me", headers=UA).status_code == 401
+    assert phone.get("/me", headers=UA).get_json()["status"] == "trusted"
+
+
+def test_the_signal_view_answers_what_it_cannot_use() -> None:
+    app = provider_app()
+    http = app.test_client()
+
+    assert http.get("/logout").status_code == 405
+    assert http.post("/other/logout", data=logout_body(app, sid="x")).status_code == 404
+    refused = http.post("/logout", data=b"logout_token=x", content_type=FORM)
+    assert refused.status_code == 400 and refused.is_json
+    assert refused.get_json()["error"] == "invalid_request"
+
+
+@pytest.mark.parametrize("length_is_known", [True, False])
+def test_the_signal_view_reads_no_more_than_a_signal_can_have(length_is_known: bool) -> None:
+    import io
+
+    from session_armor.identity_provider import MAX_SIGNAL_BYTES
+
+    stream = io.BytesIO(b"logout_token=" + b"e" * 1_000_000)
+    # The second as a server passes on a chunked request.
+    options: dict = {"content_length": 1_000_013}
+    if not length_is_known:
+        options = {
+            "headers": {"Transfer-Encoding": "chunked"},
+            "environ_overrides": {"wsgi.input_terminated": True},
+        }
+
+    response = (
+        provider_app()
+        .test_client()
+        .post("/logout", input_stream=stream, content_type=FORM, **options)
+    )
+
+    assert response.status_code == 400 and b"too large" in response.data
+    assert MAX_SIGNAL_BYTES < stream.tell() < 2 * MAX_SIGNAL_BYTES + 10_000
+
+
+def test_a_chunked_signal_is_read() -> None:
+    import io
+
+    app = provider_app()
+    http = app.test_client()
+    http.post("/login/alice/laptop", headers=UA)
+
+    response = app.test_client().post(
+        "/logout",
+        input_stream=io.BytesIO(logout_body(app, sid="laptop")),
+        content_type=FORM,
+        headers={"Transfer-Encoding": "chunked"},
+        environ_overrides={"wsgi.input_terminated": True},
+    )
+
+    assert response.status_code == 200
+    assert http.get("/me", headers=UA).status_code == 401
+
+
+def test_a_signal_view_is_named_after_its_receiver_and_needs_one() -> None:
+    from session_armor.adapters.flask import signal_view
+    from session_armor.identity_provider import BackChannelLogout
+
+    app = provider_app()
+
+    assert "back_channel_logout" in app.view_functions
+    with pytest.raises(SessionConfigurationError, match="receiver"):
+        signal_view(BackChannelLogout)

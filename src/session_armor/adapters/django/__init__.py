@@ -5,6 +5,7 @@ from .audit import AuditErrorMode, AuditMiddleware
 from .decorators import require_trusted_session
 from .gate import GateMiddleware
 from .session import SessionSecurityMiddleware
+from .views import signal_view
 
 __all__ = [
     "AuditErrorMode",
@@ -13,4 +14,5 @@ __all__ = [
     "SessionSecurityMiddleware",
     "require_trusted_session",
     "sessions",
+    "signal_view",
 ]

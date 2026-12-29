@@ -400,6 +400,8 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
     for framework in ("fastapi", "flask"):
         if f"from {framework} import" in recipe["code"]:
             pytest.importorskip(framework)
+    if "\nimport jwt" in recipe["code"]:
+        pytest.importorskip("jwt")
 
     # Definitions and settings only: running a recipe handles no request.
     exec(compile(recipe["code"], f"recipe:{name}", "exec"), {"__name__": "__main__"})  # noqa: S102

@@ -28,6 +28,7 @@ from session_armor import (
     SessionLimitExceeded,
 )
 from session_armor.adapters.django.registry.store import DatabaseSessionRegistry
+from session_armor.identity_provider import ProviderSession, ProviderSessionEnded
 
 pytestmark = [
     pytest.mark.django_db(transaction=True),
@@ -54,7 +55,7 @@ class PausedRegistry(DatabaseSessionRegistry):
 
     def __getattribute__(self, name: str):
         value = super().__getattribute__(name)
-        if name not in ("add", "get", "remove", "records"):
+        if name not in ("add", "get", "remove", "records", "provider_records"):
             return value
 
         def call(*arguments):
@@ -189,3 +190,48 @@ def test_simultaneous_sign_ins_stay_within_the_limit(action: str, atomic: bool) 
         assert living <= 1, f"round {number}: {living} sessions"
         assert living == 1 or action == "refuse"
         assert len(registry.records(user.subject)) == living
+
+
+@pytest.mark.parametrize("atomic", [False, True], ids=["autocommit", "in transactions"])
+@pytest.mark.parametrize("named", ["session", "user there", "both", "user here"])
+def test_no_sign_in_outlives_the_signal_of_an_identity_provider(named: str, atomic: bool) -> None:
+    registry = PausedRegistry()
+    guard = engine(registry)
+    issuer = "https://idp.example.com"
+    refused = 0
+    for number in range(ROUNDS):
+        user = SessionIdentity(f"user-{number}")
+        sid, sub = f"sid-{number}", f"sub-{number}"
+        order: dict = {
+            "session": {"session_id": sid},
+            "user there": {"subject": sub},
+            "both": {"subject": sub, "session_id": sid},
+            "user here": {"users": [user.subject]},
+        }[named]
+        now = time.time()
+        # Where the signal names both, a sign-in that does not name its session.
+        provider = ProviderSession(issuer, sub, now - 2, None if named == "both" else sid)
+        session: dict[str, object] = {}
+        # One of the two has a head start, each in turn.
+        waits = [0.0, CHOICE.random() * 0.02]
+        if number % 2:
+            waits.reverse()
+
+        def sign_in(session=session, user=user, provider=provider, wait=waits[0]) -> None:
+            time.sleep(wait)
+            guard.establish(session, user, DESK, provider=provider)
+
+        def signal(order=order, now=now, wait=waits[1]) -> None:
+            time.sleep(wait)
+            guard.end_provider_sessions(issuer, issued_at=now, **order)
+
+        ended, failure = together(registry, atomic, sign_in, signal)
+
+        assert failure is None, failure
+        assert ended is None or isinstance(ended, ProviderSessionEnded), ended
+        refused += ended is not None
+        assert not session or not alive(guard, session, user), f"round {number}"
+        assert registry.records(user.subject) == ()
+    # Each came first at times. In a transaction neither sees the other's record
+    # before the commit, so the sign-in goes through and is ended after it.
+    assert refused < ROUNDS and (atomic or refused > 0)

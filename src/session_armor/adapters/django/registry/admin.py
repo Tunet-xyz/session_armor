@@ -6,7 +6,8 @@ from datetime import datetime, timezone
 
 from django.contrib import admin
 
-from ....impersonation import reserved_subject
+from ...._provider_records import MARK_SUBJECT_PREFIX, SIGNAL_SUBJECT_PREFIX
+from ....registry import reserved_subject
 from ..session import SessionSecurityMiddleware
 from .models import SessionEntry
 
@@ -38,6 +39,18 @@ class SessionEntryAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
         "ip_hash",
         "client_label",
     )
+    # Digests, of no use to a person.
+    exclude = ("provider_subject", "provider_session", "provider_issued_at")
+
+    def get_queryset(self, request):  # type: ignore[no-untyped-def]
+        # What the signals of identity providers leave behind is no session,
+        # and deleting it would let a sign-in through that a provider ended.
+        return (
+            super()
+            .get_queryset(request)
+            .exclude(subject__startswith=MARK_SUBJECT_PREFIX)
+            .exclude(subject__startswith=SIGNAL_SUBJECT_PREFIX)
+        )
 
     def has_add_permission(self, request) -> bool:  # type: ignore[no-untyped-def]
         # A record made by hand could keep an ended session alive.

@@ -30,9 +30,17 @@ from ..assurance import SessionAssurance
 from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
 from ..guard import ClientContext, SessionGuard, SessionIdentity, SessionVerdict
+from ..identity_provider import (
+    MAX_SIGNAL_BYTES,
+    ProviderSession,
+    ReceiverOrChooser,
+    SignalReceiver,
+    _check_receiver,
+    _view_name,
+)
 from ..step_up import TRUSTED_SESSION_REQUIRED, StepUpRequirement
 
-__all__ = ["FlaskSessionArmor"]
+__all__ = ["FlaskSessionArmor", "signal_view"]
 
 logger = logging.getLogger("session_armor.session")
 step_up_logger = logging.getLogger("session_armor.step_up")
@@ -151,7 +159,11 @@ class FlaskSessionArmor:
         )
 
     def establish(
-        self, identity: SessionIdentity, *, authentication_methods: Iterable[str] = ()
+        self,
+        identity: SessionIdentity,
+        *,
+        authentication_methods: Iterable[str] = (),
+        provider: ProviderSession | None = None,
     ) -> None:
         """Bind the session to this client and identity. Call it in the login view.
 
@@ -161,7 +173,9 @@ class FlaskSessionArmor:
         yet: the next request is the first that is verified.
 
         ``authentication_methods`` names how the user just signed in, such as
-        ``["pwd"]``: pass only what the login verified.
+        ``["pwd"]``: pass only what the login verified. ``provider`` says which
+        sign-in at an identity provider the session comes from, so that the
+        provider can end it (see :func:`signal_view`).
         """
 
         self.guard.establish(
@@ -170,6 +184,7 @@ class FlaskSessionArmor:
             self.context(),
             now=time.time(),
             authentication_methods=authentication_methods,
+            provider=provider,
         )
 
     def impersonate(
@@ -371,3 +386,42 @@ class FlaskSessionArmor:
                 '{"detail":"Session terminated."}\n', status=401, mimetype="application/json"
             )
         )
+
+
+def signal_view(receiver: ReceiverOrChooser) -> Callable[..., Response]:
+    """A view that answers an identity provider's requests with ``receiver``::
+
+        app.add_url_rule(
+            "/oidc/logout",
+            view_func=signal_view(BackChannelLogout(guard, issuer=..., ...)),
+        )
+
+    It answers ``POST`` only. Pass a function instead to pick the receiver for
+    each request, such as the one for a customer's own provider: it is called
+    with the URL's arguments, and returns ``None`` for one it does not know
+    (404). If the application checks CSRF tokens on every ``POST``, exempt the
+    view: the request comes from a server, and its token is its proof.
+    """
+
+    _check_receiver(receiver)
+
+    def view(**arguments: Any) -> Response:
+        chosen = receiver if isinstance(receiver, SignalReceiver) else receiver(**arguments)
+        if chosen is None:
+            abort(404)
+        length = request.content_length
+        if length is not None and length <= MAX_SIGNAL_BYTES:
+            body = request.get_data()
+        else:
+            # One byte more than is allowed says enough.
+            body = request.stream.read(MAX_SIGNAL_BYTES + 1)
+        answer = chosen.handle(
+            request.headers.get("Content-Type"),
+            body,
+            authorization=request.headers.get("Authorization"),
+        )
+        return FlaskResponse(answer.body, status=answer.status, headers=dict(answer.headers))
+
+    view.__name__ = _view_name(receiver)
+    view.methods = ("POST",)  # type: ignore[attr-defined]  # read by add_url_rule
+    return view

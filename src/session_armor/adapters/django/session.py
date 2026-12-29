@@ -10,7 +10,7 @@ import logging
 import secrets
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -32,11 +32,15 @@ from ..._primitives import (
     credential_name,
     ended_entry,
     impersonation_entry,
+    provider_signal_entry,
     validate_binding_prefixes,
 )
+from ..._provider_records import ENDED_REASON, ProviderBook, provider_keys
+from ..._provider_records import order as provider_order
 from ..._records import IDENTIFIER_PURPOSE, SessionBook, asking_actor, refuse_reserved
 from ...assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
 from ...exceptions import SessionConfigurationError
+from ...identity_provider import ProviderSession
 from ...registry import (
     LIMIT_EVICT_OLDEST,
     SessionLedger,
@@ -80,6 +84,9 @@ _SWITCHING = "_session_armor_switching"
 # Kept apart from the session, which a login or logout can flush before
 # SessionArmor is asked.
 _IMPERSONATED = "_session_armor_impersonated"
+# On the request: the session key it was given when it was established. Nobody
+# but this server has seen that key before the response is sent.
+_FRESH_KEY = "_session_armor_fresh_key"
 # Bound in place of an absent or empty User-Agent. A valid header value cannot
 # contain NUL, so a session started with a User-Agent never matches one without.
 _NO_USER_AGENT = "\x00absent"
@@ -681,6 +688,18 @@ class SessionSecurityMiddleware:
 
         return ()
 
+    def get_provider_session(self, request, user) -> ProviderSession | None:
+        """Which sign-in at an identity provider ``user`` just came from.
+
+        Override it when your OpenID Connect library calls ``login()`` itself,
+        so that ``establish_on_login`` records it: return
+        ``ProviderSession.from_id_token(claims)`` for the claims the library
+        verified for this request. :meth:`establish` asks it unless it is
+        given ``provider``. The default records nothing.
+        """
+
+        return None
+
     def get_login_url(self, request) -> str:
         return getattr(settings, "LOGIN_URL", "/")
 
@@ -851,6 +870,84 @@ class SessionSecurityMiddleware:
             request.session.cycle_key()
         return count
 
+    def end_provider_sessions(
+        self,
+        issuer: str | Sequence[str],
+        *,
+        subject: str | None = None,
+        session_id: str | None = None,
+        users: Iterable[object] = (),
+        issued_at: float | None = None,
+        signal_id: str | None = None,
+        signal_type: str = "logout",
+        now: float | None = None,
+    ) -> int:
+        """End the sessions that an identity provider says are over. Returns how many.
+
+        The receivers in ``session_armor.identity_provider`` call it for a
+        signal they verified. ``users`` are your own users, or their subject
+        identifiers. See :meth:`session_armor.SessionGuard.end_provider_sessions`.
+        """
+
+        current = time.time() if now is None else now
+        order = provider_order(
+            issuer,
+            subject=subject,
+            session_id=session_id,
+            users=[user if isinstance(user, str) else self._subject(user) for user in users],
+            issued_at=issued_at,
+            now=current,
+        )
+
+        def end_user(owner: str, only: Callable[[SessionRecord], bool]) -> int:
+            return self._end_all(
+                owner, None, reason=ENDED_REASON, only=only, signal=signal_id
+            )
+
+        def report(owner: str, identifiers: Sequence[str]) -> None:
+            self._audit_ended(
+                owner,
+                identifiers[0] if len(identifiers) == 1 else None,
+                ENDED_REASON,
+                count=len(identifiers),
+                signal=signal_id,
+            )
+
+        count = self._provider_book().end(order, current, end_user=end_user, report=report)
+        self._audit_info(
+            lambda: provider_signal_entry(
+                signal_type, order.issuers[0], signal_id, order.issued_at, count
+            ),
+            "an identity provider's signal",
+        )
+        return count
+
+    def require_provider_registry(self) -> None:
+        """Raise ``SessionConfigurationError`` unless :meth:`end_provider_sessions`
+        can work: it needs a registry that can find sessions by provider."""
+
+        self._provider_book()
+
+    def provider_signal_seen(
+        self,
+        issuer: str,
+        signal_id: str,
+        *,
+        remember_until: float | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Whether a signal was remembered before, for a token that may be used
+        once. With ``remember_until`` it is remembered from now on, at least
+        until then."""
+
+        book = self._provider_book()
+        seen = book.seen(issuer, signal_id)
+        if remember_until is not None and not seen:
+            book.remember(
+                issuer, signal_id, remember_until, time.time() if now is None else now
+            )
+        return seen
+
     @classmethod
     def end_sessions_on_credential_change(
         cls, sender=None, *, request=None, user=None, credential: str = "password", **kwargs
@@ -912,6 +1009,9 @@ class SessionSecurityMiddleware:
             raise SessionConfigurationError("SESSION_ARMOR_REGISTRY is not configured.")
         return book
 
+    def _provider_book(self) -> ProviderBook:
+        return ProviderBook(self._book().ledger)
+
     def _subject(self, user) -> str:
         """The subject a session may be of, or be asked about."""
 
@@ -929,6 +1029,8 @@ class SessionSecurityMiddleware:
         credential: str | None = None,
         impersonations: bool = True,
         actor: str | None = None,
+        only: Callable[[SessionRecord], bool] | None = None,
+        signal: str | None = None,
     ) -> int:
         asked_by = asking_actor(actor)
 
@@ -941,6 +1043,7 @@ class SessionSecurityMiddleware:
                 credential=credential,
                 impersonations=running,
                 actor=asked_by,
+                signal=signal,
             )
 
         return self._book().end_all(
@@ -949,6 +1052,7 @@ class SessionSecurityMiddleware:
             impersonations=impersonations,
             now=time.time(),
             report=report,
+            only=only,
         )
 
     def _forget(self, request, user, *, level: int = logging.WARNING) -> bool:
@@ -976,7 +1080,7 @@ class SessionSecurityMiddleware:
             return False
         return True
 
-    def _register(self, request, user, now: float) -> None:
+    def _register(self, request, user, now: float, provider: ProviderSession | None) -> None:
         book = _session_book()
         if book is None:
             return
@@ -991,17 +1095,23 @@ class SessionSecurityMiddleware:
                 last_seen_at=now,
                 ip_hash=hash_ip(ip, length=32) if ip else None,
                 client_label=label if isinstance(label, str) else "",
+                provider=None if provider is None else provider_keys(provider),
             )
             evicted = book.ledger.register(record, now, on_settled=self._audit_limit)
+            self._audit_limit(evicted)
+            if provider is not None:
+                ProviderBook(book.ledger).confirm(record, self._audit_provider_ended)
         except BaseException:
             # A session that is not registered must not stay bound.
             self.discard_state(request.session)
             raise
-        self._audit_limit(evicted)
 
     def _audit_limit(self, ended: Sequence[SessionRecord]) -> None:
         for old in ended:
             self._audit_ended(old.subject, old.session_identifier, "session_limit")
+
+    def _audit_provider_ended(self, record: SessionRecord) -> None:
+        self._audit_ended(record.subject, record.session_identifier, ENDED_REASON)
 
     @staticmethod
     def has_state(session) -> bool:
@@ -1594,7 +1704,14 @@ class SessionSecurityMiddleware:
             self._note_actor(request, None)
         return identifier
 
-    def establish(self, request, user=None, *, authentication_methods=None) -> None:
+    def establish(
+        self,
+        request,
+        user=None,
+        *,
+        authentication_methods=None,
+        provider: ProviderSession | None = None,
+    ) -> None:
         """Bind the session while the login request is still being answered.
 
         Call it from the login view once the session holds the new identity
@@ -1609,6 +1726,14 @@ class SessionSecurityMiddleware:
         (``["pwd"]``, ``["pwd", "otp"]``); without it,
         :meth:`get_authentication_methods` is asked. The methods reach
         evidence with the time of this call.
+
+        ``provider`` says which sign-in at an identity provider the session
+        comes from, so that the provider can end it
+        (``session_armor.identity_provider``); without it,
+        :meth:`get_provider_session` is asked. It needs a registry. Raises
+        :class:`~session_armor.identity_provider.ProviderSessionEnded` when
+        the provider ended the sign-in after it issued the ID token; the
+        session is then left unestablished.
 
         Raises ``PermissionError``, changing nothing, for an impersonated
         session: :meth:`end_impersonation` returns it to its actor first. The
@@ -1644,7 +1769,14 @@ class SessionSecurityMiddleware:
             if authentication_methods is None
             else authentication_methods
         )
-        self._init_session(request, time.time(), user=subject, methods=methods)
+        if provider is None:
+            provider = self.get_provider_session(request, subject)
+        if provider is not None:
+            provider_keys(provider)
+            self._provider_book()
+        self._init_session(
+            request, time.time(), user=subject, methods=methods, provider=provider
+        )
 
     @classmethod
     def establish_on_login(cls, sender=None, *, request=None, user=None, **kwargs) -> None:
@@ -1791,7 +1923,13 @@ class SessionSecurityMiddleware:
         return _mac("session-armor:state:v1", values, key=key)
 
     def _init_session(
-        self, request, now: float, *, user=None, methods: Sequence[str] = ()
+        self,
+        request,
+        now: float,
+        *,
+        user=None,
+        methods: Sequence[str] = (),
+        provider: ProviderSession | None = None,
     ) -> None:
         subject = request.user if user is None else user
         refuse_reserved(self.get_subject_identifier(subject))
@@ -1799,7 +1937,12 @@ class SessionSecurityMiddleware:
             # Establishing again replaces the session: its old record goes too,
             # so the same session is never counted twice against the limit.
             self._forget(request, subject)
-        request.session.cycle_key()
+        fresh = getattr(request, _FRESH_KEY, None)
+        if fresh is None or fresh != getattr(request.session, "session_key", None):
+            # Not when this request established the session already: whatever
+            # noted the new key since then would be left with one that is gone.
+            request.session.cycle_key()
+            setattr(request, _FRESH_KEY, getattr(request.session, "session_key", None))
         self.discard_state(request.session)
         request.session.update(
             {
@@ -1820,7 +1963,7 @@ class SessionSecurityMiddleware:
                 request.session["_sa_nonce"],
                 _authentication.recorded((), methods, now),
             )
-        self._register(request, subject, now)
+        self._register(request, subject, now, provider)
         self.on_session_init(request)
 
     def _validate_state(
@@ -2221,27 +2364,16 @@ class SessionSecurityMiddleware:
     ) -> None:
         """Record that methods were proven: who, which session, which methods."""
 
-        audit = logging.getLogger(self.audit_logger_name)
-        try:
-            subject = self.get_subject_identifier(user)
-            entry: Mapping[str, object] = {
+        self._audit_info(
+            lambda: {
                 "event": "session.authentication_recorded",
-                "uid": sanitize_for_log(subject, max_length=500) or None,
+                "uid": sanitize_for_log(self.get_subject_identifier(user), max_length=500)
+                or None,
                 "sid": str(session_identifier)[:16],
                 "methods": list(methods),
-            }
-            sealer = _audit_sealer()
-            if sealer is not None:
-                if not audit.isEnabledFor(logging.INFO):
-                    # A dropped line must not use an event number.
-                    return
-                entry = sealer.seal(entry)
-            message = json.dumps(entry, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-            audit.info("%s %s", "AUDIT", message)
-        except Exception:
-            audit.critical(
-                "Security audit failed while recording an authentication", exc_info=True
-            )
+            },
+            "an authentication",
+        )
 
     def _audit_ended(
         self,
@@ -2253,17 +2385,34 @@ class SessionSecurityMiddleware:
         credential: str | None = None,
         impersonations: int = 0,
         actor: str | None = None,
+        signal: str | None = None,
     ) -> None:
         """Record sessions ended through the registry: by the user, an
-        administrator, the session limit or a changed credential. ``sid`` is a
-        prefix of the session identifier, enough to match evidence without
-        being the whole value."""
+        administrator, the session limit, a changed credential or an identity
+        provider. ``sid`` is a prefix of the session identifier, enough to
+        match evidence without being the whole value."""
+
+        self._audit_info(
+            lambda: ended_entry(
+                subject,
+                session_identifier,
+                reason,
+                count,
+                credential,
+                impersonations,
+                actor,
+                signal,
+            ),
+            "an ended session",
+        )
+
+    def _audit_info(self, build: Callable[[], Mapping[str, object]], what: str) -> None:
+        """Write a routine audit event. A failure to do so is logged at
+        CRITICAL and never undoes what the event records."""
 
         audit = logging.getLogger(self.audit_logger_name)
         try:
-            entry: Mapping[str, object] = ended_entry(
-                subject, session_identifier, reason, count, credential, impersonations, actor
-            )
+            entry = build()
             sealer = _audit_sealer()
             if sealer is not None:
                 if not audit.isEnabledFor(logging.INFO):
@@ -2273,7 +2422,7 @@ class SessionSecurityMiddleware:
             message = json.dumps(entry, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
             audit.info("%s %s", "AUDIT", message)
         except Exception:
-            audit.critical("Security audit failed while recording an ended session", exc_info=True)
+            audit.critical("Security audit failed while recording %s", what, exc_info=True)
 
     def _is_exempt(self, request) -> bool:
         # Match the path Django routes on. request.path also carries SCRIPT_NAME,

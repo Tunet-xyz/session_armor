@@ -277,6 +277,15 @@ request_evidence = verdict.assurance
 `session_evaluation_error`, not an accepted request. Only a
 `SessionConfigurationError` propagates.
 
+## Sign-outs an identity provider orders
+
+`signal_endpoint(receiver)` (Starlette and FastAPI) and `signal_view(receiver)`
+(Flask) serve the messages in which an identity provider says that a session
+is over: OpenID Connect back-channel logout, CAEP and RISC events, and Global
+Token Revocation. `establish_session()`, `FlaskSessionArmor.establish()` and
+`guard.establish()` take `provider=`, which says where the session came from.
+See [Sign-outs an identity provider orders](identity-provider.md).
+
 ## Impersonation
 
 `impersonate_session()` and `end_impersonation()` (Starlette and FastAPI),

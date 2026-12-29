@@ -18,15 +18,15 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 from . import impersonation as _impersonation
-from .registry import SessionLedger, SessionRecord
+from .registry import SessionLedger, SessionRecord, reserved_subject
 
 IDENTIFIER_PURPOSE = "session-armor:identifier:v1"
 
 
 def refuse_reserved(subject: str) -> str:
-    """The subject, unless it is one SessionArmor keeps for links."""
+    """The subject, unless it is one SessionArmor keeps for its own records."""
 
-    if _impersonation.reserved_subject(subject):
+    if reserved_subject(subject):
         raise ValueError("That subject is reserved for SessionArmor's own records.")
     return subject
 
@@ -160,20 +160,22 @@ class SessionBook:
         impersonations: bool,
         now: float,
         report: Callable[[int, int], None],
+        only: Callable[[SessionRecord], bool] | None = None,
     ) -> int:
         """End every session of the user except the one whose record is ``keep``.
 
         ``impersonations`` ends the impersonated sessions of the user too, but
-        not one that is itself the session to keep. Returns how many sessions
-        of the user ended. ``report`` receives that number and how many
-        impersonations that were still running ended, unless both are zero;
-        also when the registry fails part of the way, for what did end.
+        not one that is itself the session to keep. ``only`` narrows both to
+        the records it returns true for. Returns how many sessions of the user
+        ended. ``report`` receives that number and how many impersonations
+        that were still running ended, unless both are zero; also when the
+        registry fails part of the way, for what did end.
         """
 
         ended: list[str] = []
         running = 0
         try:
-            count = self.ledger.end_all(subject, keep=keep, ended=ended)
+            count = self.ledger.end_all(subject, keep=keep, ended=ended, only=only)
             if impersonations:
                 for key in self._keys:
                     links = self.link_subject(subject, key)
@@ -189,6 +191,7 @@ class SessionBook:
                             links,
                             keep=None if keep is None else self._link_name(keep, key),
                             ended=removed,
+                            only=only,
                         )
                     finally:
                         running += len(current.intersection(removed))

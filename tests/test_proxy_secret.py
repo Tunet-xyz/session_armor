@@ -434,9 +434,9 @@ def test_starlette_passes_the_secret_header_to_the_guard() -> None:
     from starlette.middleware.sessions import SessionMiddleware
     from starlette.responses import JSONResponse
     from starlette.routing import Route
-    from starlette.testclient import TestClient
 
     from session_armor.adapters.starlette import SessionArmorMiddleware, establish_session
+    from tests.starlette_client import connected
 
     def identity(connection):
         user = connection.session.get("user")
@@ -455,7 +455,7 @@ def test_starlette_passes_the_secret_header_to_the_guard() -> None:
     )
     app.add_middleware(SessionArmorMiddleware, guard=guard(), identity_resolver=identity)
     app.add_middleware(SessionMiddleware, secret_key="s" * 32)
-    http = TestClient(app, headers={"user-agent": "A/1"}, client=(EDGE, 50_000))
+    http = connected(app, headers={"user-agent": "A/1"}, client=(EDGE, 50_000))
     proved = {"cf-connecting-ip": "203.0.113.9", "x-origin-auth": SECRET}
 
     assert http.post("/login", headers=proved).status_code == 200

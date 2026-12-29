@@ -42,6 +42,13 @@ carries nothing the actor proved, and stays out of whatever a recent sign-in
 or a one-time code guards; see
 [Impersonation](https://github.com/Tunet-xyz/session_armor/blob/main/docs/impersonation.md).
 
+And an identity provider can end sessions here. When a user signs out there,
+leaves the company or has their account taken over, SessionArmor receives the
+provider's message (OpenID Connect back-channel logout, CAEP and RISC security
+events, or Global Token Revocation, which Okta calls Universal Logout), checks
+it, and ends the sessions it names; see
+[Sign-outs an identity provider orders](https://github.com/Tunet-xyz/session_armor/blob/main/docs/identity-provider.md).
+
 New here? The [notes example](https://github.com/Tunet-xyz/session_armor/tree/main/examples/notes)
 is a small Django project that uses SessionArmor and AccessGate together, with a
 ten-minute walkthrough.
@@ -717,7 +724,7 @@ repository provides. The controls map to these references:
 
 - [Documentation index](https://github.com/Tunet-xyz/session_armor/blob/main/docs/README.md): guides, security
   documents, and the release procedure.
-- Guides: [security model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/security-model.md), [FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/session_armor/blob/main/docs/frameworks.md), [session records, limits and network binding](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md), [testing](https://github.com/Tunet-xyz/session_armor/blob/main/docs/testing.md), [AccessGate integration](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md), [MCP server](https://github.com/Tunet-xyz/session_armor/blob/main/mcp/README.md).
+- Guides: [security model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/security-model.md), [FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/session_armor/blob/main/docs/frameworks.md), [session records, limits and network binding](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md), [sign-outs an identity provider orders](https://github.com/Tunet-xyz/session_armor/blob/main/docs/identity-provider.md), [testing](https://github.com/Tunet-xyz/session_armor/blob/main/docs/testing.md), [AccessGate integration](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md), [MCP server](https://github.com/Tunet-xyz/session_armor/blob/main/mcp/README.md).
 - Security: [security policy](https://github.com/Tunet-xyz/session_armor/blob/main/SECURITY.md),
   [threat model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/THREAT_MODEL.md),
   [security assurance](https://github.com/Tunet-xyz/session_armor/blob/main/docs/SECURITY_ASSURANCE.md),

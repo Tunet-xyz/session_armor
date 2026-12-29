@@ -49,6 +49,10 @@ class SteppedRegistry(InMemorySessionRegistry):
         self._turn()
         return super().records(subject)
 
+    def provider_records(self, key):
+        self._turn()
+        return super().provider_records(key)
+
 
 class _Schedule:
     """One run: at every registry call, ``choices`` says whose call goes next."""

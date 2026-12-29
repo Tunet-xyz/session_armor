@@ -4,6 +4,7 @@ Minimal Django settings for running SessionArmor tests.
 
 import json
 import os
+from importlib.util import find_spec
 
 SECRET_KEY = "test-secret-key-not-for-production"
 
@@ -34,6 +35,11 @@ except ImportError:  # the allauth bridge's tests are skipped without it
     pass
 else:
     INSTALLED_APPS += ["allauth", "allauth.account"]
+    if find_spec("jwt") and find_spec("requests"):  # its "socialaccount" extra
+        INSTALLED_APPS += [
+            "allauth.socialaccount",
+            "allauth.socialaccount.providers.openid_connect",
+        ]
     # allauth refuses to start without its middleware.
     MIDDLEWARE += ["allauth.account.middleware.AccountMiddleware"]
 

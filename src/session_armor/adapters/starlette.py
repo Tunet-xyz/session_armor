@@ -25,7 +25,7 @@ from typing import Any
 
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
-from starlette.requests import HTTPConnection
+from starlette.requests import ClientDisconnect, HTTPConnection, Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -34,6 +34,14 @@ from ..assurance import SessionAssurance
 from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
 from ..guard import ClientContext, SessionGuard, SessionIdentity, SessionVerdict
+from ..identity_provider import (
+    MAX_SIGNAL_BYTES,
+    ProviderSession,
+    ReceiverOrChooser,
+    SignalReceiver,
+    _check_receiver,
+    _view_name,
+)
 from ..step_up import TRUSTED_SESSION_REQUIRED, StepUpRequirement
 
 __all__ = [
@@ -42,8 +50,10 @@ __all__ = [
     "end_impersonation",
     "establish_session",
     "impersonate_session",
+    "record_authentication",
     "require_trusted_session",
     "sign_out_session",
+    "signal_endpoint",
 ]
 
 logger = logging.getLogger("session_armor.session")
@@ -294,6 +304,7 @@ def establish_session(
     identity: SessionIdentity,
     *,
     authentication_methods: Iterable[str] = (),
+    provider: ProviderSession | None = None,
 ) -> None:
     """Bind the session to this client and identity. Call it in the login view.
 
@@ -303,7 +314,9 @@ def establish_session(
     request is the first that is verified.
 
     ``authentication_methods`` names how the user just signed in, such as
-    ``["pwd"]``: pass only what the login verified.
+    ``["pwd"]``: pass only what the login verified. ``provider`` says which
+    sign-in at an identity provider the session comes from, so that the
+    provider can end it (see :func:`signal_endpoint`).
     """
 
     middleware = _middleware(connection)
@@ -315,6 +328,7 @@ def establish_session(
         middleware.context(connection),
         now=time.time(),
         authentication_methods=authentication_methods,
+        provider=provider,
     )
 
 
@@ -477,3 +491,51 @@ def require_trusted_session(
         return assurance
 
     return dependency
+
+
+def signal_endpoint(
+    receiver: ReceiverOrChooser,
+) -> Callable[[Request], Awaitable[Response]]:
+    """An endpoint that answers an identity provider's requests with ``receiver``::
+
+        Route("/oidc/logout", signal_endpoint(BackChannelLogout(guard, ...)), methods=["POST"])
+
+    With FastAPI, ``app.add_api_route(path, signal_endpoint(...), methods=["POST"])``.
+    Pass a function instead to pick the receiver for each request, such as the
+    one for a customer's own provider: it is called with the request, may be
+    ``async``, and returns ``None`` for one it does not know (404). The
+    receiver runs in the thread pool, so ``verify`` may wait for the
+    provider's keys.
+    """
+
+    _check_receiver(receiver)
+
+    async def endpoint(request: Request) -> Response:
+        if request.method != "POST":
+            return Response(status_code=405, headers={"Allow": "POST"})
+        chosen: Any = receiver
+        if not isinstance(receiver, SignalReceiver):
+            chosen = receiver(request)
+            if isawaitable(chosen):
+                chosen = await chosen
+            if chosen is None:
+                raise HTTPException(status_code=404)
+        body = bytearray()
+        try:
+            async for chunk in request.stream():
+                body += chunk
+                if len(body) > MAX_SIGNAL_BYTES:
+                    # Long enough to be refused: read no more of it.
+                    break
+        except ClientDisconnect:
+            return Response(status_code=400)
+        answer = await run_in_threadpool(
+            chosen.handle,
+            request.headers.get("content-type"),
+            bytes(body),
+            authorization=request.headers.get("authorization"),
+        )
+        return Response(answer.body, status_code=answer.status, headers=dict(answer.headers))
+
+    endpoint.__name__ = _view_name(receiver)
+    return endpoint

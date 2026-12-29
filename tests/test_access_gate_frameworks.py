@@ -23,7 +23,6 @@ from access_gate import (  # noqa: E402
 from access_gate.adapters.fastapi import FastAPIAuthorizer  # noqa: E402
 from access_gate.adapters.flask import FlaskAuthorizer  # noqa: E402
 from fastapi import Depends, FastAPI, Request  # noqa: E402
-from fastapi.testclient import TestClient  # noqa: E402
 from starlette.middleware.sessions import SessionMiddleware  # noqa: E402
 
 from session_armor import SessionArmorConfig, SessionGuard, SessionIdentity  # noqa: E402
@@ -32,6 +31,7 @@ from session_armor.adapters.starlette import (  # noqa: E402
     SessionArmorMiddleware,
     establish_session,
 )
+from tests.starlette_client import connected  # noqa: E402
 
 KEY = "k" * 32
 PEER = ("10.0.0.1", 50_000)
@@ -110,7 +110,7 @@ def test_fastapi_allows_only_a_session_that_session_armor_verified() -> None:
     sink = Decisions()
     app = fastapi_app(sink)
 
-    with TestClient(app, headers={"user-agent": "A/1"}, client=PEER) as client:
+    with connected(app, headers={"user-agent": "A/1"}, client=PEER) as client:
         assert client.get("/account").status_code == 403
         assert sink.seen[-1] == (
             "account.read",
@@ -128,7 +128,7 @@ def test_fastapi_refuses_a_session_that_was_never_established() -> None:
     sink = Decisions()
     app = fastapi_app(sink)
 
-    with TestClient(app, headers={"user-agent": "A/1"}, client=PEER) as client:
+    with connected(app, headers={"user-agent": "A/1"}, client=PEER) as client:
         assert client.post("/forge/user-1").status_code == 200
         # SessionArmor ends the unestablished session before AccessGate is asked.
         assert client.get("/account").status_code == 401
@@ -159,7 +159,7 @@ def test_fastapi_evidence_for_another_subject_is_denied() -> None:
     app.add_middleware(SessionArmorMiddleware, guard=guard(), identity_resolver=identity)
     app.add_middleware(SessionMiddleware, secret_key="s" * 32)
 
-    with TestClient(app, headers={"user-agent": "A/1"}, client=PEER) as client:
+    with connected(app, headers={"user-agent": "A/1"}, client=PEER) as client:
         client.post("/login/user-1")
         assert client.get("/account").status_code == 403
         assert sink.seen[-1] == ("account.read", False, "session_assurance", "subject_mismatch")

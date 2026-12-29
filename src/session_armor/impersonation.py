@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from . import authentication as _authentication
 from ._primitives import _stored_timestamp
 from .authentication import AuthenticationEvents
+from .registry import RESERVED_SUBJECT_PREFIX
 
 __all__ = [
     "DEFAULT_LIFETIME",
@@ -47,15 +48,9 @@ LINK_LABEL = "link of an impersonated session"
 # On a Django request: the actor of the impersonated session it was made on,
 # for the audit middleware, or a callable that works it out when asked.
 REQUEST_ACTOR = "_session_armor_actor"
-# What every link's subject begins with. No identity may use it, so a user's
-# own subject can never be the subject another user's links are kept under.
-LINK_SUBJECT_PREFIX = "session-armor:impersonated:"
-
-
-def reserved_subject(subject: object) -> bool:
-    """Whether a subject is one SessionArmor keeps for links, not a person's."""
-
-    return isinstance(subject, str) and subject.startswith(LINK_SUBJECT_PREFIX)
+# What every link's subject begins with. It is reserved (``reserved_subject``),
+# so a user's own subject is never the one another user's links are kept under.
+LINK_SUBJECT_PREFIX = RESERVED_SUBJECT_PREFIX + "impersonated:"
 
 EXPIRED = "impersonation_expired"
 

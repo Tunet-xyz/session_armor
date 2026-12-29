@@ -16,7 +16,10 @@ Use :class:`AllauthSessionSecurityMiddleware` in ``MIDDLEWARE`` in place of
     session_armor_allauth.connect()
 
 A login is then recorded with the methods allauth saw, and a later
-re-authentication is recorded when it happens.
+re-authentication is recorded when it happens. With a session registry, a
+login through an OpenID Connect provider is recorded with the provider's
+session too, so that the provider can end it
+(``session_armor.identity_provider``).
 
 SessionArmor takes allauth's word for what was verified. The names it records
 are in :data:`METHOD_NAMES`. A code sent to a mailbox or a phone is recorded
@@ -36,6 +39,8 @@ from typing import Any
 from django.contrib.auth.signals import user_logged_in
 from django.http.response import HttpResponseBase
 
+from ...exceptions import SessionConfigurationError
+from ...identity_provider import ProviderSession, ProviderSessionEnded
 from .session import SessionSecurityMiddleware
 
 __all__ = [
@@ -46,6 +51,7 @@ __all__ = [
     "AllauthSessionSecurityMiddleware",
     "authentication_methods",
     "connect",
+    "provider_session",
 ]
 
 logger = logging.getLogger("session_armor.session")
@@ -131,6 +137,28 @@ def authentication_methods(
     return tuple(sorted(found))
 
 
+def provider_session(sociallogin: Any) -> ProviderSession | None:
+    """The sign-in at the identity provider behind an allauth ``SocialLogin``.
+
+    Read from the claims of the ID token that allauth decoded for this login.
+    ``None`` for a login without one (OAuth 2.0 only, such as GitHub), and
+    where allauth kept only the answer of the provider's userinfo endpoint.
+    """
+
+    data = getattr(getattr(sociallogin, "account", None), "extra_data", None)
+    if not isinstance(data, Mapping):
+        return None
+    # allauth keeps the claims under "id_token", or, for some providers
+    # (Google, Apple), as the account's data itself.
+    claims = data.get("id_token")
+    if not isinstance(claims, Mapping):
+        claims = data
+    try:
+        return ProviderSession.from_id_token(claims)
+    except ValueError:
+        return None
+
+
 class AllauthAuthenticationMethods:
     """Mixin for ``SessionSecurityMiddleware``: authentication methods from allauth.
 
@@ -194,6 +222,48 @@ class AllauthAuthenticationMethods:
             logger.warning("SessionArmor could not record an allauth authentication step")
 
 
+    @classmethod
+    def record_allauth_provider(
+        cls,
+        sender: Any = None,
+        *,
+        request: Any = None,
+        user: Any = None,
+        sociallogin: Any = None,
+        **extra: Any,
+    ) -> None:
+        """Receiver for allauth's ``user_logged_in`` signal.
+
+        Records which sign-in at an identity provider a social login came
+        from. Without a session registry that can look sessions up by it, it
+        does nothing. A login the provider has ended in the meantime is left
+        unestablished, so its next request is refused; so is one that cannot
+        be recorded. It never fails allauth's view.
+        """
+
+        del sender, extra
+        provider = provider_session(sociallogin)
+        if provider is None or request is None or user is None:
+            return
+        middleware: Any = cls(lambda _request: HttpResponseBase())  # type: ignore[call-arg]
+        try:
+            middleware.require_provider_registry()
+        except SessionConfigurationError:
+            return
+        try:
+            middleware.establish(request, user, provider=provider)
+        except ProviderSessionEnded:
+            logger.warning(
+                "SessionArmor left a social login unestablished: the identity provider "
+                "ended it before it was complete"
+            )
+        except Exception:
+            logger.warning(
+                "SessionArmor could not record the identity provider of a social login",
+                exc_info=True,
+            )
+
+
 class AllauthSessionSecurityMiddleware(AllauthAuthenticationMethods, SessionSecurityMiddleware):
     """``SessionSecurityMiddleware`` that records the methods allauth verified."""
 
@@ -230,6 +300,10 @@ def connect(
     ``"mfa_reset"`` (recovery codes regenerated) to do the same for second
     factors, which needs ``allauth.mfa``; pass ``()`` to end none. The session
     that made the change is kept.
+
+    With a registry, a login through an OpenID Connect provider is also
+    recorded with the provider's session, for the receivers in
+    ``session_armor.identity_provider``.
     """
 
     changes = tuple(end_other_sessions_on)
@@ -254,6 +328,9 @@ def connect(
     )
     from allauth.account import signals
 
+    signals.user_logged_in.connect(
+        middleware.record_allauth_provider, dispatch_uid="session_armor.allauth.provider"
+    )
     for name in changes:
         if name.startswith("mfa_"):
             try:

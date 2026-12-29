@@ -17,7 +17,7 @@ Features marked *1.3* are new after SessionArmor 1.2.
 | --- | --- | --- |
 | 7.1.1 Document the timeouts | 2 | Gives you the two values to document |
 | 7.1.2 Document the session limit | 2 | Gives you the value and behavior to document (*1.3*) |
-| 7.1.3 Document federated session handling | 2 | Not covered |
+| 7.1.3 Document federated session handling | 2 | Gives you the behavior to document (*1.3*) |
 | 7.2.1 Verify sessions on a trusted backend | 1 | Covered |
 | 7.2.2 Dynamically generated tokens | 1 | Your framework's session, not SessionArmor |
 | 7.2.3 Unique, random reference tokens | 1 | Your framework's session, not SessionArmor |
@@ -25,14 +25,14 @@ Features marked *1.3* are new after SessionArmor 1.2.
 | 7.3.1 Inactivity timeout | 2 | Covered |
 | 7.3.2 Absolute lifetime | 2 | Covered |
 | 7.4.1 A terminated session cannot be used | 1 | Covered for server-side sessions; needs a registry or a cut-off for cookie-held sessions |
-| 7.4.2 End sessions of a disabled account | 1 | Provides the call; your code makes it |
+| 7.4.2 End sessions of a disabled account | 1 | Provides the call; your code makes it, or the identity provider orders it (*1.3*) |
 | 7.4.3 Offer to end other sessions after a factor change | 2 | Provides the call (*1.3*); your page offers it |
 | 7.4.4 Visible logout | 2 | Not covered |
 | 7.4.5 Administrators can end sessions | 2 | Covered with a registry (*1.3*) |
 | 7.5.1 Re-authenticate before changing sensitive account attributes | 2 | Enforces it; your view performs it |
 | 7.5.2 Users can see and end their sessions | 2 | Covered with a registry (*1.3*) |
 | 7.5.3 Further authentication before highly sensitive operations | 3 | Enforces it (*1.3*); your view performs it |
-| 7.6.1 Session lifetime between relying party and identity provider | 2 | Not covered |
+| 7.6.1 Session lifetime between relying party and identity provider | 2 | Partly covered (*1.3*): the provider can end sessions here |
 | 7.6.2 A session needs user interaction | 2 | Not covered |
 
 ## V7.1 Documentation
@@ -52,7 +52,11 @@ is not exact under simultaneous sign-ins; say so in what you document. See
 [session records](sessions.md#limiting-concurrent-sessions).
 
 **7.1.3 (level 2): document the systems that manage sessions in a federated
-setup.** Not covered. SessionArmor knows one application's session.
+setup, and how their lifetimes and terminations are coordinated.** The list of
+systems is yours. What to write about termination, where you serve a receiver
+(*1.3*): which provider can end sessions here, with which of the three
+protocols, and what each signal ends. The tables in
+[sign-outs an identity provider orders](identity-provider.md) are a basis.
 
 ## V7.2 Fundamental session management
 
@@ -114,6 +118,10 @@ SessionArmor provides the call and your account code makes it:
 you set `is_active = False`; Django's own authentication backend then stops
 returning the user (`ModelBackend` does this), which signs them out of Django
 but is not this package's doing, and does not happen with every backend.
+Where accounts are kept at an identity provider that sends security events or
+Global Token Revocation, a
+[receiver](identity-provider.md) ends the sessions when the provider disables
+the account (*1.3*).
 
 **7.4.3 (level 2): after a change of an authentication factor, offer to end the
 other sessions.** `sessions.end_other_sessions(request)` keeps the session
@@ -163,11 +171,18 @@ application says a method was proven; it does not verify codes or passkeys.
 
 ## V7.6 Federated re-authentication
 
-**7.6.1 and 7.6.2 (level 2).** Not covered. SessionArmor does not talk to an
-identity provider. Two things help you meet 7.6.1 yourself: the absolute
-timeout bounds how long an application session outlives the identity
+**7.6.1 (level 2): session lifetime and termination between the relying party
+and the identity provider behave as documented.** Partly covered. Termination:
+a [receiver](identity-provider.md) ends the sessions here when the provider
+sends a back-channel logout, a security event or a Global Token Revocation
+(*1.3*). A provider that sends none of them, or a message that is lost, ends
+nothing. Lifetime: the absolute timeout bounds how long a session outlives the
 provider's, and `get_critical_claims()` ends a session when a claim you bind
-(a tenant, an authentication time) changes.
+(a tenant, an authentication time) changes. Sending the user back to the
+provider when its authentication is too old is yours.
+
+**7.6.2 (level 2): a session is created only with the user's consent or an
+explicit action.** Not covered. It concerns your sign-in flow.
 
 ## What a verifier should also read
 

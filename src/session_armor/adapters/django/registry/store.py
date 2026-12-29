@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from django.db import router, transaction
 from django.db.models import Q
 
-from ....registry import MAX_SESSIONS_PER_SUBJECT, SessionRecord
+from ....registry import MAX_SESSIONS_PER_SUBJECT, ProviderKeys, SessionRecord
 from .models import SessionEntry
 
 
@@ -20,6 +20,15 @@ def _record(entry: SessionEntry) -> SessionRecord:
         last_seen_at=max(entry.last_seen_at, entry.established_at),
         ip_hash=entry.ip_hash or None,
         client_label=entry.client_label,
+        provider=(
+            None
+            if entry.provider_subject is None or entry.provider_issued_at is None
+            else ProviderKeys(
+                subject=entry.provider_subject,
+                issued_at=entry.provider_issued_at,
+                session=entry.provider_session,
+            )
+        ),
     )
 
 
@@ -48,6 +57,7 @@ class DatabaseSessionRegistry:
     def add(self, record: SessionRecord) -> None:
         if not isinstance(record, SessionRecord):
             raise TypeError("record must be a SessionRecord.")
+        provider = record.provider
         self._entries().update_or_create(
             subject=record.subject,
             session_identifier=record.session_identifier,
@@ -56,6 +66,9 @@ class DatabaseSessionRegistry:
                 "last_seen_at": record.last_seen_at,
                 "ip_hash": record.ip_hash or "",
                 "client_label": record.client_label,
+                "provider_subject": None if provider is None else provider.subject,
+                "provider_session": None if provider is None else provider.session,
+                "provider_issued_at": None if provider is None else provider.issued_at,
             },
         )
 
@@ -89,6 +102,14 @@ class DatabaseSessionRegistry:
             _record(entry)
             for entry in entries[: MAX_SESSIONS_PER_SUBJECT * 2]
             if entry.subject == subject
+        )
+
+    def provider_records(self, key: str) -> Sequence[SessionRecord]:
+        entries = self._entries().filter(Q(provider_subject=key) | Q(provider_session=key))
+        return tuple(
+            _record(entry)
+            for entry in entries
+            if key in (entry.provider_subject, entry.provider_session)
         )
 
     def after_commit(self, callback: Callable[[], None]) -> bool:

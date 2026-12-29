@@ -37,6 +37,10 @@ MAX_CLIENT_LABEL = 200
 MAX_SESSIONS_PER_SUBJECT = 1_000
 _MAX_END_ALL_PASSES = 1_000
 
+#: What the subject of every record begins with that is not a session of a
+#: user, such as the link of an impersonated session. No identity may use it.
+RESERVED_SUBJECT_PREFIX = "session-armor:"
+
 LIMIT_EVICT_OLDEST = "evict_oldest"
 LIMIT_REFUSE = "refuse"
 _LIMIT_ACTIONS = frozenset({LIMIT_EVICT_OLDEST, LIMIT_REFUSE})
@@ -44,6 +48,12 @@ _LIMIT_ACTIONS = frozenset({LIMIT_EVICT_OLDEST, LIMIT_REFUSE})
 
 class SessionLimitExceeded(SessionArmorError):
     """The subject already has ``max_sessions`` sessions and the limit refuses more."""
+
+
+def reserved_subject(subject: object) -> bool:
+    """Whether a subject is one SessionArmor keeps for itself, not a person's."""
+
+    return isinstance(subject, str) and subject.startswith(RESERVED_SUBJECT_PREFIX)
 
 
 def _text(value: object, name: str, limit: int) -> str:
@@ -62,6 +72,27 @@ def _time(value: object, name: str) -> float:
 
 
 @dataclass(frozen=True, slots=True)
+class ProviderKeys:
+    """Which sign-in at an identity provider a session came from, as digests.
+
+    ``subject`` is a digest of the issuer and the user's identifier there,
+    ``session`` one of the issuer and the provider's own session, when the
+    provider named it. ``issued_at`` is when the provider issued the ID token.
+    A registry stores the three as they are and finds records by the first two.
+    """
+
+    subject: str
+    issued_at: float
+    session: str | None = None
+
+    def __post_init__(self) -> None:
+        _text(self.subject, "subject", 128)
+        object.__setattr__(self, "issued_at", _time(self.issued_at, "issued_at"))
+        if self.session is not None:
+            _text(self.session, "session", 128)
+
+
+@dataclass(frozen=True, slots=True)
 class SessionRecord:
     """One live session, as the registry stores it.
 
@@ -70,6 +101,8 @@ class SessionRecord:
     ``registry_touch_interval``. ``ip_hash`` is the keyed pseudonym audit
     events use, never the address. ``client_label`` is a short description for
     the user ("which device is this?"), by default the sanitised User-Agent.
+    ``provider`` says which sign-in at an identity provider the session came
+    from, when ``establish()`` was told.
     """
 
     subject: str
@@ -78,6 +111,7 @@ class SessionRecord:
     last_seen_at: float
     ip_hash: str | None = None
     client_label: str = ""
+    provider: ProviderKeys | None = None
 
     def __post_init__(self) -> None:
         _text(self.subject, "subject", 512)
@@ -88,6 +122,8 @@ class SessionRecord:
             raise ValueError("last_seen_at must not be earlier than established_at.")
         if self.ip_hash is not None:
             _text(self.ip_hash, "ip_hash", 128)
+        if self.provider is not None and not isinstance(self.provider, ProviderKeys):
+            raise TypeError("provider must be ProviderKeys or None.")
         if not isinstance(self.client_label, str):
             raise TypeError("client_label must be a string.")
         object.__setattr__(
@@ -133,6 +169,20 @@ class SessionRegistry(Protocol):
         """Return every record of ``subject``, in any order."""
 
 
+@runtime_checkable
+class ProviderSessionRegistry(SessionRegistry, Protocol):
+    """A registry that also finds sessions by the identity provider they came from.
+
+    Needed to act when an identity provider ends a session
+    (``session_armor.identity_provider``). Store ``SessionRecord.provider``
+    with the record, and index the two digests.
+    """
+
+    def provider_records(self, key: str) -> Sequence[SessionRecord]:
+        """Return the records whose ``provider.subject`` or ``provider.session``
+        is ``key``, of any subject and in any order."""
+
+
 class InMemorySessionRegistry:
     """A registry held in this process: for tests and single-process applications.
 
@@ -175,6 +225,16 @@ class InMemorySessionRegistry:
     def records(self, subject: str) -> Sequence[SessionRecord]:
         with self._lock:
             return tuple(self._records.get(subject, {}).values())
+
+    def provider_records(self, key: str) -> Sequence[SessionRecord]:
+        with self._lock:
+            return tuple(
+                record
+                for records in self._records.values()
+                for record in records.values()
+                if record.provider is not None
+                and key in (record.provider.subject, record.provider.session)
+            )
 
 
 def validate_limit(max_sessions: object, action: object, touch_interval: object) -> None:
@@ -240,7 +300,7 @@ class SessionLedger:
         self._touch_interval = touch_interval
         if isinstance(clock_skew, bool) or not isinstance(clock_skew, int) or clock_skew < 0:
             raise SessionConfigurationError("clock_skew must be a non-negative integer.")
-        self._clock_skew = clock_skew
+        self.clock_skew = clock_skew
 
     def _expired(self, record: SessionRecord, now: float) -> bool:
         # last_seen_at trails real activity by up to touch_interval, so only a
@@ -255,8 +315,8 @@ class SessionLedger:
         either describes a session that can no longer be used."""
 
         return (
-            now - self._absolute_timeout - self._clock_skew,
-            now - self._idle_timeout - self._touch_interval - self._clock_skew,
+            now - self._absolute_timeout - self.clock_skew,
+            now - self._idle_timeout - self._touch_interval - self.clock_skew,
         )
 
     def records(self, subject: str) -> list[SessionRecord]:
@@ -479,9 +539,16 @@ class SessionLedger:
         return bool(self.registry.remove(subject, session_identifier))
 
     def end_all(
-        self, subject: str, *, keep: str | None = None, ended: list[str] | None = None
+        self,
+        subject: str,
+        *,
+        keep: str | None = None,
+        ended: list[str] | None = None,
+        only: Callable[[SessionRecord], bool] | None = None,
     ) -> int:
         """End every session of the subject except ``keep``. Returns how many ended.
+
+        ``only`` narrows that to the records it returns true for.
 
         A registry may return a subject's records a part at a time, and a
         session that is given a new identifier at this moment has its new
@@ -491,29 +558,51 @@ class SessionLedger:
         registry fails part of the way.
         """
 
-        count = 0
-        stuck: list[str] | None = None
-        for _ in range(_MAX_END_ALL_PASSES):
-            found = [
-                record.session_identifier
+        def found() -> list[SessionRecord]:
+            return [
+                record
                 for record in self.records(subject)
-                if record.session_identifier != keep
+                if record.session_identifier != keep and (only is None or only(record))
             ]
-            removed = 0
-            for identifier in found:
-                if self.registry.remove(subject, identifier):
-                    removed += 1
-                    if ended is not None:
-                        ended.append(identifier)
-            count += removed
+
+        def removed(record: SessionRecord) -> None:
+            if ended is not None:
+                ended.append(record.session_identifier)
+
+        return self.end_found(found, removed)
+
+    def end_found(
+        self,
+        find: Callable[[], Sequence[SessionRecord]],
+        removed: Callable[[SessionRecord], None],
+    ) -> int:
+        """End the sessions ``find()`` returns, asking again until it returns none.
+
+        ``removed`` is called with each record as it goes. Returns how many
+        went. See :meth:`end_all` for why once is not enough.
+        """
+
+        count = 0
+        stuck: list[tuple[str, str]] | None = None
+        for _ in range(_MAX_END_ALL_PASSES):
+            found = find()
             if not found:
                 break
-            if not removed and found == stuck:
+            before = count
+            for record in found:
+                if self.registry.remove(record.subject, record.session_identifier):
+                    count += 1
+                    removed(record)
+            if count > before:
+                stuck = None
+                continue
+            names = [(record.subject, record.session_identifier) for record in found]
+            if names == stuck:
                 logger.warning(
                     "SessionArmor: the session registry goes on showing records it no longer "
                     "has. It reads a copy that is behind (a replica, or REPEATABLE READ "
                     "inside a transaction), so a session of this subject may have been missed."
                 )
                 break
-            stuck = None if removed else found
+            stuck = names
         return count

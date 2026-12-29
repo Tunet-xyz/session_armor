@@ -106,7 +106,9 @@ the real middleware runs. Two details matter.
 
 - Starlette's `TestClient` reports the client address as `testclient`, which is
   not an address, and SessionArmor refuses to bind a session to it. Give the
-  client one: `TestClient(app, client=("127.0.0.1", 50000))`.
+  client one: `TestClient(app, client=("127.0.0.1", 50000))`. That argument
+  exists from Starlette 0.44; with an older one, wrap the app in a function
+  that sets `scope["client"]` before it calls the app.
 - To start from a signed-in session without calling the login route, build the
   session data with the guard and put it in the session store:
 

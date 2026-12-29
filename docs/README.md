@@ -12,6 +12,7 @@ audit customization. These documents go further.
 | [FastAPI, Starlette, Flask and other frameworks](frameworks.md) | The framework-neutral `SessionGuard` engine, its options, the Starlette and Flask adapters, WebSockets, proxies, and cookie sessions |
 | [Session records, session limits and network binding](sessions.md) | Listing and ending a user's sessions, limiting concurrent sessions, the database registry, writing your own store, and binding to a network for IPv6 clients |
 | [Step-up authentication](step-up.md) | Recording which authentication methods a session has proven, requiring a method and its age for a sensitive action, and what the record does not establish |
+| [Sign-outs an identity provider orders](identity-provider.md) | Ending sessions when Keycloak, Okta, Auth0, Google or another provider says so: back-channel logout, security events (CAEP, RISC) and Global Token Revocation, with a recipe for checking their signatures |
 | [Impersonation](impersonation.md) | Support staff using a session in a user's place: a session that names the actor, ends after a set time, stays out of what a step-up guards, and returns to the actor's own |
 | [Testing](testing.md) | Building real evidence in tests with `session_armor.testing` |
 | [AccessGate integration](access-gate-integration.md) | Passing session-assurance evidence to AccessGate, long requests, schema compatibility, and testing |

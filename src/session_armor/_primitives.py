@@ -359,12 +359,14 @@ def ended_entry(
     credential: str | None,
     impersonations: int = 0,
     actor: str | None = None,
+    signal: str | None = None,
 ) -> dict[str, object]:
     """The ``session.ended`` audit event, the same from the engine and from Django.
 
     ``impersonations`` is how many impersonated sessions of the subject were
     ended as well; they are not in ``count``. ``actor`` is who asked, when
     that was someone using the subject's account in an impersonated session.
+    ``signal`` identifies the signal of an identity provider that ended them.
     """
 
     entry: dict[str, object] = {
@@ -380,7 +382,26 @@ def ended_entry(
         entry["impersonations"] = impersonations
     if actor:
         entry["actor"] = sanitize_for_log(actor, max_length=500)
+    if signal:
+        entry["signal"] = sanitize_for_log(signal, max_length=200)
     return entry
+
+
+def provider_signal_entry(
+    signal_type: str, issuer: str, signal: str | None, issued_at: float, count: int
+) -> dict[str, object]:
+    """The audit event of an identity provider's signal that was acted on, also
+    when it ended nothing. It names no one: ``session.ended`` does, for each
+    user, with the same ``signal``."""
+
+    return {
+        "event": "session.provider_signal",
+        "type": sanitize_for_log(signal_type, max_length=64),
+        "issuer": sanitize_for_log(issuer, max_length=500),
+        "signal": None if signal is None else sanitize_for_log(signal, max_length=200),
+        "issued_at": int(issued_at),
+        "count": count,
+    }
 
 
 def impersonation_entry(

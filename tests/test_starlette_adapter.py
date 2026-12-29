@@ -35,6 +35,7 @@ from session_armor.adapters.starlette import (  # noqa: E402
     establish_session,
     require_trusted_session,
 )
+from tests.starlette_client import connected  # noqa: E402
 
 KEY = "k" * 32
 UA = {"user-agent": "TestAgent/1.0"}
@@ -102,7 +103,7 @@ def build(*, guard: SessionGuard | None = None, establish: bool = True, **option
 
 
 def client(app: FastAPI | None = None) -> TestClient:
-    return TestClient(app or build(), headers=UA, client=PEER)
+    return connected(app or build(), headers=UA, client=PEER)
 
 
 def test_an_anonymous_request_passes_with_unverified_evidence() -> None:
@@ -350,7 +351,7 @@ def test_the_middleware_works_in_plain_starlette_and_passes_lifespan_through() -
     )
     app.add_middleware(SessionMiddleware, secret_key="s" * 32)
 
-    with TestClient(app, headers=UA, client=PEER) as http:
+    with connected(app, headers=UA, client=PEER) as http:
         assert http.get("/me").json() == {"reason": "unauthenticated"}
         assert http.get("/me").json() == {"reason": "validated"}
 
@@ -420,7 +421,7 @@ def test_establish_session_needs_a_session_middleware() -> None:
     )
 
     with pytest.raises(SessionConfigurationError, match="needs a session middleware"):
-        TestClient(app, client=PEER).get("/health/login")
+        connected(app, client=PEER).get("/health/login")
 
 
 def test_sign_out_removes_the_record_and_listing_shows_live_sessions() -> None:
@@ -445,7 +446,7 @@ def test_sign_out_removes_the_record_and_listing_shows_live_sessions() -> None:
     async def my_sessions(request: Request) -> list[str]:
         return [record.client_label for record in engine.sessions("alice")]
 
-    with TestClient(app, headers=UA, client=PEER) as client:
+    with connected(app, headers=UA, client=PEER) as client:
         client.post("/login/alice")
         assert client.get("/sessions").json() == ["TestAgent/1.0"]
         assert client.post("/logout").json() == {"ok": True}
@@ -468,7 +469,7 @@ def test_sign_out_needs_a_session_middleware() -> None:
     )
 
     with pytest.raises(SessionConfigurationError, match="sign_out_session needs"):
-        TestClient(app, client=PEER).get("/health/logout")
+        connected(app, client=PEER).get("/health/logout")
 
 
 def step_up_app() -> FastAPI:
@@ -542,7 +543,7 @@ def test_step_up_by_authentication_method(monkeypatch: pytest.MonkeyPatch) -> No
 
 
 def test_an_authentication_is_recorded_only_for_the_verified_session() -> None:
-    anonymous = TestClient(step_up_app(), headers=UA, client=PEER, raise_server_exceptions=True)
+    anonymous = connected(step_up_app(), headers=UA, client=PEER, raise_server_exceptions=True)
     with pytest.raises(PermissionError, match="verified session"):
         anonymous.post("/verify-as/alice")
 
@@ -715,3 +716,205 @@ def test_impersonation_helpers_need_a_session_middleware() -> None:
         impersonate_session(bare, a, b, reason="x")
     with pytest.raises(SessionConfigurationError, match="session middleware"):
         end_impersonation(bare, b, a)
+
+
+# --- sign-outs an identity provider orders ----------------------------------------------------
+
+ISSUER = "https://idp.example.com"
+FORM = "application/x-www-form-urlencoded"
+
+
+def provider_app(kind: str = "fastapi", **options):
+    from session_armor import InMemorySessionRegistry
+    from session_armor.adapters.starlette import signal_endpoint
+    from session_armor.identity_provider import BackChannelLogout, ProviderSession
+
+    from .provider_tokens import Provider
+
+    guard = SessionGuard(
+        SessionArmorConfig(state_key=KEY, require_establish=True),
+        registry=InMemorySessionRegistry(),
+    )
+    provider = Provider()
+    receiver = BackChannelLogout(
+        guard, issuer=ISSUER, audience="app", **{"verify": provider.verify, **options}
+    )
+
+    async def login(request: Request) -> JSONResponse:
+        user, sid = request.path_params["user"], request.path_params["sid"]
+        request.session["user"] = user
+        establish_session(
+            request,
+            SessionIdentity(user, (user, f"{user}@example.com")),
+            provider=ProviderSession(ISSUER, user, time.time() - 1, sid),
+        )
+        return JSONResponse({})
+
+    async def me(request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "status": request.state.session_assurance.status.value,
+                "user": request.session.get("user"),
+            }
+        )
+
+    async def for_tenant(request):
+        return receiver if request.path_params["tenant"] == "acme" else None
+
+    routes = [
+        ("/login/{user}/{sid}", login, "POST"),
+        ("/me", me, "GET"),
+        ("/logout", signal_endpoint(receiver), "POST"),
+        ("/plain/logout", signal_endpoint(lambda request: receiver), "POST"),
+        ("/{tenant}/logout", signal_endpoint(for_tenant), "POST"),
+    ]
+    if kind == "fastapi":
+        app = FastAPI()
+        for path, endpoint, method in routes:
+            app.add_api_route(path, endpoint, methods=[method])
+    else:
+        app = Starlette(
+            routes=[Route(path, endpoint, methods=[method]) for path, endpoint, method in routes]
+        )
+    app.add_middleware(SessionArmorMiddleware, guard=guard, identity_resolver=identity)
+    app.add_middleware(SessionMiddleware, secret_key="s" * 32)
+    app.state.provider = provider
+    return app
+
+
+def logout_body(app, **claims) -> bytes:
+    from .provider_tokens import form
+
+    now = time.time()
+    events = {"http://schemas.openid.net/event/backchannel-logout": {}}
+    return form(
+        app.state.provider.token(
+            {
+                "iss": ISSUER,
+                "aud": "app",
+                "iat": now,
+                "exp": now + 120,
+                "jti": "1",
+                "events": events,
+                **claims,
+            },
+            "logout+jwt",
+        )
+    )
+
+
+@pytest.mark.parametrize("url", ["/logout", "/acme/logout", "/plain/logout"])
+@pytest.mark.parametrize("kind", ["fastapi", "starlette"])
+def test_a_logout_at_the_provider_signs_the_user_out_here(kind: str, url: str) -> None:
+    app = provider_app(kind)
+    laptop, phone = client(app), client(app)
+    laptop.post("/login/alice/laptop")
+    phone.post("/login/alice/phone")
+    assert laptop.get("/me").json() == {"status": "trusted", "user": "alice"}
+
+    response = client(app).post(
+        url,
+        content=logout_body(app, sub="alice", sid="laptop"),
+        headers={"content-type": FORM},
+    )
+
+    assert (response.status_code, response.content) == (200, b"")
+    assert response.headers["cache-control"] == "no-store"
+    assert laptop.get("/me").status_code == 401
+    assert phone.get("/me").json()["status"] == "trusted"
+
+
+def test_the_signal_endpoint_answers_what_it_cannot_use() -> None:
+    app = provider_app()
+    http = client(app)
+
+    assert http.get("/logout").status_code == 405
+    assert http.post("/other/logout", content=logout_body(app, sid="x")).status_code == 404
+    refused = http.post("/logout", content=b"logout_token=x", headers={"content-type": FORM})
+    assert refused.status_code == 400 and refused.json()["error"] == "invalid_request"
+    # FastAPI describes it without a body it could validate.
+    assert "/logout" in app.openapi()["paths"]
+
+
+def test_the_signal_endpoint_refuses_other_methods_by_itself() -> None:
+    from session_armor.adapters.starlette import signal_endpoint
+    from session_armor.identity_provider import BackChannelLogout
+
+    endpoint = signal_endpoint(lambda request: None)
+    app = Starlette(routes=[Route("/logout", endpoint, methods=["GET", "POST"])])
+
+    response = client(app).get("/logout")
+
+    assert response.status_code == 405 and response.headers["allow"] == "POST"
+    with pytest.raises(SessionConfigurationError, match="receiver"):
+        signal_endpoint(BackChannelLogout)
+
+
+def test_checking_a_signal_does_not_hold_up_the_event_loop() -> None:
+    import threading
+
+    loop_threads, verify_threads = [], []
+
+    def slow_verify(token: str):
+        verify_threads.append(threading.current_thread())
+        raise ValueError(token)
+
+    app = provider_app(verify=slow_verify)
+
+    @app.get("/loop")
+    async def loop() -> None:
+        loop_threads.append(threading.current_thread())
+
+    with client(app) as http:
+        http.get("/loop")
+        body = logout_body(app, sid="laptop")
+        assert http.post("/logout", content=body, headers={"content-type": FORM}).status_code == 400
+
+    assert verify_threads and verify_threads[0] is not loop_threads[0]
+
+
+def test_the_signal_endpoint_reads_no_more_than_a_signal_can_have() -> None:
+    import asyncio
+
+    from session_armor.adapters.starlette import signal_endpoint
+    from session_armor.identity_provider import (
+        MAX_SIGNAL_BYTES,
+        SignalReceiver,
+        SignalResponse,
+    )
+
+    seen: list[int] = []
+
+    class Receiver(SignalReceiver):
+        def __init__(self) -> None:
+            pass
+
+        def handle(self, content_type, body, *, authorization=None, now=None):
+            seen.append(len(body))
+            return SignalResponse(400)
+
+    async def call(messages: list[dict]) -> tuple[int, int]:
+        left = list(messages)
+        sent: list[dict] = []
+
+        async def receive() -> dict:
+            return left.pop(0)
+
+        async def send(message: dict) -> None:
+            sent.append(message)
+
+        from starlette.requests import Request as StarletteRequest
+
+        scope = {"type": "http", "method": "POST", "headers": [], "path": "/", "query_string": b""}
+        request = StarletteRequest(scope, receive)
+        response = await signal_endpoint(Receiver())(request)
+        await response(scope, receive, send)
+        return response.status_code, len(left)
+
+    chunk = {"type": "http.request", "body": b"e" * 40_000, "more_body": True}
+    assert asyncio.run(call([chunk] * 10)) == (400, 8)
+    assert MAX_SIGNAL_BYTES < seen[0] <= 80_000
+
+    # A connection that breaks off never reaches the receiver.
+    assert asyncio.run(call([chunk, {"type": "http.disconnect"}])) == (400, 0)
+    assert len(seen) == 1

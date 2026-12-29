@@ -204,8 +204,9 @@ user:
   `SessionSecurityMiddleware.end_session(actor, identifier)` or
   `guard.end_session(actor_subject, identifier)`.
 - **Ending the user's sessions ends it too.** `end_all_sessions(user)`,
-  `credential_changed()` and `end_other_sessions()` sign out whoever is
-  impersonating that user: a user who changes their password, or signs out
+  `credential_changed()`, `end_other_sessions()` and an
+  [identity provider's signal](identity-provider.md) for one of your users
+  sign out whoever is impersonating that user: a user who changes their password, or signs out
   everywhere, is then alone in their account. The impersonated session's next
   request is refused with `session_ended`. The number these calls return is
   of the user's own sessions; the `session.ended` audit event carries the
@@ -238,9 +239,9 @@ user:
   and no `uid`, because the row does not name the user. The admin shows no
   "last seen" for it: the row holds the time the impersonation ends in that
   place, and is dropped after it.
-- No user may have a subject that begins with `session-armor:impersonated:`.
-  An identity with one is refused, so a user's own subject can never be the
-  one another user's links are kept under.
+- No user may have a subject that begins with `session-armor:`. An identity
+  with one is refused, so a user's own subject can never be the one another
+  user's links are kept under.
 - A state-key rotation changes neither the record nor the link. Both are found
   through the key that was current when the impersonation started, for as long
   as it is among the fallbacks.

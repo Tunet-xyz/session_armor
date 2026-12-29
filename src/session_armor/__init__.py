@@ -18,6 +18,8 @@ from .exceptions import AuditEmissionError, SessionArmorError, SessionConfigurat
 from .guard import ClientContext, SessionArmorConfig, SessionGuard, SessionIdentity, SessionVerdict
 from .registry import (
     InMemorySessionRegistry,
+    ProviderKeys,
+    ProviderSessionRegistry,
     SessionLimitExceeded,
     SessionRecord,
     SessionRegistry,
@@ -35,6 +37,8 @@ __all__ = [
     "GateDecision",
     "GateOutcome",
     "InMemorySessionRegistry",
+    "ProviderKeys",
+    "ProviderSessionRegistry",
     "SessionArmorConfig",
     "SessionArmorError",
     "SessionAssurance",

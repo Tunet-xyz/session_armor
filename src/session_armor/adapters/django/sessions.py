@@ -21,31 +21,40 @@ data, so a user reaches only their own sessions::
         return redirect("my-sessions")
 
 Pass your subclass as ``middleware`` if ``MIDDLEWARE`` lists one.
+
+The module is also what a receiver of ``session_armor.identity_provider``
+takes as ``sessions``; with a subclass, pass :func:`using` of it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import AbstractContextManager
 from typing import Any
 
 from django.http.response import HttpResponseBase
 
 from ...assurance import SessionAssurance
+from ...identity_provider import ProviderSession, ProviderSessions
 from ...registry import SessionRecord
 from .session import SessionSecurityMiddleware
 
 __all__ = [
     "credential_changed",
     "current_session_identifier",
-    "end_impersonation",
     "end_all_sessions",
+    "end_impersonation",
     "end_other_sessions",
+    "end_provider_sessions",
     "end_session",
+    "establish",
     "impersonate",
     "impersonator",
+    "provider_signal_seen",
     "record_authentication",
+    "require_provider_registry",
     "session_records",
+    "using",
 ]
 
 _Middleware = type[SessionSecurityMiddleware]
@@ -55,6 +64,34 @@ def _instance(middleware: _Middleware) -> SessionSecurityMiddleware:
     if not (isinstance(middleware, type) and issubclass(middleware, SessionSecurityMiddleware)):
         raise TypeError("middleware must be SessionSecurityMiddleware or a subclass.")
     return middleware(lambda _request: HttpResponseBase())
+
+
+def establish(
+    request: Any,
+    user: Any = None,
+    *,
+    authentication_methods: Iterable[str] | None = None,
+    provider: ProviderSession | None = None,
+    middleware: _Middleware = SessionSecurityMiddleware,
+) -> None:
+    """Bind the session of the user who just signed in. Call it after ``login()``.
+
+    ``establish_on_login`` does it for every Django login. Call this one when
+    the view knows more than the signal does, such as which sign-in at an
+    identity provider the user came from::
+
+        login(request, user)
+        sessions.establish(request, provider=ProviderSession.from_id_token(claims))
+
+    ``user`` defaults to the signed-in user. Raises
+    :class:`~session_armor.identity_provider.ProviderSessionEnded` when the
+    provider has ended that sign-in already. See
+    :meth:`SessionSecurityMiddleware.establish`.
+    """
+
+    _instance(middleware).establish(
+        request, user, authentication_methods=authentication_methods, provider=provider
+    )
 
 
 def session_records(
@@ -177,6 +214,79 @@ def end_all_sessions(
     return _instance(middleware).end_all_sessions(
         user, end_impersonations=end_impersonations, actor=actor
     )
+
+
+def end_provider_sessions(
+    issuer: str | Sequence[str],
+    *,
+    subject: str | None = None,
+    session_id: str | None = None,
+    users: Iterable[Any] = (),
+    issued_at: float | None = None,
+    signal_id: str | None = None,
+    signal_type: str = "logout",
+    now: float | None = None,
+    middleware: _Middleware = SessionSecurityMiddleware,
+) -> int:
+    """End the sessions that an identity provider says are over. Returns how many.
+
+    The receivers in ``session_armor.identity_provider`` call it. Call it
+    yourself for a sign-out you learn of in another way, such as a webhook,
+    after you checked who sent it::
+
+        sessions.end_provider_sessions("https://login.example.com", subject=sub)
+
+    ``session_id`` ends the sessions that came from that session at the
+    provider and ``subject`` those of that user there. ``users`` are your own
+    users, or their subject identifiers: all their sessions end, however they
+    signed in. Only sessions signed in up to ``issued_at``, the provider's
+    time, end; without it, the time is now. See
+    :meth:`session_armor.SessionGuard.end_provider_sessions`.
+    """
+
+    return _instance(middleware).end_provider_sessions(
+        issuer,
+        subject=subject,
+        session_id=session_id,
+        users=users,
+        issued_at=issued_at,
+        signal_id=signal_id,
+        signal_type=signal_type,
+        now=now,
+    )
+
+
+def require_provider_registry(*, middleware: _Middleware = SessionSecurityMiddleware) -> None:
+    """Raise ``SessionConfigurationError`` unless :func:`end_provider_sessions`
+    can work: it needs a registry that can find sessions by provider."""
+
+    _instance(middleware).require_provider_registry()
+
+
+def provider_signal_seen(
+    issuer: str,
+    signal_id: str,
+    *,
+    remember_until: float | None = None,
+    now: float | None = None,
+    middleware: _Middleware = SessionSecurityMiddleware,
+) -> bool:
+    """Whether a provider's signal was remembered before, for a token that may
+    be used once. With ``remember_until`` it is remembered from now on."""
+
+    return _instance(middleware).provider_signal_seen(
+        issuer, signal_id, remember_until=remember_until, now=now
+    )
+
+
+def using(middleware: _Middleware) -> ProviderSessions:
+    """What a receiver of ``session_armor.identity_provider`` takes as
+    ``sessions`` when ``MIDDLEWARE`` lists a subclass::
+
+        BackChannelLogout(sessions.using(MySessionSecurity), issuer=...)
+    """
+
+    return _instance(middleware)
 
 
 def impersonate(
