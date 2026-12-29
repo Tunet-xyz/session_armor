@@ -102,6 +102,10 @@ class SessionRegistry(Protocol):
     Every method is called on the request path, so each should be one indexed
     read or write. A method that raises fails the request closed.
 
+    Each call must see what others have stored and removed before it, not a
+    copy that is behind: neither a replica, nor the snapshot of a transaction
+    that began earlier. Ending all of a subject's sessions relies on it.
+
     The session limit counts what ``records()`` returns. A store that writes
     inside a transaction other requests cannot see into (a database with
     ``ATOMIC_REQUESTS``) shows each of several simultaneous sign-ins only its
@@ -255,7 +259,9 @@ class SessionLedger:
             now - self._idle_timeout - self._touch_interval - self._clock_skew,
         )
 
-    def _records(self, subject: str) -> list[SessionRecord]:
+    def records(self, subject: str) -> list[SessionRecord]:
+        """What the registry holds for the subject, records of dead sessions included."""
+
         records = list(self.registry.records(subject))
         if not all(
             isinstance(record, SessionRecord) and record.subject == subject for record in records
@@ -267,7 +273,7 @@ class SessionLedger:
         """The subject's usable sessions, most recently seen first. Removes dead records."""
 
         live = []
-        for record in self._records(subject):
+        for record in self.records(subject):
             if self._expired(record, now):
                 self.registry.remove(subject, record.session_identifier)
             else:
@@ -422,11 +428,13 @@ class SessionLedger:
         self.registry.add(record)
 
     def migrate(self, subject: str, old_identifier: str, new_identifier: str) -> bool:
-        """Move a record to a new identifier, as after a state-key rotation.
+        """Move a record to a new identifier, for a session that gets a new nonce.
 
-        Returns whether a record was moved. The old record is removed before
-        the new one is added: a failure in between ends the session, and never
-        leaves the old record to bring an ended session back.
+        Returns whether a record was moved. The new record is stored first and
+        counts only if the old one was still there to remove. Whoever ends the
+        subject's sessions at the same moment then either removes the old one
+        first, and nothing is moved, or finds the new one (see
+        :meth:`end_all`).
         """
 
         record = self.registry.get(subject, old_identifier)
@@ -438,19 +446,14 @@ class SessionLedger:
             or record.session_identifier != old_identifier
         ):
             raise TypeError("The session registry returned an invalid record.")
-        if not self.registry.remove(subject, old_identifier):
-            return False
-        self.registry.add(
-            SessionRecord(
-                subject=subject,
-                session_identifier=new_identifier,
-                established_at=record.established_at,
-                last_seen_at=record.last_seen_at,
-                ip_hash=record.ip_hash,
-                client_label=record.client_label,
-            )
-        )
-        return True
+        self.registry.add(replace(record, session_identifier=new_identifier))
+        moved = False
+        try:
+            moved = self.registry.remove(subject, old_identifier)
+        finally:
+            if not moved:
+                self.registry.remove(subject, new_identifier)
+        return moved
 
     def check(self, subject: str, session_identifier: str, now: float) -> bool:
         """Whether the session is still registered. Refreshes ``last_seen_at`` when stale."""
@@ -480,23 +483,37 @@ class SessionLedger:
     ) -> int:
         """End every session of the subject except ``keep``. Returns how many ended.
 
-        A registry may return a subject's records a part at a time, so this
-        asks again until none but ``keep`` is left. ``ended`` receives each
-        identifier as it is removed, for a caller that must account for the
-        sessions already ended if the registry fails part of the way.
+        A registry may return a subject's records a part at a time, and a
+        session that is given a new identifier at this moment has its new
+        record before its old one goes. So this asks again until none but
+        ``keep`` is left. ``ended`` receives each identifier as it is removed,
+        for a caller that must account for the sessions already ended if the
+        registry fails part of the way.
         """
 
         count = 0
+        stuck: list[str] | None = None
         for _ in range(_MAX_END_ALL_PASSES):
+            found = [
+                record.session_identifier
+                for record in self.records(subject)
+                if record.session_identifier != keep
+            ]
             removed = 0
-            for record in self._records(subject):
-                if record.session_identifier != keep and self.registry.remove(
-                    subject, record.session_identifier
-                ):
+            for identifier in found:
+                if self.registry.remove(subject, identifier):
                     removed += 1
                     if ended is not None:
-                        ended.append(record.session_identifier)
+                        ended.append(identifier)
             count += removed
-            if not removed:
+            if not found:
                 break
+            if not removed and found == stuck:
+                logger.warning(
+                    "SessionArmor: the session registry goes on showing records it no longer "
+                    "has. It reads a copy that is behind (a replica, or REPEATABLE READ "
+                    "inside a transaction), so a session of this subject may have been missed."
+                )
+                break
+            stuck = None if removed else found
         return count

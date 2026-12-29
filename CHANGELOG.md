@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Python 3.14 is supported, the free-threaded build included: the test suite
+  runs on both.
 - `SESSION_ARMOR_CLEAR_SITE_DATA` (`clear_site_data=` on the Starlette and
   Flask adapters): a `Clear-Site-Data` header, such as `"cache", "storage"`,
   on the response that signs a user out and on the response that ends a
@@ -147,8 +149,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   re-authentication through allauth's views when it happens. A code sent by
   e-mail or SMS is recorded as `code`, never as `otp`. See "With
   django-allauth" in `docs/step-up.md`. Methods are read only from a django-allauth
-  release that ties its authentication records to a user; with an older one
-  the bridge reads none and logs a warning.
+  release that ties its authentication records to a user (65.21 or later,
+  which needs Python 3.11); with an older one the bridge reads none and logs a
+  warning.
 - `SESSION_ARMOR_CLIENT_IP_HEADER` (`client_ip_header` on `SessionArmorConfig`)
   names a header in which a CDN writes the one client address, such as
   `CF-Connecting-IP`, as an alternative to counting `X-Forwarded-For` hops.
@@ -191,6 +194,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `authentication=` on `session_armor.testing.trusted_assurance()` and
   `authentication_methods=` on `established_session()` and the Django
   `force_login()` helper.
+- The audit-log verifier reads JSON logs: `verify_audit_log`,
+  `parse_audit_line` and `python -m session_armor.verify_audit` find an event
+  in the text of a JSON record, as JSON log formatters, container logs and
+  exports of logging services write it, and one that stands on its own as bare
+  JSON. Until now every line of such a log was skipped as some other line.
 - MCP reference recipe `step_up_by_method`, workflow `step_up_by_method` and
   the `authenticationMethods` entry of the public API resource.
 - Session records. With a session registry (`SESSION_ARMOR_REGISTRY`, or
@@ -201,12 +209,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `end_all_sessions()` and `sign_out()`); the ended session's next request is
   refused with the new reason `session_ended`, on any session backend. A
   record holds no cookie, session key, nonce or raw address. Turning the
-  registry on signs every user out once; rotating the state key does not. A
-  registry requires sessions to be bound at login (`require_establish`).
+  registry on signs every user out once; rotating the state key does not, and
+  leaves records and session identifiers as they are, provided that the
+  retired key stays among the fallbacks for one absolute timeout. Ending a
+  user's sessions reaches every one there is, whatever their requests do at
+  the same moment, on a store that shows each call what others have stored and
+  removed before it. A registry requires sessions to be bound at login
+  (`require_establish`).
 - `session_armor.adapters.django.registry`: an optional app with a database
   registry (`DatabaseSessionRegistry`, table `session_armor_session`), a
   read-only admin in which deleting a record ends the session, and the
-  `prune_session_records` management command. `SessionRegistry` is the
+  `prune_session_records` management command. It reads from the database it
+  writes to, whatever the router says about reads. `SessionRegistry` is the
   five-method protocol for your own store; `InMemorySessionRegistry` is for
   tests and single-process applications.
 - A limit on concurrent sessions: `SESSION_ARMOR_MAX_SESSIONS` with
@@ -224,8 +238,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SessionSecurityMiddleware.forget_on_logout`, a receiver for
   `user_logged_out`; `sign_out_session()` for FastAPI and Starlette and
   `FlaskSessionArmor.sign_out()`.
-- System checks `session_armor.W018` for an in-memory registry in a deployment
-  and `session_armor.E006` for the database registry without its app.
+- System checks `session_armor.W018` for an in-memory registry in a deployment,
+  `session_armor.W026` for a database registry on MySQL or MariaDB with
+  `REPEATABLE READ`, and `session_armor.E006` for the database registry without
+  its app.
   `session_armor.W014` (cookie-held sessions cannot be recalled) is not
   raised when a registry is configured and `forget_on_logout` is connected.
 - MCP reference recipes `list_and_end_sessions`,
@@ -243,10 +259,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it verified the last value, while another reader of the same line can keep
   the first. Such a line, and an audit line whose event is cut short or is
   not JSON, is now reported as altered (`invalid`) instead of verified or
-  ignored. `parse_audit_line()` returns `None` for them.
-  A line of another logger that only mentions `AUDIT {` is ignored, as it
-  always was: an audit event is known by the marker, as a word of its own,
-  and the opening of a JSON object with a field name.
+  ignored. `parse_audit_line()` returns `None` for them. A line of another
+  logger that only mentions `AUDIT {` is still ignored.
+- The audit-log verifier knew an event by the word `AUDIT` before it, which
+  the seal does not cover: the last event of a log could be altered and its
+  marker changed (`xAUDIT {...}`), and the line was ignored as another
+  logger's. An event is now judged whenever it names the three seal fields,
+  whatever stands before or after it, and two different events in one line are
+  reported as altered.
+- The audit-log verifier needed time that grew with the square of a line's
+  length for a line that repeats `AUDIT {`: 49 seconds for one megabyte, now 20
+  milliseconds.
+- `verify_audit_log()` raises `TypeError` for lines that are not text. A log
+  opened in binary mode had every line skipped, and a report without findings.
 - The session limit is applied again once a new session's record is stored.
   Two sign-ins at the same moment could each see room and leave the user
   over `SESSION_ARMOR_MAX_SESSIONS` until the next sign-in; now the stalest

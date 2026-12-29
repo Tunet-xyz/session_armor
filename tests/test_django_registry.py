@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -636,6 +637,44 @@ def test_prune_refuses_to_run_without_the_database_registry() -> None:
             call_command("prune_session_records")
 
 
+class ReplicaRouter:
+    """Reads go to a replica that lags, as many projects configure it."""
+
+    def db_for_read(self, model, **hints):
+        raise AssertionError("session records were read from a replica")
+
+    def db_for_write(self, model, **hints):
+        return "default"
+
+    def allow_relation(self, *args, **hints):
+        return True
+
+
+@pytest.mark.django_db
+def test_records_are_read_from_the_database_they_are_written_to() -> None:
+    store = DatabaseSessionRegistry()
+    name = "a" * 64
+
+    with override_settings(DATABASE_ROUTERS=[ReplicaRouter()]):
+        store.add(record(name))
+        assert store.get("alice", name) is not None
+        store.touch("alice", name, NOW + 5)
+        assert [entry.last_seen_at for entry in store.records("alice")] == [NOW + 5]
+        # A replica that lags would show an ended session as live.
+        assert store.remove("alice", name) is True
+        assert store.get("alice", name) is None
+        assert store.prune(established_before=NOW, last_seen_before=NOW) == 0
+
+
+@pytest.mark.django_db
+def test_an_alias_given_to_the_store_is_used_as_it_is() -> None:
+    store = DatabaseSessionRegistry(using="default")
+
+    with override_settings(DATABASE_ROUTERS=[ReplicaRouter()]):
+        store.add(record("a" * 64))
+        assert len(store.records("alice")) == 1
+
+
 @pytest.mark.django_db
 def test_the_admin_is_read_only_and_can_delete() -> None:
     from django.conf import settings
@@ -649,7 +688,7 @@ def test_the_admin_is_read_only_and_can_delete() -> None:
         DatabaseSessionRegistry().add(record("a" * 64, client_label="Laptop"))
         entry = SessionEntry.objects.get()
         # The admin app found the module by itself.
-        model_admin = admin.site.get_model_admin(SessionEntry)
+        model_admin = admin.site._registry[SessionEntry]
         request = RequestFactory().get("/")
 
         assert isinstance(model_admin, SessionEntryAdmin)
@@ -658,6 +697,14 @@ def test_the_admin_is_read_only_and_can_delete() -> None:
         assert model_admin.short_identifier(entry) == "a" * 16
         assert model_admin.established(entry).timestamp() == NOW
         assert model_admin.last_seen(entry).timestamp() == NOW
+        # A link's date is when the impersonation ends, not when anyone was seen.
+        link = SessionEntry(
+            subject="session-armor:impersonated:" + "0" * 64,
+            session_identifier="b" * 64,
+            established_at=NOW,
+            last_seen_at=NOW + 900,
+        )
+        assert model_admin.last_seen(link) is None
 
 
 @pytest.mark.django_db
@@ -671,7 +718,7 @@ def test_deleting_records_in_the_admin_is_audited(caplog) -> None:
         store = DatabaseSessionRegistry()
         for name in ("a", "b", "c"):
             store.add(record(name * 64))
-        model_admin = admin.site.get_model_admin(SessionEntry)
+        model_admin = admin.site._registry[SessionEntry]
         request = RequestFactory().post("/")
 
         with caplog.at_level(logging.INFO, logger="security.audit"):
@@ -707,8 +754,10 @@ def test_rotating_the_state_key_keeps_sessions_and_their_records() -> None:
         request, response = visit(alice, session, now=NOW + 120)
         assert response.status_code == 200 and request.session_assurance.trusted
         (after,) = store.records("alice")
+        # The session keeps the name it was given.
         assert after.session_identifier == request.session_assurance.session_identifier
-        assert after.session_identifier != before.session_identifier
+        assert after.session_identifier == before.session_identifier
+        assert sessions.current_session_identifier(request) == before.session_identifier
         assert after.established_at == before.established_at
         # Still one session against the limit, and it can still be ended.
         assert visit(alice, session, now=NOW + 121)[1].status_code == 200
@@ -858,6 +907,67 @@ def test_the_database_registry_needs_its_app() -> None:
 
     assert "session_armor.E006" in ids(False)
     assert "session_armor.E006" not in ids(True)
+
+
+@pytest.mark.parametrize(
+    ("vendor", "options", "reported"),
+    [
+        ("mysql", {}, False),
+        ("mysql", {"isolation_level": "read committed"}, False),
+        ("mysql", {"isolation_level": "serializable"}, False),
+        ("mysql", {"isolation_level": "Repeatable Read"}, True),
+        # The server's own default, which is REPEATABLE READ.
+        ("mysql", {"isolation_level": None}, True),
+        ("postgresql", {"isolation_level": 3}, False),
+        ("sqlite", {}, False),
+    ],
+)
+def test_the_deploy_check_warns_about_transactions_that_read_an_old_snapshot(
+    vendor: str, options: dict, reported: bool
+) -> None:
+    def ids(alias: str, registry: object) -> set[str]:
+        connection = SimpleNamespace(vendor=vendor, settings_dict={"OPTIONS": options})
+        with (
+            override_settings(
+                SESSION_ARMOR_STATE_KEY=KEY, MIDDLEWARE=MIDDLEWARE, SESSION_ARMOR_REGISTRY=registry
+            ),
+            patch("django.db.connections", {alias: connection}),
+        ):
+            return {message.id for message in checks.check_deployment()}
+
+    assert ("session_armor.W026" in ids("default", DB_REGISTRY)) is reported
+    own = DatabaseSessionRegistry(using="sessions")
+    assert ("session_armor.W026" in ids("sessions", own)) is reported
+    # A database that is not there is for Django to report.
+    assert "session_armor.W026" not in ids("elsewhere", own)
+    assert "session_armor.W026" not in ids("default", InMemorySessionRegistry())
+
+
+def test_a_claim_that_follows_the_credential_ends_a_sign_in_that_was_under_way(registry) -> None:
+    """The recipe of docs/sessions.md, "When a password or a second factor changes"."""
+
+    class FollowsThePasskey(SessionSecurityMiddleware):
+        def get_critical_claims(self, user):
+            return [*super().get_critical_claims(user), user.passkey_changed_at]
+
+    def account(passkey_changed_at: str) -> FakeUser:
+        user = FakeUser()
+        user.passkey_changed_at = passkey_changed_at
+        return user
+
+    middleware = FollowsThePasskey(ok)
+    kept, late = request_for(account("1")), request_for(account("1"))
+    middleware.establish(kept)
+
+    middleware.rebaseline_claims(kept, account("2"))
+    assert middleware.credential_changed(kept, account("2"), credential="passkey") == 0
+    # This sign-in loaded the account, and checked its old passkey, before the change.
+    middleware.establish(late)
+
+    refused, served = (request_for(account("2"), session=r.session) for r in (late, kept))
+    assert middleware(refused).status_code == 302
+    assert middleware(served).status_code == 200 and served.session_assurance.trusted
+    assert len(registry.records("alice")) == 1
 
 
 def test_a_registry_whose_module_fails_to_load_is_a_configuration_error() -> None:

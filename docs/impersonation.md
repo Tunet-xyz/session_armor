@@ -213,18 +213,20 @@ user:
   `end_impersonations=False` to leave them, for example when support is
   walking the user through the change. Only impersonations that are still
   running are counted, and no event is written when nothing ended. One case
-  is counted that should not be: an impersonated session whose own record was
-  ended separately (`end_session(actor, ...)`, the actor's password change)
-  and that made no request since is still counted until its time is up,
-  because its link is removed by its next request.
+  is counted that should not be: an impersonated session that is already over
+  for another reason (its own record was ended with `end_session(actor, ...)`
+  or the actor's password change, or it was idle for too long) and that made
+  no request since is still counted until its time is up, because its link is
+  removed by its next request.
 - `end_other_sessions()` and `credential_changed()` called from an impersonated
   request act on the user: they end all of the user's own sessions and every
   other impersonation of the user, and keep the impersonated session that
   made the call. Close such views to impersonators with
   `allow_impersonation=False` unless that is what support should be able to do.
-  The `session.ended` event then names who asked as `actor`: Django takes it
-  from the request, and the engine's calls take `actor=` (pass
-  `assurance.impersonator`).
+  The `session.ended` event then names who asked as `actor`. Django takes it
+  from the request, also on an exempt path. The engine's calls, and Django's
+  `end_all_sessions()`, take `actor=` and write what they are given: pass
+  `assurance.impersonator`.
 - For this the session keeps a second record, a link, under a subject derived
   with the state key from the user's, with an identifier of its own. It is no
   session of the user: it is not listed and not counted. A custom registry
@@ -233,17 +235,15 @@ user:
   hexadecimal characters and whose client label is
   `link of an impersonated session`; deleting that row ends the
   impersonation, and is audited as `session.ended` with `impersonations: 1`
-  and no `uid`, because the row does not name the user. Its "established"
-  time is not when the impersonation began: it is set so that the registry
-  drops the row when the impersonation's time is up.
+  and no `uid`, because the row does not name the user. The admin shows no
+  "last seen" for it: the row holds the time the impersonation ends in that
+  place, and is dropped after it.
 - No user may have a subject that begins with `session-armor:impersonated:`.
   An identity with one is refused, so a user's own subject can never be the
   one another user's links are kept under.
-- After a state-key rotation the link is renamed at the session's first
-  request, as its record is. Two requests of one impersonated session that
-  both arrive first can end the impersonation: the rename counts only if the
-  old link was still there to remove, so that ending the user's sessions can
-  never fall between the two steps. The actor starts it again.
+- A state-key rotation changes neither the record nor the link. Both are found
+  through the key that was current when the impersonation started, for as long
+  as it is among the fallbacks.
 - The record moves to a new identifier when the impersonation starts and again
   when it ends, so a copy of the state that was replaced stops working. That
   matters with sessions held in a signed cookie, where an old cookie would

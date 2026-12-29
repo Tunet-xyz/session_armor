@@ -62,7 +62,10 @@ class SessionEntryAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
         return datetime.fromtimestamp(entry.established_at, tz=timezone.utc)
 
     @admin.display(description="last seen", ordering="last_seen_at")
-    def last_seen(self, entry: SessionEntry) -> datetime:
+    def last_seen(self, entry: SessionEntry) -> datetime | None:
+        if reserved_subject(entry.subject):
+            # The link of an impersonated session keeps the time it ends here.
+            return None
         return datetime.fromtimestamp(entry.last_seen_at, tz=timezone.utc)
 
     @admin.display(description="session")

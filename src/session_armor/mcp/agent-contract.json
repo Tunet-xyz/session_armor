@@ -61,12 +61,12 @@
           "cannotUse": ["private source code", "production sessions", "raw personal data", "unapproved security policy changes"]
         },
         "djangoApp": "session_armor.adapters.django (optional; registers the system checks)",
-        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.E007", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019", "session_armor.W020", "session_armor.W021", "session_armor.W022", "session_armor.W023", "session_armor.W024", "session_armor.W025"],
+        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.E007", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019", "session_armor.W020", "session_armor.W021", "session_armor.W022", "session_armor.W023", "session_armor.W024", "session_armor.W025", "session_armor.W026"],
         "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "impersonation_expired", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "session_ended", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"],
         "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"],
         "viewDecorators": ["session_armor.adapters.django.require_trusted_session"],
         "stepUpReasons": ["authentication_method_required", "binding_factor_required", "claims_binding_required", "impersonation_not_allowed", "recent_authentication_required", "recent_login_required", "trusted_session_required"],
-        "commands": ["python -m session_armor.verify_audit FILE... (exit 0 verified, 1 findings, 2 not checked)"],
+        "commands": ["python -m session_armor.verify_audit FILE... (plain-text or JSON logs; exit 0 verified, 1 findings, 2 not checked)"],
         "frameworkAdapters": {
           "django": "session_armor.adapters.django (SessionSecurityMiddleware, AuditMiddleware, GateMiddleware, require_trusted_session)",
           "fastapi": "session_armor.adapters.starlette (SessionArmorMiddleware, establish_session, require_trusted_session, client_context); evidence at request.state.session_assurance",
@@ -80,7 +80,9 @@
           "engine": "SessionGuard(config, registry=...): sessions(subject), end_session(subject, id), end_other_sessions(subject, keep), end_all_sessions(subject), credential_changed(subject, keep=None, credential='password') after a password or second factor changed, sign_out(session, identity) -> False when the record could not be removed, session_identifier(session, identity); requires require_establish=True",
           "django": "SESSION_ARMOR_REGISTRY with SESSION_ARMOR_REQUIRE_ESTABLISH = True; session_armor.adapters.django.sessions (session_records, current_session_identifier, end_session, end_other_sessions, end_all_sessions, credential_changed(request, user=None, credential='password', keep_current=True)); SessionSecurityMiddleware.forget_on_logout; the django-allauth bridge's connect() calls credential_changed for a changed, set or reset password, and for second factors with end_other_sessions_on",
           "djangoDatabaseRegistry": "app session_armor.adapters.django.registry (table session_armor_session, admin, manage.py prune_session_records); class session_armor.adapters.django.registry.store.DatabaseSessionRegistry",
-          "ownStore": "implement session_armor.SessionRegistry: add, get, touch, remove, records",
+          "signInUnderWay": "a sign-in that checked the old credential can finish just after credential_changed(). Django's session hash ends it for a password; for other credentials and other frameworks put a value that changes with the credential, such as the time it last changed, among the critical claims (get_critical_claims(), SessionIdentity(claims=...)), and give the session that made the change the new value first (rebaseline_claims(request, updated_user), or establish() outside Django). The late session then ends with claim_drift",
+          "identifier": "a session keeps its identifier and its record for as long as it lives, also when the state key is rotated, provided that the retired key stays among the fallbacks for one absolute timeout; only the start and the end of an impersonation give it a new one",
+          "ownStore": "implement session_armor.SessionRegistry: add, get, touch, remove, records. touch never creates a record, remove answers whether this call removed one, and each call sees what others stored and removed before it: read from the store that is written to, never from a replica or from the snapshot of a transaction that began earlier",
           "auditEvent": "session.ended with reason ended_on_request, session_limit or credential_changed (then with credential, the name the application gave), uid, sid (first 16 characters of the session identifier) and count"
         },
         "authenticationMethods": {
@@ -310,7 +312,7 @@
           "behind_a_cdn": {
             "summary": "Settings for a CDN that writes the client address in one header of its own, so IP binding sees the client and not the CDN. Read only from the CDN's networks.",
             "requires": "SessionArmor[django] (the engine takes client_ip_header and trusted_proxy_cidrs)",
-            "code": "# settings.py\n# The header your CDN documents for the client address. X-Forwarded-For and\n# Forwarded are refused here: they hold a chain and are read by depth.\nSESSION_ARMOR_CLIENT_IP_HEADER = \"CF-Connecting-IP\"\n# The networks the CDN connects from, from the provider's published list. The\n# header is read only from these. The values below are placeholders.\nSESSION_ARMOR_TRUSTED_PROXY_CIDRS = (\"198.51.100.0/24\", \"2001:db8:cd::/48\")\n# The header replaces the chain: setting both is session_armor.E001.\nSESSION_ARMOR_TRUSTED_PROXY_DEPTH = 0\n\n# From a listed network the header must hold exactly one address. A list, a\n# repeated header, a port or a missing header is refused; the CDN's own address\n# is never used instead. From any other address a request with the header is\n# refused and one without it is a direct client.\n#\n# Before turning this on, the user must confirm four things about the path:\n#   1. only their own CDN configuration can reach the application (the CDN's\n#      ranges are shared by all of its customers);\n#   2. the CDN replaces the header and never passes a client's value on;\n#   3. the server drops header names with underscores (CF_Connecting_IP);\n#   4. no server option rewrites the connecting address from X-Forwarded-For\n#      (uvicorn --proxy-headers, for example): the check reads that address.\n#\n# Point 1 can be checked by the application too. Have the CDN add a secret\n# header to the requests it sends to the origin; a request from the CDN's\n# networks without one of the secrets then has no client address. Read the\n# values from a secret manager, never from the repository; several are\n# accepted so that one can be replaced without a gap.\n#   SESSION_ARMOR_PROXY_SECRET_HEADER = \"X-Origin-Auth\"\n#   SESSION_ARMOR_PROXY_SECRETS = (os.environ[\"ORIGIN_AUTH_SECRET\"],)\n# Without it, check --deploy warns with session_armor.W020 when a listed\n# network is public.\n"
+            "code": "# settings.py\n# The header your CDN documents for the client address. X-Forwarded-For and\n# Forwarded are refused here: they hold a chain and are read by depth.\nSESSION_ARMOR_CLIENT_IP_HEADER = \"CF-Connecting-IP\"\n# The networks the CDN connects from, from the provider's published list. The\n# header is read only from these. The values below are placeholders.\nSESSION_ARMOR_TRUSTED_PROXY_CIDRS = (\"198.51.100.0/24\", \"2001:db8:cd::/48\")\n# The header replaces the chain: setting both is session_armor.E001.\nSESSION_ARMOR_TRUSTED_PROXY_DEPTH = 0\n\n# From a listed network the header must hold exactly one address. A list, a\n# repeated header, a port or a missing header is refused; the CDN's own address\n# is never used instead. From any other address a request with the header is\n# refused and one without it is a direct client.\n#\n# Before turning this on, the user must confirm four things about the path:\n#   1. only their own CDN configuration can reach the application (the CDN's\n#      ranges are shared by all of its customers);\n#   2. the CDN replaces the header and never passes a client's value on;\n#   3. the server drops header names with underscores (CF_Connecting_IP);\n#   4. no server option rewrites the connecting address from X-Forwarded-For\n#      (uvicorn --proxy-headers, for example): the check reads that address.\n#\n# Point 1 can be checked by the application too. Have the CDN add a secret\n# header to the requests it sends to the origin; a request from the CDN's\n# networks without one of the secrets then has no client address. Read the\n# values from a secret manager, never from the repository; several are\n# accepted so that one can be replaced without a gap.\n#   SESSION_ARMOR_PROXY_SECRET_HEADER = \"X-Origin-Secret\"\n#   SESSION_ARMOR_PROXY_SECRETS = (os.environ[\"ORIGIN_SECRET\"],)\n# Without it, check --deploy warns with session_armor.W020 when a listed\n# network is public.\n"
           },
           "sealed_audit_log": {
             "summary": "Seal audit events with an HMAC and a per-process sequence number, then verify a log for altered, forged, replayed and missing events.",
@@ -516,12 +518,12 @@
             "default": null,
             "type": "list of keys, or None",
             "effect": "Retired keys that still verify existing state and never sign. None follows SECRET_KEY_FALLBACKS while the state key follows SECRET_KEY.",
-            "guidance": "When rotating, move the old key here for one absolute timeout, then remove it."
+            "guidance": "When rotating, move the old key here for one absolute timeout, then remove it. With a session registry, removing it sooner ends the sessions established under it."
           },
           "SESSION_ARMOR_AUDIT_SIGNING_KEY": {
             "default": null,
             "type": "string or bytes, at least 32 bytes, or None",
-            "effect": "When set, every audit event carries chain, seq and mac, so altered, forged, replayed and missing events are detectable with verify_audit_log().",
+            "effect": "When set, every audit event carries chain, seq and mac, so altered, forged, replayed and missing events are detectable with verify_audit_log(), in plain-text and in JSON logs.",
             "guidance": "Use a key the log's writers and readers cannot both reach: sign in the application, verify in the log pipeline. Recipe sealed_audit_log."
           },
           "SESSION_ARMOR_REGISTRY": {
@@ -745,8 +747,13 @@
           },
           "session_armor.W025": {
             "level": "warning (deploy)",
-            "meaning": "SESSION_ARMOR_PROXY_SECRET_HEADER has a name Django's error reports do not hide: the debug page and error emails show request headers and replace only values whose header names hold API, AUTH, TOKEN, KEY, SECRET, PASS or SIGNATURE.",
+            "meaning": "SESSION_ARMOR_PROXY_SECRET_HEADER has a name Django's error reports do not hide: the debug page and error emails show request headers and replace only values whose header names hold API, TOKEN, KEY, SECRET, PASS or SIGNATURE (AUTH too, from Django 5.2 on).",
             "fix": "Use a header name that holds one of those words, such as X-Origin-Secret, or a DEFAULT_EXCEPTION_REPORTER_FILTER that hides the header; check the error tracker and access logs too."
+          },
+          "session_armor.W026": {
+            "level": "warning (deploy)",
+            "meaning": "The database registry's MySQL or MariaDB uses REPEATABLE READ (isolation_level \"repeatable read\", or None with the server's default): inside a transaction, ending all of a user's sessions can miss one that began or was replaced since the transaction started.",
+            "fix": "Leave isolation_level out of that database's OPTIONS, or set it to \"read committed\", Django's default."
           },
           "session_armor.W019": {
             "level": "warning (deploy)",

@@ -22,6 +22,7 @@ from session_armor import (
 from session_armor import impersonation as grants
 from session_armor.adapters.django import SessionSecurityMiddleware, checks, sessions
 from session_armor.adapters.django.decorators import require_trusted_session
+from session_armor.adapters.django.session import _session_book
 from session_armor.adapters.django.testing import force_login
 from session_armor.registry import InMemorySessionRegistry
 
@@ -958,8 +959,14 @@ def test_an_impersonation_is_never_configured_for_longer_than_a_day(lifetime: in
 # --- found in review: ending the user's sessions ends an impersonation of the user -------------
 
 
+def link_subject(target: str) -> str:
+    """The subject impersonations of ``target`` keep their links under."""
+
+    return _session_book().link_subject(target)
+
+
 def link_records(registry, user) -> int:
-    return len(registry.records(SessionSecurityMiddleware._link_subject(user.sub)))
+    return len(registry.records(link_subject(user.sub)))
 
 
 def test_the_link_has_an_identifier_of_its_own(registry) -> None:
@@ -967,7 +974,7 @@ def test_the_link_has_an_identifier_of_its_own(registry) -> None:
     impersonating()
 
     (record,) = registry.records("staff-7")
-    (link,) = registry.records(SessionSecurityMiddleware._link_subject("alice"))
+    (link,) = registry.records(link_subject("alice"))
     assert link.session_identifier != record.session_identifier
     assert link.client_label == "link of an impersonated session" and link.ip_hash is None
 
@@ -1083,14 +1090,14 @@ def test_a_block_that_fails_leaves_no_link(registry) -> None:
 
 def test_a_rotated_state_key_keeps_the_link_and_it_still_ends(registry) -> None:
     session = impersonating()
-    old = SessionSecurityMiddleware._link_subject("alice")
+    old = link_subject("alice")
 
     with override_settings(
         SESSION_ARMOR_STATE_KEY="n" * 32, SESSION_ARMOR_STATE_KEY_FALLBACKS=[KEY]
     ):
         assert visit(ALICE, session, now=NOW + 20)[1].status_code == 200
-        # Named with the current key now, and the retired one's is gone.
-        assert link_records(registry, ALICE) == 1 and list(registry.records(old)) == []
+        # It keeps the name the retired key gave it.
+        assert link_records(registry, ALICE) == 0 and len(registry.records(old)) == 1
         assert sessions.end_all_sessions(ALICE) == 0
         assert visit(ALICE, session, now=NOW + 30)[0].session_assurance.reason == "session_ended"
 
@@ -1108,7 +1115,7 @@ def test_a_link_stored_with_a_retired_key_is_ended_too(registry) -> None:
 def test_a_real_password_change_ends_a_support_session(site) -> None:
     http, staff, customer = started(site)
     registry = site_registry()
-    assert len(registry.records(SessionSecurityMiddleware._link_subject(str(customer.pk)))) == 1
+    assert len(registry.records(link_subject(str(customer.pk)))) == 1
 
     # The customer changes their password elsewhere, from no kept session.
     assert sessions.end_all_sessions(customer) == 0
@@ -1145,13 +1152,15 @@ def _ended(caplog) -> list[dict]:
 
 
 def test_an_impersonation_that_is_over_is_not_counted_as_ended(registry, caplog) -> None:
-    impersonating()
-    assert link_records(registry, ALICE) == 1
-    over = NOW + 10 + grants.DEFAULT_LIFETIME + 60 + 1
-
-    with at(over), caplog.at_level(logging.INFO, logger="security.audit"):
-        assert sessions.end_all_sessions(ALICE) == 0
-    assert _ended(caplog) == [] and link_records(registry, ALICE) == 0
+    over = NOW + 10 + grants.DEFAULT_LIFETIME
+    for now, running in ((over - 1, 1), (over, 0), (over + 30, 0)):
+        impersonating()
+        assert link_records(registry, ALICE) == 1
+        caplog.clear()
+        with at(now), caplog.at_level(logging.INFO, logger="security.audit"):
+            assert sessions.end_all_sessions(ALICE) == 0
+        assert [entry["impersonations"] for entry in _ended(caplog)] == [1] * running
+        assert link_records(registry, ALICE) == 0
 
 
 def test_a_session_that_finds_itself_ended_takes_its_link_with_it(registry, caplog) -> None:
@@ -1212,7 +1221,7 @@ def test_deleting_a_link_in_the_admin_is_audited_as_an_impersonation(registry, c
     from django.conf import settings
 
     impersonating()
-    (link,) = registry.records(SessionSecurityMiddleware._link_subject("alice"))
+    (link,) = registry.records(link_subject("alice"))
     assert link.subject.startswith("session-armor:impersonated:")
 
     installed = [*settings.INSTALLED_APPS, "django.contrib.messages", "django.contrib.admin"]
@@ -1230,11 +1239,122 @@ def test_deleting_a_link_in_the_admin_is_audited_as_an_impersonation(registry, c
 
 def test_no_user_can_have_a_subject_kept_for_links(registry) -> None:
     impersonating()
-    squatter = FakeUser(SessionSecurityMiddleware._link_subject("alice"))
+    squatter = FakeUser(link_subject("alice"))
 
     with pytest.raises(ValueError, match="reserved"):
         sessions.end_all_sessions(squatter)
     assert link_records(registry, ALICE) == 1
+
+
+def test_such_a_user_gets_no_session_and_cannot_be_impersonated(registry, caplog) -> None:
+    squatter = FakeUser(link_subject("alice"))
+    session = FakeSession()
+
+    with pytest.raises(ValueError, match="reserved"):
+        SessionSecurityMiddleware(ok).establish(request_for(squatter, session))
+    assert session == {}
+
+    staff = sign_in(STAFF)
+    request, _ = visit(STAFF, staff, now=NOW + 10)
+    with pytest.raises(ValueError, match="reserved"):
+        with at(NOW + 10), sessions.impersonate(request, squatter, reason="x"):
+            raise AssertionError("the block must not run")
+    assert visit(STAFF, staff, now=NOW + 11)[1].status_code == 200
+
+    # A session bound on first use is no way in either.
+    with override_settings(SESSION_ARMOR_REQUIRE_ESTABLISH=False, SESSION_ARMOR_REGISTRY=None):
+        request, response = visit(squatter, FakeSession(), now=NOW + 10)
+    assert response.status_code == 302 and not request.session_assurance.trusted
+    assert list(registry.records(squatter.sub)) == []
+
+
+def test_a_session_from_before_that_rule_is_refused(caplog) -> None:
+    # The state verifies: it is the subject that is not accepted.
+    from session_armor.adapters.django import session as adapter
+
+    squatter = FakeUser(link_subject_without_a_registry("alice"))
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(adapter, "refuse_reserved", lambda subject: subject)
+        session = sign_in(squatter)
+        assert visit(squatter, session, now=NOW + 1)[1].status_code == 200
+
+    request, response = visit(squatter, session, now=NOW + 2)
+    assert response.status_code == 302
+    assert request.session_assurance.reason == "session_evaluation_error"
+
+
+def link_subject_without_a_registry(target: str) -> str:
+    with override_settings(SESSION_ARMOR_REGISTRY=InMemorySessionRegistry()):
+        return link_subject(target)
+
+
+def test_on_an_exempt_path_the_event_still_names_who_asked(registry, caplog) -> None:
+    sign_in(ALICE, ip="10.0.0.1", agent="Laptop/1.0")
+    session = impersonating()
+    request = request_for(ALICE, session)
+    request.path = request.path_info = "/open/"
+
+    with at(NOW + 20), caplog.at_level(logging.INFO, logger="security.audit"):
+        _Exempting(lambda inner: ok(sessions.end_other_sessions(inner)))(request)
+    (ended,) = _ended(caplog)
+    assert (ended["uid"], ended["actor"], ended["count"]) == ("alice", "staff-7", 1)
+
+
+@pytest.mark.parametrize("actor", ["", 7, b"staff-7", ["staff-7"]])
+def test_an_actor_that_names_nobody_ends_nothing(registry, caplog, actor) -> None:
+    session = sign_in(ALICE)
+
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        with pytest.raises(ValueError, match="actor"):
+            sessions.end_all_sessions(ALICE, actor=actor)
+
+    assert _ended(caplog) == []
+    assert visit(ALICE, session, now=NOW + 1)[1].status_code == 200
+
+
+@pytest.mark.parametrize("how", ["end_impersonation", "sign out", "a block that fails"])
+def test_every_event_names_the_session_alike_after_a_key_rotation(registry, caplog, how) -> None:
+    with caplog.at_level(logging.INFO, logger="security.audit"):
+        session = impersonating()
+    (started,) = [e for e in audit(caplog) if e["event"] == "session.impersonation_started"]
+    caplog.clear()
+
+    with (
+        override_settings(
+            SESSION_ARMOR_STATE_KEY="n" * 32, SESSION_ARMOR_STATE_KEY_FALLBACKS=[KEY]
+        ),
+        caplog.at_level(logging.INFO, logger="security.audit"),
+    ):
+        request, _ = visit(ALICE, session, now=NOW + 20)
+        assert request.session_assurance.session_identifier.startswith(started["sid"])
+        assert sessions.current_session_identifier(request).startswith(started["sid"])
+        if how == "end_impersonation":
+            with at(NOW + 30), sessions.end_impersonation(request, STAFF):
+                request.user = STAFF
+        elif how == "sign out":
+
+            def view(inner):
+                inner.session.flush()
+                return ok(inner)
+
+            with at(NOW + 30):
+                SessionSecurityMiddleware(view)(request_for(ALICE, session))
+        else:
+            with pytest.raises(RuntimeError), at(NOW + 30):
+                with sessions.end_impersonation(request, STAFF):
+                    raise RuntimeError("the login failed")
+
+    (over,) = [e for e in audit(caplog) if e["event"].startswith("session.impersonation_")]
+    assert over["event"] == (
+        "session.impersonation_failed"
+        if how == "a block that fails"
+        else "session.impersonation_ended"
+    )
+    assert over["sid"] == started["sid"]
+    assert link_records(registry, ALICE) == 0
+    with override_settings(SESSION_ARMOR_STATE_KEY=KEY):
+        assert link_records(registry, ALICE) == 0
+    assert len(registry.records("staff-7")) == (1 if how == "end_impersonation" else 0)
 
 
 def _request_line(caplog) -> dict:

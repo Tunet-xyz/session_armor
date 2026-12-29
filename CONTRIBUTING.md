@@ -25,3 +25,21 @@ ask an automated agent to approve or merge its own work.
 
 See [VERSIONING.md](VERSIONING.md) for the common versioning and release policy
 and the README's development instructions for this package's local checks.
+
+## Testing the session registry on a database server
+
+The tests use SQLite, which has one writer at a time.
+`tests/test_registry_database.py` runs requests at the same moment on
+connections of their own, and is skipped there. Run it when you change
+`registry.py`, `_records.py` or the database registry. Describe the database
+as an entry of Django's `DATABASES` in JSON, with a user who may create
+databases (the tests make one of their own):
+
+```bash
+python -m pip install "psycopg[binary]"
+export SESSION_ARMOR_TEST_DATABASE='{"ENGINE": "django.db.backends.postgresql",
+  "NAME": "postgres", "USER": "postgres", "HOST": "/var/run/postgresql"}'
+python -m pytest tests/test_registry_database.py tests/test_django_registry.py
+```
+
+MySQL and MariaDB work the same way with `django.db.backends.mysql`.

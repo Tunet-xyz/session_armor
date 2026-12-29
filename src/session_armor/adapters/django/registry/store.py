@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 
+from django.db import router, transaction
+from django.db.models import Q
+
 from ....registry import MAX_SESSIONS_PER_SUBJECT, SessionRecord
 from .models import SessionEntry
 
@@ -23,10 +26,12 @@ def _record(entry: SessionEntry) -> SessionRecord:
 class DatabaseSessionRegistry:
     """Keep session records in the ``session_armor_session`` table.
 
-    ``using`` names the database alias; ``None`` follows the router. Every
-    method is one indexed query. The table should be writable only by the
-    application: deleting a row ends a session, and adding one can keep an
-    ended session alive.
+    ``using`` names the database alias; ``None`` asks the router where the
+    records are written. They are read from there too, whatever the router
+    says about reads: a replica that lags would show an ended session as
+    live. Every method is one indexed query. The table should be writable only
+    by the application: deleting a row ends a session, and adding one can keep
+    an ended session alive.
     """
 
     def __init__(self, using: str | None = None) -> None:
@@ -34,9 +39,11 @@ class DatabaseSessionRegistry:
             raise TypeError("using must be a database alias or None.")
         self._using = using
 
+    def _alias(self) -> str:
+        return self._using or router.db_for_write(SessionEntry)
+
     def _entries(self):  # type: ignore[no-untyped-def]
-        manager = SessionEntry._default_manager
-        return manager.all() if self._using is None else manager.using(self._using)
+        return SessionEntry._default_manager.using(self._alias())
 
     def add(self, record: SessionRecord) -> None:
         if not isinstance(record, SessionRecord):
@@ -94,9 +101,7 @@ class DatabaseSessionRegistry:
         record with it, and the callback is dropped.
         """
 
-        from django.db import router, transaction
-
-        using = self._using or router.db_for_write(SessionEntry)
+        using = self._alias()
         if not transaction.get_connection(using).in_atomic_block:
             return False
         transaction.on_commit(callback, using=using)
@@ -109,8 +114,6 @@ class DatabaseSessionRegistry:
         or last seen before ``last_seen_before``. The
         ``prune_session_records`` command works both out from the settings.
         """
-
-        from django.db.models import Q
 
         deleted, _ = (
             self._entries()

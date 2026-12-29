@@ -1,0 +1,198 @@
+"""Which registry record belongs to which session, for every adapter.
+
+A session's record is stored under a name derived, with the state key that is
+current at that moment, from the session's nonce and its owner. An impersonated
+session has its record under its actor, and a second one, the link, under a
+subject derived from the user it is of, so that ending that user's sessions
+finds it.
+
+A record keeps its name for as long as the session lives. After a key rotation
+a session is looked for under the name each configured key gives. Nothing is
+renamed, so a rotation writes nothing: two requests that arrive together both
+find their session, and ending a user's sessions cannot miss one that is on its
+way from one name to another.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+
+from . import impersonation as _impersonation
+from .registry import SessionLedger, SessionRecord
+
+IDENTIFIER_PURPOSE = "session-armor:identifier:v1"
+
+
+def refuse_reserved(subject: str) -> str:
+    """The subject, unless it is one SessionArmor keeps for links."""
+
+    if _impersonation.reserved_subject(subject):
+        raise ValueError("That subject is reserved for SessionArmor's own records.")
+    return subject
+
+
+def asking_actor(actor: object) -> str | None:
+    """Who asked for sessions to end, as an audit event names them."""
+
+    if actor is not None and (not isinstance(actor, str) or not actor):
+        raise ValueError("actor must be the subject of who asked, or None.")
+    return actor
+
+
+class SessionBook:
+    """The records of sessions and of impersonations in one registry.
+
+    ``mac(purpose, values, key)`` derives a name with a state key, ``None``
+    being the current one. ``fallbacks`` are the retired keys.
+    """
+
+    def __init__(
+        self,
+        ledger: SessionLedger,
+        mac: Callable[[str, Sequence[str], bytes | None], str],
+        fallbacks: Sequence[bytes],
+    ) -> None:
+        self.ledger = ledger
+        self._mac = mac
+        # The current key first: nearly every session is found at once.
+        self._keys: tuple[bytes | None, ...] = (None, *fallbacks)
+
+    # -- names --------------------------------------------------------------
+
+    def name(self, nonce: str, owner: str, key: bytes | None = None) -> str:
+        """What a record stored under ``key`` is called."""
+
+        return self._mac(IDENTIFIER_PURPOSE, (nonce, owner), key)
+
+    def link_subject(self, target: str, key: bytes | None = None) -> str:
+        """The subject an impersonation of ``target`` keeps its link under."""
+
+        return _impersonation.LINK_SUBJECT_PREFIX + self._mac(
+            _impersonation.LINK_PURPOSE, (target,), key
+        )
+
+    def _link_name(self, record: str, key: bytes | None) -> str:
+        """What the link of the session whose record is ``record`` is called."""
+
+        return self._mac(_impersonation.LINK_IDENTIFIER_PURPOSE, (record,), key)
+
+    def _link(self, nonce: str, actor: str, target: str, key: bytes | None) -> tuple[str, str]:
+        # Both were stored at the same moment, so with the same key.
+        return self.link_subject(target, key), self._link_name(self.name(nonce, actor, key), key)
+
+    # -- one session --------------------------------------------------------
+
+    def find(self, nonce: str, owner: str, now: float) -> str | None:
+        """The name of the session's record, marked as seen, or ``None`` without one."""
+
+        for key in self._keys:
+            name = self.name(nonce, owner, key)
+            if self.ledger.check(owner, name, now):
+                return name
+        return None
+
+    def known_as(self, nonce: str, owner: str) -> str:
+        """The name of the session's record, not marked as seen. Without a
+        record it is the one the current key gives."""
+
+        if len(self._keys) > 1:
+            for key in self._keys:
+                name = self.name(nonce, owner, key)
+                if self.ledger.registry.get(owner, name) is not None:
+                    return name
+        return self.name(nonce, owner)
+
+    def move(self, record: str, nonce: str, owner: str) -> bool:
+        """Give the session's record the name of a new nonce. False when the
+        session was ended in the meantime."""
+
+        return self.ledger.migrate(owner, record, self.name(nonce, owner))
+
+    def forget(self, nonce: str, owner: str, target: str | None = None) -> None:
+        """Remove a session's record and, for an impersonated session of
+        ``target``, its link."""
+
+        for key in self._keys:
+            self.ledger.end(owner, self.name(nonce, owner, key))
+        if target is not None:
+            self.unlink(nonce, owner, target)
+
+    # -- impersonations -----------------------------------------------------
+
+    def link(self, nonce: str, actor: str, target: str, now: float, expires_at: float) -> None:
+        """Record that ``actor`` uses this session as ``target`` until ``expires_at``.
+
+        The link's ``last_seen_at`` is that deadline. It is then neither
+        refreshed by requests nor dropped before the impersonation is over,
+        whatever the timeouts are changed to meanwhile.
+        """
+
+        subject, name = self._link(nonce, actor, target, None)
+        self.ledger.attach(
+            SessionRecord(
+                subject=subject,
+                session_identifier=name,
+                established_at=now,
+                last_seen_at=max(now, expires_at),
+                client_label=_impersonation.LINK_LABEL,
+            ),
+            now,
+        )
+
+    def linked(self, nonce: str, actor: str, target: str, now: float) -> bool:
+        """Whether the impersonation still stands for the user it is of."""
+
+        return any(
+            self.ledger.check(*self._link(nonce, actor, target, key), now) for key in self._keys
+        )
+
+    def unlink(self, nonce: str, actor: str, target: str) -> None:
+        for key in self._keys:
+            self.ledger.end(*self._link(nonce, actor, target, key))
+
+    # -- every session of a user --------------------------------------------
+
+    def end_all(
+        self,
+        subject: str,
+        keep: str | None,
+        *,
+        impersonations: bool,
+        now: float,
+        report: Callable[[int, int], None],
+    ) -> int:
+        """End every session of the user except the one whose record is ``keep``.
+
+        ``impersonations`` ends the impersonated sessions of the user too, but
+        not one that is itself the session to keep. Returns how many sessions
+        of the user ended. ``report`` receives that number and how many
+        impersonations that were still running ended, unless both are zero;
+        also when the registry fails part of the way, for what did end.
+        """
+
+        ended: list[str] = []
+        running = 0
+        try:
+            count = self.ledger.end_all(subject, keep=keep, ended=ended)
+            if impersonations:
+                for key in self._keys:
+                    links = self.link_subject(subject, key)
+                    # An impersonation whose time is up is removed, not counted.
+                    current = {
+                        link.session_identifier
+                        for link in self.ledger.records(links)
+                        if now < link.last_seen_at
+                    }
+                    removed: list[str] = []
+                    try:
+                        self.ledger.end_all(
+                            links,
+                            keep=None if keep is None else self._link_name(keep, key),
+                            ended=removed,
+                        )
+                    finally:
+                        running += len(current.intersection(removed))
+            return count
+        finally:
+            if ended or running:
+                report(len(ended), running)

@@ -83,6 +83,31 @@ def _hidden_in_error_reports(header: str) -> bool:
         return True
 
 
+def _reads_an_old_snapshot(registry: object) -> bool:
+    """Whether a transaction on the database registry's database goes on seeing
+    the records as they were when it began.
+
+    MySQL's and MariaDB's ``REPEATABLE READ`` does that without an error, where
+    PostgreSQL raises one. Django replaces it with ``READ COMMITTED`` unless
+    ``isolation_level`` says otherwise; ``None`` leaves the server's default.
+    """
+
+    from django.db import connections
+
+    from .registry.store import DatabaseSessionRegistry
+
+    try:
+        store = registry if isinstance(registry, DatabaseSessionRegistry) else None
+        connection = connections[(store or DatabaseSessionRegistry())._alias()]
+        level = connection.settings_dict["OPTIONS"].get("isolation_level", "read committed")
+        return connection.vendor == "mysql" and (level or "repeatable read").lower() == (
+            "repeatable read"
+        )
+    except Exception:
+        # A database that cannot be set up is Django's to report.
+        return False
+
+
 def _nist_warnings(aal: int) -> list[CheckMessage]:
     """Where the deployment is outside NIST SP 800-63B-4 for ``aal``."""
 
@@ -520,17 +545,28 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
                 id="session_armor.W014",
             )
         )
-    if (
-        registry == _DATABASE_REGISTRY or type(registry).__module__ == _DATABASE_REGISTRY_MODULE
-    ) and not apps.is_installed("session_armor.adapters.django.registry"):
-        messages.append(
-            Error(
-                "SESSION_ARMOR_REGISTRY is the database registry, but its app is not installed.",
-                hint='Add "session_armor.adapters.django.registry" to INSTALLED_APPS and run '
-                "migrate.",
-                id="session_armor.E006",
+    if registry == _DATABASE_REGISTRY or type(registry).__module__ == _DATABASE_REGISTRY_MODULE:
+        if not apps.is_installed("session_armor.adapters.django.registry"):
+            messages.append(
+                Error(
+                    "SESSION_ARMOR_REGISTRY is the database registry, but its app is not "
+                    "installed.",
+                    hint='Add "session_armor.adapters.django.registry" to INSTALLED_APPS and '
+                    "run migrate.",
+                    id="session_armor.E006",
+                )
             )
-        )
+        elif _reads_an_old_snapshot(registry):
+            messages.append(
+                Warning(
+                    "The session registry's database uses REPEATABLE READ: inside a "
+                    "transaction (ATOMIC_REQUESTS), ending all of a user's sessions can miss "
+                    "one that began or was replaced since the transaction started.",
+                    hint='Leave "isolation_level" out of the OPTIONS of that database, or set '
+                    'it to "read committed", which is Django\'s default.',
+                    id="session_armor.W026",
+                )
+            )
     if isinstance(registry, InMemorySessionRegistry) or (
         isinstance(registry, str) and registry.endswith(".InMemorySessionRegistry")
     ):
@@ -603,7 +639,8 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
                 f"SESSION_ARMOR_PROXY_SECRET_HEADER is {proxy_secret_header!r}, a name "
                 "Django's error reports do not hide: the debug page and the error emails "
                 "sent to ADMINS show request headers, and hide only those whose names "
-                "hold API, AUTH, TOKEN, KEY, SECRET, PASS or SIGNATURE.",
+                "hold API, TOKEN, KEY, SECRET, PASS or SIGNATURE (AUTH too, from Django "
+                "5.2 on).",
                 hint="Use a header name that holds one of those words, such as "
                 "X-Origin-Secret, or set DEFAULT_EXCEPTION_REPORTER_FILTER to a filter "
                 "that hides this header. Check what your error tracker and your access "

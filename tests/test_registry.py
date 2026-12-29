@@ -732,11 +732,12 @@ def test_rotating_the_state_key_keeps_sessions_and_their_records() -> None:
 
     assert new.evaluate(session, ALICE, LAPTOP, now=NOW + 120).ok
 
+    # The session keeps the name it was given, so nothing that names it breaks.
     (stored,) = registry.records("alice")
-    assert stored.session_identifier == new.session_identifier(session, ALICE) != old_identifier
+    assert stored.session_identifier == new.session_identifier(session, ALICE) == old_identifier
+    verdict = new.evaluate(session, ALICE, LAPTOP, now=NOW + 121)
+    assert verdict.assurance.session_identifier == old_identifier
     assert stored.established_at == NOW and stored.client_label == "Laptop/1.0"
-    assert new.evaluate(session, ALICE, LAPTOP, now=NOW + 121).ok
-    # The moved record is the one the session answers to.
     assert new.end_session("alice", stored.session_identifier) is True
     assert new.evaluate(session, ALICE, LAPTOP, now=NOW + 122).violation == "session_ended"
 
@@ -785,25 +786,54 @@ def test_a_key_that_is_no_longer_a_fallback_does_not_keep_the_session() -> None:
     assert verdict.violation == "state_integrity_failure"
 
 
-def test_a_record_that_cannot_be_moved_ends_the_session_closed(caplog) -> None:
-    class Unwritable(InMemorySessionRegistry):
-        broken = False
+def test_a_rotation_writes_nothing_to_the_registry() -> None:
+    class ReadOnly(InMemorySessionRegistry):
+        frozen = False
+
+        def _refuse(self) -> None:
+            if self.frozen:
+                raise AssertionError("a key rotation wrote to the registry")
 
         def add(self, record: SessionRecord) -> None:
-            if self.broken:
-                raise OSError("store down")
+            self._refuse()
             super().add(record)
 
-    registry = Unwritable()
-    session = sign_in(before_rotation(registry))
-    registry.broken = True
+        def remove(self, subject: str, session_identifier: str) -> bool:
+            self._refuse()
+            return super().remove(subject, session_identifier)
 
-    with caplog.at_level(logging.WARNING, logger="session_armor.session"):
-        verdict = rotated(registry).evaluate(session, ALICE, LAPTOP, now=NOW + 1)
+    registry = ReadOnly()
+    old = before_rotation(registry)
+    session = sign_in(old)
+    copy = dict(session)
+    registry.frozen = True
 
-    assert verdict.violation == "session_evaluation_error" and session == {}
-    # Removed before the add was tried: nothing is left to bring it back.
-    assert registry.records("alice") == ()
+    # Servers with the new key and with the old one, in any order.
+    for engine in (rotated(registry), old, rotated(registry)):
+        state = dict(copy)
+        assert engine.evaluate(state, ALICE, LAPTOP, now=NOW + 1).ok
+    assert rotated(registry).evaluate(session, ALICE, LAPTOP, now=NOW + 1).ok
+
+
+def test_a_request_reads_the_registry_once() -> None:
+    class Counting(InMemorySessionRegistry):
+        reads = 0
+
+        def get(self, subject: str, session_identifier: str):
+            self.reads += 1
+            return super().get(subject, session_identifier)
+
+    registry = Counting()
+    engine = rotated(registry)  # with a retired key configured
+    session = sign_in(engine)
+
+    assert engine.evaluate(session, ALICE, LAPTOP, now=NOW + 1).ok
+    assert registry.reads == 1
+    # A session from before the rotation: once for each key, until it is found.
+    earlier = sign_in(before_rotation(registry), PHONE)
+    registry.reads = 0
+    assert engine.evaluate(earlier, ALICE, PHONE, now=NOW + 1).ok
+    assert registry.reads == 2
 
 
 def test_migrate_refuses_a_record_that_is_not_the_one_asked_for() -> None:
@@ -814,6 +844,45 @@ def test_migrate_refuses_a_record_that_is_not_the_one_asked_for() -> None:
     with pytest.raises(TypeError, match="invalid record"):
         ledger(Lying()).migrate("alice", "old", "new")
     assert ledger().migrate("alice", "missing", "new") is False
+
+
+def test_migrate_never_leaves_a_moment_without_a_record() -> None:
+    # Whoever ends every session at any moment in between finds one of the two.
+    seen: list[list[str]] = []
+
+    class Watched(InMemorySessionRegistry):
+        def _look(self) -> None:
+            seen.append(sorted(entry.session_identifier for entry in self.records("alice")))
+
+        def add(self, record: SessionRecord) -> None:
+            super().add(record)
+            self._look()
+
+        def remove(self, subject: str, session_identifier: str) -> bool:
+            removed = super().remove(subject, session_identifier)
+            self._look()
+            return removed
+
+    registry = Watched()
+    registry.add(record("old"))
+
+    assert ledger(registry).migrate("alice", "old", "new") is True
+    assert seen == [["old"], ["new", "old"], ["new"]]
+
+
+def test_migrate_takes_the_new_record_back_when_the_old_one_cannot_be_removed() -> None:
+    class Failing(InMemorySessionRegistry):
+        def remove(self, subject: str, session_identifier: str) -> bool:
+            if session_identifier == "old":
+                raise OSError("store down")
+            return super().remove(subject, session_identifier)
+
+    registry = Failing()
+    registry.add(record("old"))
+
+    with pytest.raises(OSError, match="store down"):
+        ledger(registry).migrate("alice", "old", "new")
+    assert [r.session_identifier for r in registry.records("alice")] == ["old"]
 
 
 def test_migrate_does_not_revive_a_record_removed_in_the_meantime() -> None:
@@ -851,7 +920,7 @@ def test_end_all_reaches_every_record_of_a_registry_that_returns_them_in_parts()
     assert len(ended) == 9 and "s4" not in ended
 
 
-def test_end_all_stops_when_a_registry_removes_nothing() -> None:
+def test_end_all_stops_when_a_registry_removes_nothing(caplog) -> None:
     class Stuck(InMemorySessionRegistry):
         calls = 0
 
@@ -862,7 +931,52 @@ def test_end_all_stops_when_a_registry_removes_nothing() -> None:
     registry = Stuck()
     registry.add(record("s1"))
 
-    assert ledger(registry).end_all("alice") == 0 and registry.calls == 1
+    # Asked once more, in case the session was given another name just then.
+    assert ledger(registry).end_all("alice") == 0 and registry.calls == 2
+    (warning,) = caplog.records
+    assert "REPEATABLE READ" in warning.getMessage() and "alice" not in warning.getMessage()
+
+
+def test_end_all_reaches_a_session_that_is_given_another_name_meanwhile(caplog) -> None:
+    class Switching(InMemorySessionRegistry):
+        """The session moves from s1 to s2 right after it was read as s1."""
+
+        moved = False
+
+        def records(self, subject: str):
+            found = super().records(subject)
+            if not self.moved:
+                self.moved = True
+                self.add(record("s2"))
+                super().remove("alice", "s1")
+            return found
+
+    registry = Switching()
+    registry.add(record("s1"))
+
+    assert ledger(registry).end_all("alice") == 1
+    assert registry.records("alice") == () and not caplog.records
+
+
+def test_a_claim_that_follows_the_credential_ends_a_sign_in_that_was_under_way() -> None:
+    """The recipe of docs/sessions.md, "When a password or a second factor changes"."""
+
+    engine = guard(InMemorySessionRegistry())
+    before, after = (SessionIdentity("alice", ("alice@example.com", at)) for at in ("1", "2"))
+    kept, late = {}, {}
+    engine.establish(kept, before, LAPTOP, now=NOW)
+
+    engine.establish(kept, after, LAPTOP, now=NOW + 1)
+    ended = engine.credential_changed(
+        "alice", keep=engine.session_identifier(kept, after), credential="passkey", now=NOW + 1
+    )
+    # This sign-in loaded the account, and checked its old passkey, before the change.
+    engine.establish(late, before, LAPTOP, now=NOW + 2)
+
+    assert ended == 0
+    assert engine.evaluate(late, after, LAPTOP, now=NOW + 3).violation == "claim_drift"
+    assert engine.evaluate(kept, after, LAPTOP, now=NOW + 3).ok
+    assert len(engine.sessions("alice", now=NOW + 3)) == 1
 
 
 def test_end_all_is_audited_for_what_ended_when_the_registry_fails_midway(caplog) -> None:
@@ -1055,30 +1169,6 @@ def test_records_seen_at_the_same_time_are_listed_in_one_order_everywhere() -> N
             book.registry.add(record(name))
         listed = [entry.session_identifier for entry in book.live("alice", NOW)]
         assert listed == ["s3", "s2", "s1"]
-
-
-def test_a_record_another_request_just_moved_is_found_after_a_rotation() -> None:
-    store = InMemorySessionRegistry()
-    old = guard(store)
-    session = sign_in(old, LAPTOP, now=NOW)
-    rotated = SessionGuard(
-        SessionArmorConfig(state_key="n" * 32, state_key_fallbacks=[KEY], require_establish=True),
-        registry=store,
-    )
-    nonce = str(session["_sa_nonce"])
-    current = rotated._identifier(nonce, "alice")
-    checks = iter([False])
-    real_check = rotated._ledger.check
-
-    def check(subject: str, identifier: str, now: float) -> bool:
-        # The first look comes before the other request has stored the record.
-        return next(checks, None) is None and real_check(subject, identifier, now)
-
-    rotated._ledger.check = check  # type: ignore[method-assign]
-    # The other request of the same session has moved the record already.
-    assert rotated._ledger.migrate("alice", old._identifier(nonce, "alice"), current)
-
-    assert rotated._registered(nonce, "alice", NOW + 1)
 
 
 # -- found in a third review: sign-ins that cannot see each other until they commit --------------

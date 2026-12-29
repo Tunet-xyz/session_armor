@@ -71,12 +71,15 @@ class AccountsConfig(AppConfig):
 before it have no record, so each is refused with `session_ended` on its next
 request, and the user signs in again.
 
-Rotating the state key does not. A record is named with the key that was
-current when it was written; while the old key is among the fallbacks
-(`SESSION_ARMOR_STATE_KEY_FALLBACKS`, or `SECRET_KEY_FALLBACKS`), the session's
-next request moves its record to the new key's identifier. The identifier
-shown to the user changes at that request. Keep the old key as a fallback for
-one absolute timeout, as for any rotation.
+Rotating the state key does not. A session's identifier is derived with the
+key that is current when the user signs in, and stays the same from then on: a
+rotation writes nothing to the registry and changes nothing in a list of
+sessions. The session is found through the key it was established under, so
+keep a retired key among the fallbacks (`SESSION_ARMOR_STATE_KEY_FALLBACKS`,
+or `SECRET_KEY_FALLBACKS`) for one absolute timeout. Removing it sooner ends
+the sessions established before the rotation (`session_ended`), also those
+whose state has been signed again with the new key. That is what you want for
+a key that may have leaked.
 
 **Sign-out and cookie-held sessions.** With the signed-cookie session backend
 nothing on the server can delete a session, so sign-out ends it only by
@@ -157,6 +160,16 @@ after a password change when the user model's session hash is in use; this
 call also removes their records from the registry, covers credentials Django
 does not know about, and leaves the audit event.
 
+A sign-in that is under way at that moment can have checked the old credential
+and finish just after the others were ended. Django's session hash catches it
+for a password. For other credentials, and in other frameworks, add a value
+that changes with the credential, such as the time it last changed, to the
+critical claims (`get_critical_claims()`, or `SessionIdentity(claims=...)`).
+Such a session carries the old value and ends with `claim_drift` at its next
+request. The session that made the change has to be given the new value: call
+`rebaseline_claims(request, updated_user)`, or `establish()` outside Django,
+before `credential_changed()`.
+
 `sessions.end_all_sessions(user)` ends every session of a user: for an
 administrator's action. Pass your subclass as
 `middleware=` to each function if `MIDDLEWARE` lists one.
@@ -187,6 +200,15 @@ Ending a session takes effect when the database transaction that removed the
 record commits. Inside a transaction that is rolled back (`ATOMIC_REQUESTS`
 and a view that then fails), `end_session()` has returned `True` and written
 its audit event, and the session lives on.
+
+Leave the isolation level at `READ COMMITTED`, which Django uses on
+PostgreSQL, MySQL and MariaDB unless you change it. Under `REPEATABLE READ` a
+transaction does not see what others have committed since it began: on MySQL
+and MariaDB, ending all of a user's sessions in one can then miss a session
+that began, or became an impersonated session or stopped being one, in the
+meantime. `check --deploy` warns with `session_armor.W026`, and SessionArmor
+logs a warning when it notices that the registry shows records it no longer
+has.
 
 ### Old records
 
@@ -296,10 +318,14 @@ installed.
 Each request to a protected path reads the session's record, so the store is
 on the request path:
 
-- **Cost.** One read on each request, and one write at most every
-  `SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL` seconds for each session. Put the
-  store where that is cheap; `DatabaseSessionRegistry(using="alias")` in a
-  subclass selects a database.
+- **Cost.** One read on each request (two for an impersonated session), and
+  one write at most every `SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL` seconds for
+  each session. While a retired state key is among the fallbacks, a session
+  established under it takes one more read for each key tried before it. Put
+  the store where that is cheap; `DatabaseSessionRegistry(using="alias")` in a
+  subclass selects a database. Without an alias it reads from the database
+  your router writes to, never from a replica: a replica that lags would show
+  an ended session as live.
 - **Outage.** If the store cannot be read, the request is refused and its
   session is terminated (`session_evaluation_error`), as for any other failure
   while a session is evaluated. SessionArmor does not carry on without the
@@ -329,9 +355,12 @@ class RedisSessionRegistry:
 `touch` must never create a record: a record that was removed stays removed.
 `get` and `remove` must match the subject as well as the identifier, exactly:
 a store that compares text without regard to case must not return `Alice`'s
-record for `alice`. `remove` returns whether this call removed a record.
-`records` may return a subject's records a part at a time, the most recently
-seen first; SessionArmor asks again when it must reach all of them. Read from
+record for `alice`. `remove` returns whether this call removed a record: of two
+calls for one record, one is told `True`. SessionArmor relies on it when a
+session gets a new record, so that ending a user's sessions at that moment
+ends that one too. `records` may return a subject's records a part at a time,
+the most recently seen first; SessionArmor asks again when it must reach all
+of them. Read from
 the store you write to: a replica that lags can show an ended session as live.
 `InMemorySessionRegistry` is the reference implementation, for tests and
 single-process applications.
@@ -562,8 +591,8 @@ your choosing to every request they send to the origin. Give that header a
 secret value and SessionArmor checks it:
 
 ```python
-SESSION_ARMOR_PROXY_SECRET_HEADER = "X-Origin-Auth"
-SESSION_ARMOR_PROXY_SECRETS = [os.environ["ORIGIN_AUTH_SECRET"]]
+SESSION_ARMOR_PROXY_SECRET_HEADER = "X-Origin-Secret"
+SESSION_ARMOR_PROXY_SECRETS = [os.environ["ORIGIN_SECRET"]]
 ```
 
 With the engine, the options are `proxy_secret_header` and `proxy_secrets`.
@@ -593,9 +622,10 @@ refused. The same check applies to a forwarded chain read with
 
 - **Give the header a name that error reports hide.** Django's debug page and
   the error emails it sends to `ADMINS` list the request's headers, and
-  replace the value only of those whose names hold `API`, `AUTH`, `TOKEN`,
-  `KEY`, `SECRET`, `PASS` or `SIGNATURE`. `X-Origin-Secret` is hidden;
-  `X-Origin-Verify` would be shown in clear. `manage.py check --deploy` warns
+  replace the value only of those whose names hold `API`, `TOKEN`, `KEY`,
+  `SECRET`, `PASS` or `SIGNATURE`, and from Django 5.2 on `AUTH`.
+  `X-Origin-Secret` is hidden; `X-Origin-Verify` would be shown in clear, and
+  so would `X-Origin-Auth` before Django 5.2. `manage.py check --deploy` warns
   with `session_armor.W025` for a name that is not hidden. Your error tracker
   and your access logs have rules of their own: check them too.
 - **Leaving the secrets unset is not a mistake by itself.**

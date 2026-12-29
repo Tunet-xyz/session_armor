@@ -1,7 +1,7 @@
 # SessionArmor
 
 [![PyPI](https://img.shields.io/pypi/v/SessionArmor)](https://pypi.org/project/SessionArmor/)
-[![Python 3.10–3.13](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue)](https://pypi.org/project/SessionArmor/)
+[![Python 3.10–3.14](https://img.shields.io/badge/python-3.10%E2%80%933.14-blue)](https://pypi.org/project/SessionArmor/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](https://github.com/Tunet-xyz/session_armor/blob/main/LICENSE)
 
 **Framework-neutral session-assurance contracts with an optional Django adapter for session integrity, privacy-aware audit logging, and configurable request gates.**
@@ -50,9 +50,9 @@ ten-minute walkthrough.
 
 The documented assurance contracts, typed gate decisions, explicit Django adapter,
 extension hooks, and `sessionarmor-mcp` entry point form the stable 1.x API.
-The dependency-free core supports Python 3.10–3.13; the Django extra supports
-Django 4.2–6.x (`<7`). Use a Django version still receiving upstream security
-updates. The `session-armor.assurance/v1` schema remains unchanged. Version 1.1
+The dependency-free core supports Python 3.10–3.14, the free-threaded build of
+3.14 included; the Django extra supports Django 4.2–6.x (`<7`). Use a Django
+version still receiving upstream security updates. The `session-armor.assurance/v1` schema remains unchanged. Version 1.1
 added Django 6 support and the `python -m session_armor.mcp` entry point.
 
 Version 1.2 adds server-side session revocation, required establishment at
@@ -143,7 +143,7 @@ SESSION_ARMOR_TRUSTED_PROXY_CIDRS = ()
 SESSION_ARMOR_CLIENT_IP_HEADER = None  # e.g. "CF-Connecting-IP"
 # New after 1.2. A secret your CDN adds to origin requests, so that a request
 # from its shared addresses is shown to come through your configuration.
-SESSION_ARMOR_PROXY_SECRET_HEADER = None  # e.g. "X-Origin-Auth"
+SESSION_ARMOR_PROXY_SECRET_HEADER = None  # e.g. "X-Origin-Secret"
 SESSION_ARMOR_PROXY_SECRETS = ()          # from a secret manager
 # New after 1.2. 1, 2 or 3: check --deploy then reports where the timeouts and
 # the session cookie are outside NIST SP 800-63B-4 for that assurance level.
@@ -173,7 +173,9 @@ SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL = 60
 > follows `SECRET_KEY` uses Django's `SECRET_KEY_FALLBACKS`, so Django's
 > documented rotation keeps sessions alive. Do not keep a key that may have
 > leaked. Session identifiers (the gate cache scope) change once, so gates
-> re-check once.
+> re-check once. With a [session registry](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md)
+> they stay as they are, and a session needs the key it was established under
+> for as long as it lives: keep a retired key for one absolute timeout.
 
 > **Note on proxy trust.** The secure default (`DEPTH = 0`) ignores
 > `X-Forwarded-For`. To use it, configure both the exact number of proxy hops
@@ -235,6 +237,7 @@ arrives.
 | `session_armor.W019` | `SESSION_ARMOR_BINDING_ENFORCEMENT` is `"observe"`: a binding change is audited and the session is not ended |
 | `session_armor.W020` | `SESSION_ARMOR_CLIENT_IP_HEADER`, or `X-Forwarded-For` with a proxy depth, is believed from public networks and no `SESSION_ARMOR_PROXY_SECRET_HEADER` is set |
 | `session_armor.W025` | `SESSION_ARMOR_PROXY_SECRET_HEADER` has a name that Django's error reports do not hide |
+| `session_armor.W026` | The database registry's MySQL or MariaDB uses `REPEATABLE READ`, under which ending all sessions inside a transaction can miss one |
 | `session_armor.E006` | `SESSION_ARMOR_REGISTRY` is the database registry, but its app is not in `INSTALLED_APPS` |
 | `session_armor.E007` | `SESSION_ARMOR_NIST_AAL` is not `1`, `2`, `3` or `None` |
 | `session_armor.W021` to `W024` | Only with `SESSION_ARMOR_NIST_AAL` set: a timeout over the level's limit, a session cookie without the `__Host-` prefix, a cookie that outlives the session, session data held in the cookie ([NIST SP 800-63B-4](https://github.com/Tunet-xyz/session_armor/blob/main/docs/nist-800-63b.md)) |
@@ -609,7 +612,8 @@ from session_armor import verify_audit_log
 with open("audit.log", encoding="utf-8") as lines:
     report = verify_audit_log(lines, key)
 
-report.ok        # False if anything below is non-empty
+report.ok        # False if any of the four below is non-empty
+report.verified  # how many sealed events are intact: 0 means that nothing was checked
 report.invalid   # line numbers of altered or forged events, and of events that cannot be read
 report.unsigned  # audit lines with no seal
 report.gaps      # (line, chain, expected seq, found seq): events missing before a line
@@ -618,17 +622,27 @@ report.replayed  # copied or reordered events
 
 Someone who can write to the log but does not hold the key cannot change an
 event, add one, or remove one from the middle of a chain without the report
-showing it. An audit line whose event is cut short, is not JSON, or names a
-field twice is reported as altered: a parser keeps one of two values, and not
-every parser the same one. Five limits to plan for:
+showing it. An audit line whose event is cut short, is not JSON, names a
+field twice, or shares its line with a different event is reported as altered:
+a parser keeps one of two values, and not every parser the same one.
+
+The log may be plain text or JSON records (*new after 1.2*): an event is also
+found in the text of a record, however a JSON formatter, a container's log or
+an export of a logging service names the field, and on a line of its own as
+bare JSON. Checked with python-json-logger, ecs-logging, structlog and
+google-cloud-logging's structured handler.
+
+Five limits to plan for:
 
 - The seal covers the event, not the rest of the line. The `AUDIT` or
   `AUDIT_DENIED` prefix, the level and the timestamp your log formatter writes
   can be changed without the report showing it. Alert on the event's own
-  fields (`event`, `reason`, `status`), not on the prefix.
-- The verifier knows an audit line by its text, not by its logger. A line of
-  another logger that merely mentions `AUDIT {` is ignored, but one that ends
-  with a whole JSON object after `AUDIT ` is reported as unsigned, and one
+  fields (`event`, `reason`, `status`), not on the prefix. A sealed event is
+  judged whatever stands before it, so a changed prefix hides nothing.
+- The verifier knows an audit line by its text, not by its logger: by
+  `AUDIT {"`, or by a JSON object that names `chain`, `seq` and `mac`. A line
+  of another logger that merely mentions `AUDIT {` is ignored, but one that
+  ends with a whole JSON object after `AUDIT ` is reported as unsigned, and one
   with `AUDIT {"` and no readable event as altered: neither can be told from
   a forged or damaged event. A request path can put such text into
   `django.request`'s lines, so give the audit logger a file of its own.

@@ -2,6 +2,9 @@
 Minimal Django settings for running SessionArmor tests.
 """
 
+import json
+import os
+
 SECRET_KEY = "test-secret-key-not-for-production"
 
 INSTALLED_APPS = [
@@ -17,6 +20,9 @@ DATABASES = {
         "NAME": ":memory:",
     }
 }
+if os.environ.get("SESSION_ARMOR_TEST_DATABASE"):
+    # A database server, as an entry of DATABASES in JSON: see CONTRIBUTING.md.
+    DATABASES["default"] = json.loads(os.environ["SESSION_ARMOR_TEST_DATABASE"])
 
 MIDDLEWARE = [
     "django.contrib.sessions.middleware.SessionMiddleware",
