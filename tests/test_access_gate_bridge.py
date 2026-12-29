@@ -176,6 +176,7 @@ def test_a_session_that_recorded_no_method_never_meets_a_method_requirement():
     assert assurance_failure(request, now=1_000.0) is None
 
 
+@needs_named_contract
 @pytest.mark.django_db
 def test_observed_binding_is_not_bound_evidence_for_access_gate(settings) -> None:
     settings.SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"

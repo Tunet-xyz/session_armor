@@ -180,11 +180,11 @@ re-authentication through allauth's views when it happens. With a middleware
 subclass of your own, add the `AllauthAuthenticationMethods` mixin to it and
 pass the class: `connect(AccountSessionMiddleware)`.
 
-Methods are read only from a django-allauth release that ties its
-authentication records to a user. With an older one, whose records could be
-those of a login that was cancelled, the bridge reads none and logs a
-warning: sign-in works, and every method requirement stays unmet until
-django-allauth is upgraded.
+The methods of a sign-in are read only from a django-allauth release that ties
+its authentication records to a user: 65.21 or later, which needs Python 3.11.
+With an older one, whose records could be those of a login that was cancelled,
+the bridge reads none and logs a warning. Sign-in works, and records no
+method; a requirement is then met only once the user re-authenticates.
 
 With a [session registry](sessions.md), `connect()` also ends the user's other
 sessions when allauth announces a password that was changed, set or reset

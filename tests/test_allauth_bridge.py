@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import time
@@ -11,6 +12,8 @@ import pytest
 
 pytest.importorskip("allauth")
 
+# As in a served request: django-allauth 65.19 cannot import its records first.
+import allauth.account.middleware  # noqa: E402, F401, I001
 from allauth.account import signals as allauth_signals  # noqa: E402
 from allauth.account.authentication import get_authentication_records  # noqa: E402
 from allauth.account.internal.flows.login import record_authentication  # noqa: E402
@@ -31,6 +34,11 @@ from session_armor.adapters.django.session import SessionSecurityMiddleware  # n
 from session_armor.registry import InMemorySessionRegistry  # noqa: E402
 
 PASSWORD = "correct horse battery staple"
+# From django-allauth 65.21, which needs Python 3.11, its records name a user.
+needs_records_of_a_user = pytest.mark.skipif(
+    len(inspect.signature(get_authentication_records).parameters) < 2,
+    reason="this django-allauth release does not tie its records to a user",
+)
 MIDDLEWARE = [
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
@@ -97,6 +105,7 @@ def sign_in(http: Client) -> None:
     assert response["Location"] == "/evidence/"
 
 
+@needs_records_of_a_user
 @pytest.mark.django_db
 def test_a_login_through_allauth_is_established_with_the_password_method(site, alice) -> None:
     http = browser()
@@ -108,6 +117,7 @@ def test_a_login_through_allauth_is_established_with_the_password_method(site, a
     assert evidence["methods"] == ["pwd"]
 
 
+@needs_records_of_a_user
 @pytest.mark.django_db
 def test_a_reauthentication_through_allauth_is_recorded_when_it_happens(site, alice) -> None:
     http = browser()
@@ -151,6 +161,7 @@ def request_for(user, session=None):
     return request
 
 
+@needs_records_of_a_user
 @pytest.mark.django_db
 def test_every_allauth_step_has_its_own_name_and_a_mailed_code_is_not_an_otp(alice) -> None:
     request = request_for(alice)
@@ -179,6 +190,7 @@ def test_every_allauth_step_has_its_own_name_and_a_mailed_code_is_not_an_otp(ali
     assert METHOD_NAMES["code"] != "otp" and METHOD_NAMES["password_reset"] is None
 
 
+@needs_records_of_a_user
 @pytest.mark.django_db
 def test_only_steps_inside_the_window_and_of_this_user_count(alice) -> None:
     request = request_for(alice)
@@ -214,6 +226,7 @@ def test_records_that_are_not_what_allauth_writes_are_ignored(alice) -> None:
     assert authentication_methods(request, alice, max_age=900) == ()
 
 
+@needs_records_of_a_user
 @pytest.mark.django_db
 def test_the_window_defaults_to_allauths_login_timeout(alice, settings) -> None:
     request = request_for(alice)
@@ -242,15 +255,30 @@ def test_records_that_are_not_tied_to_a_user_are_not_read(alice, caplog) -> None
     # the records of a login that was cancelled: they can be another account's.
     request = request_for(alice)
     record_authentication(request, alice, method="password")
-    assert authentication_methods(request, alice, max_age=60) == ("pwd",)
-
-    def older(request):
-        return request.session.get("account_authentication_methods")
+    assert older_records(request)
 
     with caplog.at_level(logging.WARNING, logger="session_armor.session"):
-        with patch("allauth.account.authentication.get_authentication_records", older):
+        with patch("allauth.account.authentication.get_authentication_records", older_records):
             assert authentication_methods(request, alice, max_age=60) == ()
     assert "does not tie its authentication records to a user" in caplog.text
+
+
+def older_records(request):
+    return request.session.get("account_authentication_methods")
+
+
+@pytest.mark.django_db
+def test_with_such_a_release_only_what_is_proven_later_is_recorded(site, alice) -> None:
+    # The signal of a re-authentication names its user, whatever the records do.
+    with patch("allauth.account.authentication.get_authentication_records", older_records):
+        http = browser()
+        sign_in(http)
+        assert http.get("/evidence/").json()["methods"] == []
+
+        response = http.post("/accounts/reauthenticate/", {"password": PASSWORD})
+
+        assert response.status_code == 302, response.content[:300]
+        assert http.get("/evidence/").json()["methods"] == ["pwd"]
 
 
 @pytest.mark.django_db

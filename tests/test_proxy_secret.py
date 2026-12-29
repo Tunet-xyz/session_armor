@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 
+import django
 import pytest
 from django.test import RequestFactory, override_settings
 from django.views.debug import SafeExceptionReporterFilter
@@ -336,7 +337,8 @@ def test_the_deploy_check_asks_for_a_secret_when_a_header_is_believed_from_publi
 @pytest.mark.parametrize(
     ("header", "hidden"),
     [
-        ("X-Origin-Auth", True),
+        # Django hides names that hold AUTH since 5.2.
+        ("X-Origin-Auth", django.VERSION >= (5, 2)),
         ("X-Origin-Secret", True),
         ("X-CDN-Token", True),
         ("x-edge-key", True),

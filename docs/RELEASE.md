@@ -19,9 +19,10 @@ start one.
 
 ## 2. Verify
 
-Run the checks the workflows run: Python 3.10–3.13 with Django 5.2, Python
-3.12–3.13 with Django 6.1, and Django 4.2 at the declared floors, plus the
-consumer integration suites:
+Run the checks the workflows run: Python 3.10–3.14 with Django 5.2, Python
+3.12–3.14 with Django 6.1, both also on the free-threaded 3.14, Django 4.2 at
+the declared floors, and the session registry on a database server
+([CONTRIBUTING.md](../CONTRIBUTING.md)), plus the consumer integration suites:
 
 ```bash
 python -m pip install -e ".[dev]"

@@ -70,6 +70,10 @@ _MAX_RECORDS = 64
 
 
 def _records(request: Any, user: Any) -> list[Any]:
+    # The middleware comes first. A served request has loaded it already, and
+    # in django-allauth 65.19 the records cannot be imported before it: the
+    # two modules import each other.
+    import allauth.account.middleware  # noqa: F401
     from allauth.account.authentication import get_authentication_records
 
     try:
