@@ -258,12 +258,16 @@ when `get_sessions_valid_after()` revokes the user's or the actor's sessions.
 
 | Event | When | Fields |
 | --- | --- | --- |
-| `session.impersonation_started` | `impersonate()` succeeded | `uid` (the user), `actor`, `sid` (first 16 characters of the session identifier), `why` (the reason), `expires_at`, `ip_hash` |
-| `session.impersonation_ended` | `end_impersonation()` ended the impersonation, or (Django) the view signed out or signed someone in, which dropped the session. If the actor's own session is over, a `session.terminated` for the actor follows | the same |
-| `session.impersonation_failed` (a warning, `AUDIT_DENIED`) | Django: the switch did not complete, and the session was ended | the same |
-| `session.terminated` | An impersonated session was terminated, for example with `impersonation_expired` | the usual fields, and `actor` |
+| `session.impersonation_started` | `impersonate()` succeeded | `uid` (the user), `actor`, `sid` (first 16 characters of the session identifier), `actor_sid` (the same of the actor's own session, which became this one), `why` (the reason), `expires_at`, `ip_hash` |
+| `session.impersonation_ended` | `end_impersonation()` ended the impersonation, or a sign-out or a sign-in dropped the session. If the actor's own session is over, a `session.terminated` for the actor follows | the same; `actor_sid` is the actor's session that goes on, and is missing when none does |
+| `session.impersonation_failed` (a warning, `AUDIT_DENIED`) | The switch did not complete, and the session was ended | the same, without `actor_sid` |
+| `session.terminated` | An impersonated session was terminated, for example with `impersonation_expired` | [the usual fields](sessions.md#audit-events), and `actor` |
 | `request.completed`, `request.failed` (Django's `AuditMiddleware`) | A request was made through an impersonated session, also on an exempt path, when the session was refused, and when it ended during the request | the usual fields, and `actor`. It is reserved evidence on these events: a `before_log` hook that changes it fails the event, and a custom field of that name from `get_extra_fields` is left out, with a warning |
 | `session.ended` | The user's sessions were ended and impersonations of the user with them | the usual fields, `impersonations`, how many were still running, and `actor` when an impersonated session asked |
+
+The actor's session goes by a new `sid` when an impersonation starts and by
+another when it ends. Follow `actor_sid` to get from one to the next: these are
+switches, so the log has no `session.established` or `session.ended` for them.
 
 The reason is 1 to 200 printable characters. It is stored in the session and
 written to the audit log, so use a ticket number, not a description of the

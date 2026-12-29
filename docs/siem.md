@@ -75,6 +75,7 @@ A session cookie was used from another browser, and the session ended. As OCSF:
   "disposition_id": 24,
   "disposition": "Access Revoked",
   "user": {"uid": "42"},
+  "session": {"uid": "5c18b8afe84d4777"},
   "service": {"name": "shop"},
   "src_endpoint": {"uid": "9f86d081884c7d659a2feaa0c55ad015"},
   "metadata": {
@@ -113,6 +114,7 @@ And as ECS:
   "related": {"user": ["42"], "hash": ["9f86d081884c7d659a2feaa0c55ad015"]},
   "session_armor": {
     "ip_hash": "9f86d081884c7d659a2feaa0c55ad015",
+    "sid": "5c18b8afe84d4777",
     "factors": ["user_agent"]
   }
 }
@@ -131,6 +133,8 @@ logger keeps its text and its traceback.
 
 | Event | OCSF | ECS category, type |
 | --- | --- | --- |
+| `session.established` | `Authentication: Logon` | `authentication` and `session`, `start` |
+| `session.refused` | `Authentication: Logon` | `authentication` and `session`, `start` |
 | `session.terminated` | `Authentication: Logoff` | `session`, `end` |
 | `session.ended` | `Authentication: Logoff` | `session`, `end` |
 | `session.binding_changed` | `Authentication: Binding Changed` | `session`, `info` |
@@ -142,17 +146,19 @@ logger keeps its text and its traceback.
 | `request.completed` | `HTTP Activity`, by its method | `web`, `access` |
 | `request.failed` | `HTTP Activity`, by its method | `web`, `error` |
 
-`request.*` events come from Django's `AuditMiddleware`; the other adapters
-write the `session.*` ones.
+`request.*` events come from Django's `AuditMiddleware`; every adapter writes the
+`session.*` ones. A `session.established` with `first_use` is in the category
+`session` alone: a request bound the session, and nobody signed in with it.
 
 An event that your own code writes to the logger becomes a `Base Event` with
 its fields under `unmapped`, or an ECS event with its fields under
 `session_armor`.
 
 What SessionArmor did about it is in OCSF's `disposition`: `Access Revoked` for
-a session it ended for any reason but a timeout, `Blocked` for an impersonation
-that failed, `Detected` for a binding change that is only observed, and
-`Unauthorized` for a request answered with 401 or 403.
+a session it ended for any reason but a timeout, `Blocked` for a sign-in that
+got no session and for an impersonation that failed, `Detected` for a binding
+change that is only observed, and `Unauthorized` for a request answered with
+401 or 403.
 
 ## Where the fields go
 
@@ -161,9 +167,12 @@ that failed, `Detected` for a binding change that is only observed, and
 | `event` | `metadata.event_code` | `event.action` |
 | `uid` | `user.uid`, and `actor.user.uid` for a request | `user.id` |
 | `reason` | `status_detail` | `event.reason` |
-| `sid` | `session.uid` | `session_armor.sid` |
+| `sid` | `session.uid`, and `actor.session.uid` for a request | `session_armor.sid` |
+| `sids` | `unmapped.sids` | `session_armor.sids` |
 | `ip_hash` | `src_endpoint.uid` | `related.hash` |
 | `methods` | `auth_factors` | `session_armor.methods` |
+| `issuer` | `actor.idp.issuer` | `session_armor.issuer` |
+| `first_use` | `unmapped.first_use` | `session_armor.first_use` |
 | `signal` | `metadata.correlation_uid` | `session_armor.signal` |
 | `rid` | `http_request.uid` | `http.request.id` |
 | `method` | `http_request.http_method` | `http.request.method` |
@@ -178,7 +187,12 @@ In an [impersonated session](impersonation.md) the person who acted is
 `actor.user.uid` (OCSF) and `user.id` (ECS), and the user in whose place they
 acted is `user.uid`, or `unmapped.uid` for a request (OCSF), and
 `user.effective.id` (ECS). So a search for what a person did also finds what
-they did as someone else.
+they did as someone else. Their own session, `actor_sid`, is `actor.session.uid`
+(OCSF) and `session_armor.actor_sid` (ECS).
+
+`sid` is the same in every event of a session, from its beginning to its end,
+and in Django also in the events of its requests. Search for it to see what was
+done in a session that turns out to be stolen.
 
 The severity follows the level SessionArmor logs at: `INFO` is Informational,
 `WARNING` is Low, `ERROR` is Medium and `CRITICAL` is High. In OCSF's own words
@@ -194,6 +208,7 @@ as Kibana takes it.
 | --- | --- | --- |
 | A session cookie was used by another client, as a stolen one would be | `status_detail = "fingerprint_mismatch"` | `event.reason : "fingerprint_mismatch"` |
 | Someone altered a session's state, or two of your servers have different keys | `status_detail = "state_integrity_failure"` | `event.reason : "state_integrity_failure"` |
+| A sign-in got no session: the user has as many as they may have, or the identity provider had already ended the sign-in | `metadata.event_code = "session.refused"` | `event.action : "session.refused"` |
 | Someone began to use a user's account in their place | `metadata.event_code = "session.impersonation_started"` | `event.action : "session.impersonation_started"` |
 | A signed-in user asked for something they may not have. Count it by user | `class_uid = 4002 and disposition_id = 26` | `event.category : "web" and http.response.status_code : (401 or 403)` |
 | An audit event could not be recorded | `class_uid = 6008 and severity_id = 4` | `event.module : "session_armor" and log.level : "critical"` |
@@ -274,7 +289,8 @@ translated, with the original line.
 - **There is no client address.** An audit event holds a keyed hash of it, so a
   lookup by country or against a list of bad addresses finds nothing. To join
   an event with your proxy's log, use the request ID, which `AuditMiddleware`
-  also sends in the `X-Request-ID` response header.
+  also sends in the `X-Request-ID` response header. In Django the events of
+  sessions hold it too, once `AuditMiddleware` has given the request one.
 - **A field called `actor` names who acted.** SessionArmor writes it for
   impersonated sessions only. If a hook of yours adds a field with that name to
   ordinary requests, rename it, or the translation takes it for the same thing.

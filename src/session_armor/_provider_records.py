@@ -37,6 +37,7 @@ from .registry import (
     ProviderKeys,
     ProviderSessionRegistry,
     SessionLedger,
+    SessionLimitExceeded,
     SessionRecord,
     reserved_subject,
 )
@@ -103,6 +104,15 @@ def provider_keys(provider: ProviderSession) -> ProviderKeys:
             else _session_key(provider.issuer, provider.session_id)
         ),
     )
+
+
+def refusal_reason(error: BaseException) -> str | None:
+    """Why a sign-in got no session, as the ``session.refused`` audit event
+    says it, or ``None`` when that was a fault and nobody decided it."""
+
+    if isinstance(error, SessionLimitExceeded):
+        return "session_limit"
+    return ENDED_REASON if isinstance(error, ProviderSessionEnded) else None
 
 
 def _text(value: object, name: str) -> None:

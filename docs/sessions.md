@@ -82,18 +82,22 @@ the sessions established before the rotation (`session_ended`), also those
 whose state has been signed again with the new key. That is what you want for
 a key that may have leaked.
 
-**Sign-out and cookie-held sessions.** With the signed-cookie session backend
-nothing on the server can delete a session, so sign-out ends it only by
-removing its record: connect `forget_on_logout`, or `check --deploy` keeps
-warning (`session_armor.W014`). If the registry cannot be reached at sign-out,
-the record stays, a copy of the cookie stays valid until it times out, and the
-failure is logged at `ERROR` on the `session_armor.session` logger. The logout
-itself is never failed.
+**Sign-out.** The middleware notices when a request leaves without the session
+it came with: after `logout()`, after `request.session.flush()`, and when
+somebody else signs in on the same browser, where Django replaces the session
+and sends no `user_logged_out`. It then removes the record and writes the
+[audit event](#audit-events). It does not look at sessions on an exempt path.
+`forget_on_logout` does the same for every `logout()`, wherever it is called,
+so leave it connected.
 
-Sign a user out before another signs in on the same browser. Django replaces
-the session when a different user logs in without sending `user_logged_out`,
-so the first user's record stays listed, and counts against their limit, until
-it idles out.
+With the signed-cookie session backend nothing on the server can delete a
+session, and removing its record is all that ends a copy of the cookie. If the
+registry cannot be reached at sign-out, the record stays, such a copy stays
+valid until it times out, and the failure is logged at `ERROR` on the
+`session_armor.session` logger. The logout itself is never failed.
+`check --deploy` warns about cookie-held sessions (`session_armor.W014`) when
+there is no registry, and when there are exempt paths and `forget_on_logout` is
+not connected.
 
 ### An "active sessions" page
 
@@ -197,10 +201,21 @@ They are read-only; deleting a record ends that session and writes a
 `session.ended` audit event. Give the delete permission only to staff who may
 sign users out. A row deleted in SQL ends the session too, without an event.
 
+### Transactions
+
 Ending a session takes effect when the database transaction that removed the
-record commits. Inside a transaction that is rolled back (`ATOMIC_REQUESTS`
-and a view that then fails), `end_session()` has returned `True` and written
-its audit event, and the session lives on.
+record commits. If it is rolled back (`ATOMIC_REQUESTS` and a view that then
+fails), `end_session()` has returned `True` and the session lives on. The same
+holds for a session that a sign-in ended to keep the limit. So the audit
+events of sessions that are ended this way are written once the transaction
+has committed, and not at all if it is rolled back. Django stops at the first
+`on_commit` callback that raises: if one of yours does, the later ones do not
+run, and the event is missing although the session is over. Its `TestCase`
+never commits, so a test that looks for these events has to
+[ask for them](testing.md#audit-events-in-djangos-testcase).
+
+A sign-out is not taken back. The browser has lost the session all the same,
+so the middleware removes the record again once the view has failed.
 
 Leave the isolation level at `READ COMMITTED`, which Django uses on
 PostgreSQL, MySQL and MariaDB unless you change it. Under `REPEATABLE READ` a
@@ -282,13 +297,11 @@ Either way each ended session is audited as `session.ended` with the reason
 `session_limit`. Between the first commit and the last, the user can be over
 the limit for that moment; do not use the limit as an exact licence counter.
 
-A registry of your own that writes inside such a transaction needs one more
-method for this, `after_commit(callback) -> bool`: with a transaction open,
-arrange for `callback()` to run when it has committed and return `True`;
-otherwise return `False`. Without it, simultaneous sign-ins leave the user
-over the limit, and with `"refuse"` they stay over it until sessions end.
-`SessionLedger.settle(subject, now)` applies the limit to what is stored, for
-a store that has to do this some other way.
+A registry of your own that writes inside such a transaction needs
+[one more method](#your-own-store) for this, `after_commit`. Without it,
+simultaneous sign-ins leave the user over the limit, and with `"refuse"` they
+stay over it until sessions end. `SessionLedger.settle(subject, now)` applies
+the limit to what is stored, for a store that has to do this some other way.
 
 ## Settings
 
@@ -366,6 +379,24 @@ the store you write to: a replica that lags can show an ended session as live.
 `InMemorySessionRegistry` is the reference implementation, for tests and
 single-process applications. It deletes its old records itself.
 
+**Keep what you were told, whatever becomes of the request.** Best is a store
+that commits each write by itself, in a connection of its own if need be. One
+that writes in the application's transaction forgets, when that is rolled
+back, that a user has just signed out: the record is there again, and with it
+every copy of a session cookie. The Django middleware then removes it again.
+Nothing does that in Flask, Starlette or your own adapter. If the store has to
+share the transaction, add a method that says when it has committed:
+
+```python
+    def after_commit(self, callback: Callable[[], None]) -> bool:
+        """With a transaction open, arrange for callback() to run when it has
+        committed, and return True. Otherwise return False."""
+```
+
+SessionArmor applies the session limit again at that moment, when the records
+of simultaneous sign-ins can be seen, and only then writes the audit events of
+the sessions that were ended through the registry.
+
 **Drop old records, but never early.** A record that is dropped while it still
 counts signs a user out, or lets back in what was ended: some records stand for
 a sign-out, and are dated ahead for that reason. So go by the record's own
@@ -427,7 +458,7 @@ guard = SessionGuard(
 | `guard.end_all_sessions(subject)` | End every session |
 | `guard.credential_changed(subject, keep=None, credential="password")` | After a password or second factor changed: end every session except `keep`, audited as `credential_changed` |
 | `guard.end_provider_sessions(issuer, subject=..., session_id=...)` | After an identity provider ended a user or a session of its own: see [Sign-outs an identity provider orders](identity-provider.md) |
-| `guard.sign_out(session, identity)` | At logout: remove the record and the state. `False` when the registry failed |
+| `guard.sign_out(session, identity, client)` | At logout: remove the record and the state. `False` when the registry failed |
 | `guard.prune_sessions()` | In a scheduled job: delete the records of sessions that can no longer be used, from a registry that has a `prune` method |
 
 The adapters wrap the last one: `sign_out_session(request, identity)` in
@@ -435,6 +466,12 @@ The adapters wrap the last one: `sign_out_session(request, identity)` in
 Call it before clearing the session. These frameworks keep the session in a
 signed cookie, so a `False` result means a copy of that cookie stays valid
 until the record expires: log it, and retry or tell the user.
+
+Both adapters also notice when a request drops its session without that call,
+by clearing it or by storing another user's in its place, and end it. In
+Starlette and FastAPI that is when the answer begins, which is when the cookie
+is written. A view that raises an exception stores nothing there, and the
+browser keeps its session.
 
 Take `subject` from the verified session, never from the request's data:
 
@@ -502,29 +539,83 @@ session ends without SessionArmor's state in the session: after
 
 ## Audit events
 
-Ending a session writes a `session.ended` event to the audit logger, sealed
-when an audit signing key is set:
+The audit log has the beginning and the end of every session, in Django, Flask,
+FastAPI and Starlette, with or without a registry:
+
+| Event | When |
+| --- | --- |
+| `session.established` | A session began |
+| `session.refused` (a warning, `AUDIT_DENIED`) | A sign-in got no session |
+| `session.ended` | A session ended because somebody wanted it to: its user, another sign-in, an administrator, a changed credential, the limit, the identity provider |
+| `session.terminated` | SessionArmor refused a session and ended it: its reasons are in the [README](../README.md#customizing-audit-logging) |
+
+They are sealed when an audit signing key is set, and a session goes by the
+same `sid` in all of them, so the log answers when a stolen session began, what
+ended it, and which others there were:
 
 | Field | Value |
 | --- | --- |
-| `reason` | `ended_on_request` (a user or administrator ended it), `session_limit`, `credential_changed`, or `identity_provider` (*new after 1.2*) |
-| `credential` | With `credential_changed`: what changed, as the application named it (`password`, `password_reset`, `mfa_removed`) |
 | `uid` | The subject |
-| `sid` | The first 16 characters of the session identifier, enough to match a record without naming the whole identifier |
-| `count` | With `ended_on_request` for several sessions at once: how many |
+| `sid` | The first 16 characters of the session identifier, enough to match a record without naming the whole identifier. Not in `session.refused`, where there is no session, and not in a `session.terminated` whose state did not verify, because nothing then says which session it was |
+| `ip_hash` | The keyed pseudonym of the client's address, in the events that the session's own request caused |
+| `rid` | In Django, the identifier of the request that did it, as `AuditMiddleware` writes it for the request itself. Not for what happened before that middleware ran |
+
+`session.established` also has:
+
+| Field | Value |
+| --- | --- |
+| `methods` | How the user signed in, if the sign-in [said so](step-up.md) |
+| `issuer` | The [identity provider](identity-provider.md) that the sign-in came from, if it was recorded |
+| `first_use` | `true` for a session that no sign-in established: a request bound it, which `SESSION_ARMOR_REQUIRE_ESTABLISH = False` allows |
+
+Before you set `SESSION_ARMOR_REQUIRE_ESTABLISH = True`, look for events with
+`first_use`. Once the sessions from before SessionArmor are gone, each one comes
+from a way to sign in that does not call `establish()`. Its users would then be
+sent back to the login page.
+
+`session.refused` has a `reason`: `session_limit`, with
+`SESSION_ARMOR_SESSION_LIMIT_ACTION = "refuse"`, or `identity_provider` when the
+provider had ended the sign-in before it was complete.
+
+`session.ended` has:
+
+| Field | Value |
+| --- | --- |
+| `reason` | `signed_out`: the browser has no session any more. `replaced`: it has another one, because somebody signed in. `ended_on_request`: a user or an administrator ended it from elsewhere. `session_limit`, `credential_changed`, or `identity_provider` |
+| `count` | How many sessions ended |
+| `sids` | In place of `sid`, when there were several: the first hundred of them |
+| `credential` | With `credential_changed`: what changed, as the application named it (`password`, `password_reset`, `mfa_removed`) |
 | `signal` | With `identity_provider`: the identifier (`jti`) of the message that ended it, as in the `session.provider_signal` event ([its fields](identity-provider.md#audit-events)) |
 | `impersonations` | Present when impersonated sessions of the subject were ended as well: how many were still running. They are not in `count` |
 | `actor` | Present when an impersonated session asked: who was using it |
 
-The ended session's own next request is then recorded as `session.terminated`
-with the reason `session_ended`. When ending several sessions fails part of the
-way, the event counts the sessions that were ended before the failure.
+A session that was ended from elsewhere is refused at its next request, which
+is recorded as `session.terminated` with the reason `session_ended`. When ending
+several sessions fails part of the way, the event has the sessions that were
+ended before the failure.
+
+What to know when you read them:
+
+- **A session that nobody uses again has no end in the log.** It is over after
+  the idle timeout, and `session.terminated` with `idle_timeout` is written only
+  if its cookie comes back.
+- **In Django a request's own sign-in is written once the view has answered.**
+  A login that establishes its session twice is one event. One whose view fails
+  is none, because Django stores no session for an answer of 500 or above.
+- **On an exempt path the middleware does not look.** There a sign-out is
+  recorded by `forget_on_logout`, and a session that a view drops in any other
+  way is not recorded.
+- **Without a registry nobody knows whether a session was ended before.** A copy
+  of a cookie-held session goes on, and signing out of the copy as well is a
+  second `session.ended` with the same `sid`.
+- **An event that cannot be written changes nothing.** The session began or ended
+  all the same, and a `CRITICAL` record on the audit logger takes its place.
 
 Recording an authentication method writes `session.authentication_recorded`;
 see [Step-up authentication](step-up.md#state-and-audit). A session used in a
 user's place lives on the record of the person using it and writes
 `session.impersonation_started` and `session.impersonation_ended`; see
-[Impersonation](impersonation.md#with-a-session-registry).
+[Impersonation](impersonation.md#audit-events).
 
 ## Network binding
 

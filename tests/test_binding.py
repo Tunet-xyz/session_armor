@@ -432,8 +432,9 @@ def test_observe_changes_nothing_else_that_ends_a_session(caplog) -> None:
             "state_integrity_failure"
         )
     # A session that ends is reported as ended, not as an observed change.
-    assert [entry["event"] for _, _, entry in events(caplog)] == ["session.terminated"] * 3
-    assert all("factors" not in entry for _, _, entry in events(caplog))
+    seen = [entry for _, _, entry in events(caplog) if entry["event"] != "session.established"]
+    assert [entry["event"] for entry in seen] == ["session.terminated"] * 3
+    assert all("factors" not in entry for entry in seen)
 
 
 def test_observe_does_not_report_a_change_for_a_session_the_registry_ended(caplog) -> None:

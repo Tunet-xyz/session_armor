@@ -242,6 +242,10 @@ def test_a_logout_token_ends_the_sessions_of_that_session_and_no_other(site, aud
     same_browser_again = site.sign_in(session_id=SID, ago=30)
     another = site.sign_in(session_id="another")
     somebody = site.sign_in(BOB, subject="bob-at-idp", session_id="third")
+    names = [site.guard.session_identifier(s, ALICE)[:16] for s in (named, same_browser_again)]
+    began = [entry for entry in audit if entry["event"] == "session.established"]
+    assert [entry["issuer"] for entry in began] == [ISSUER] * 4
+    assert [entry["sid"] for entry in began][:2] == names
 
     response = site.logout()
 
@@ -249,7 +253,12 @@ def test_a_logout_token_ends_the_sessions_of_that_session_and_no_other(site, aud
     assert response.headers["Cache-Control"] == "no-store"
     assert not site.alive(named) and not site.alive(same_browser_again)
     assert site.alive(another) and site.alive(somebody, BOB)
-    ended, signal = [entry for entry in audit if entry["event"] != "session.terminated"]
+    ended, signal = [
+        entry
+        for entry in audit
+        if entry["event"] not in ("session.established", "session.terminated")
+    ]
+    assert sorted(ended.pop("sids")) == sorted(names)
     assert ended == {
         "event": "session.ended",
         "reason": "identity_provider",

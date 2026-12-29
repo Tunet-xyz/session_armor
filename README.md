@@ -17,7 +17,7 @@ session layer.
 
 | Middleware | Purpose |
 |-----------|---------|
-| `SessionSecurityMiddleware` | Keyed continuity binding, validated absolute/idle timeouts, claim drift detection, typed assurance evidence, and an audit event for each terminated session |
+| `SessionSecurityMiddleware` | Keyed continuity binding, validated absolute/idle timeouts, claim drift detection, typed assurance evidence, and audit events for the beginning and the end of each session |
 | `AuditMiddleware` | Structured, privacy-aware security audit events for authenticated request outcomes |
 | `GateMiddleware` | Typed, identity-bound workflow gates with bounded, revocation-aware caching |
 
@@ -48,6 +48,11 @@ provider's message (OpenID Connect back-channel logout, CAEP and RISC security
 events, or Global Token Revocation, which Okta calls Universal Logout), checks
 it, and ends the sessions it names; see
 [Sign-outs an identity provider orders](https://github.com/Tunet-xyz/session_armor/blob/main/docs/identity-provider.md).
+
+The audit log now has the whole life of a session: when it began and how the
+user signed in, which requests were made in it, and when and why it ended,
+under one identifier. A stolen session's story is one search away, also in a
+SIEM; see [Audit events](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md#audit-events).
 
 New here? The [notes example](https://github.com/Tunet-xyz/session_armor/tree/main/examples/notes)
 is a small Django project that uses SessionArmor and AccessGate together, with a
@@ -236,7 +241,7 @@ arrives.
 | `session_armor.W011` | `SESSION_COOKIE_HTTPONLY` is not `True` |
 | `session_armor.W012` | `SESSION_COOKIE_SAMESITE` is not `'Lax'` or `'Strict'` |
 | `session_armor.W013` | The state key or audit pepper is shorter than 32 bytes |
-| `session_armor.W014` | Signed-cookie sessions cannot be ended at sign-out: no `get_sessions_valid_after()`, and no session registry with `forget_on_logout` connected |
+| `session_armor.W014` | Signed-cookie sessions cannot be ended at sign-out: no `get_sessions_valid_after()` and no session registry; or there is a registry, but also exempt paths, and `forget_on_logout` is not connected |
 | `session_armor.W015` | `SESSION_ARMOR_REQUIRE_ESTABLISH` is `False` (first use binds the session) |
 | `session_armor.W016` | Django is behind a proxy but `SESSION_ARMOR_TRUSTED_PROXY_DEPTH` is `0` and no `SESSION_ARMOR_CLIENT_IP_HEADER` is set |
 | `session_armor.W017` | `SESSION_ARMOR_REQUIRE_BINDING` is `False` |
@@ -385,8 +390,10 @@ from django.contrib.auth.signals import user_logged_in
 user_logged_in.connect(MySessionSecurity.establish_on_login)
 ```
 
-With every login bound, set `SESSION_ARMOR_REQUIRE_ESTABLISH = True`. An
-authenticated session that was never established is then terminated
+With every login bound, set `SESSION_ARMOR_REQUIRE_ESTABLISH = True`. (The audit
+log shows whether every login is: a `session.established` event with
+`"first_use":true` is a session that a request bound, and no login. *New after
+1.2.*) An authenticated session that was never established is then terminated
 (`session_not_established`) instead of being bound to whichever client presents
 its cookie first. Roll it out after the receiver or the `establish()` call is
 live, since sessions without SessionArmor state are signed out once. A login
@@ -569,17 +576,35 @@ carries `actor`, the subject of the person using it, next to the user's
 it. On every other request `actor` is not written and stays a field name of
 your own.
 
+*New after 1.2.* `sid` names the session a request was made in, as the events
+below do, so one search finds what was done in a session. It is there when
+`SessionSecurityMiddleware` is. A `sid` that your own `get_user_identity()` or
+`get_extra_fields()` returns is written in its place.
+
 Events go to the `security.audit` logger: 5xx at `ERROR`, 401/403 at
 `WARNING`, other 4xx at `INFO`, and everything else at `DEBUG`. Configure that
 logger in `LOGGING` (or override `get_log_level()`); under Django's default
 logging, successful requests produce no visible audit line.
 
-`SessionSecurityMiddleware` records every session it terminates on the same
-logger, whatever the middleware order: one `session.terminated` event with the
-`reason`, the `uid` from its `get_subject_identifier()`, and the keyed
+`SessionSecurityMiddleware` records on the same logger, whatever the middleware
+order, how each session begins and ends:
+
+| Event | When |
+| --- | --- |
+| `session.established` (*new after 1.2*) | A user signed in, with the methods they used if the sign-in names them |
+| `session.refused` (*new after 1.2*) | A sign-in got no session: the session limit, or the identity provider had ended it |
+| `session.ended` (*new after 1.2*) | A sign-out, or another way in which somebody ended the session |
+| `session.terminated` | SessionArmor refused the session and ended it |
+
+Each has the `uid` from `get_subject_identifier()`, the `sid`, and the keyed
 `ip_hash` that request events carry, never a path, User-Agent, or raw address.
-Timeouts (`idle_timeout`, `absolute_timeout`) are logged at `INFO`. Every other
-reason is logged at `WARNING` with the `AUDIT_DENIED` prefix:
+[The guide](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md#audit-events)
+has their other fields and what to know when you read them. FastAPI, Starlette
+and Flask write the same events.
+
+A `session.terminated` event names the `reason`. Timeouts (`idle_timeout`,
+`absolute_timeout`) are logged at `INFO`. Every other reason is logged at
+`WARNING` with the `AUDIT_DENIED` prefix:
 `fingerprint_mismatch`, `claim_drift`, `state_integrity_failure`,
 `session_evaluation_error`, `session_not_established` (only with
 `SESSION_ARMOR_REQUIRE_ESTABLISH`), `session_revoked` (only with
@@ -590,11 +615,11 @@ unsupported, malformed, or future-dated session state (`partial_security_state`,
 `future_security_state`). State is verified before its timestamps are read, so
 altered state is a `state_integrity_failure`, never a timeout.
 
-`AuditMiddleware`'s hooks do not apply to this event. If your `AuditMiddleware`
-subclass changes `logger_name`, set the same name as `audit_logger_name` on
-your `SessionSecurityMiddleware` subclass. If the event cannot be built, a
-`CRITICAL` record on the audit logger takes its place, and the session still
-ends.
+`AuditMiddleware`'s hooks do not apply to these events. If your
+`AuditMiddleware` subclass changes `logger_name`, set the same name as
+`audit_logger_name` on your `SessionSecurityMiddleware` subclass. If an event
+cannot be built, a `CRITICAL` record on the audit logger takes its place, and
+the session still begins or ends.
 
 ### Audit events for a SIEM: OCSF and ECS
 
@@ -622,8 +647,8 @@ becomes and which rules to start with.
 
 ### Tamper-evident audit events
 
-Set a signing key and every audit line, request events and session
-terminations alike, is sealed:
+Set a signing key and every audit line, about requests and sessions alike, is
+sealed:
 
 ```python
 SESSION_ARMOR_AUDIT_SIGNING_KEY = os.environ["AUDIT_SIGNING_KEY"]  # at least 32 bytes

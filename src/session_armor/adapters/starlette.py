@@ -30,6 +30,7 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .._primitives import clear_site_data_value, path_is_exempt
+from .._served import Watch
 from ..assurance import SessionAssurance
 from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
@@ -123,6 +124,10 @@ class SessionArmorMiddleware:
     factors that changed (empty when they cannot be told). It may be ``async``;
     the request continues whatever it returns or raises.
 
+    A session that an endpoint cleared, or replaced with another user's,
+    without calling :func:`sign_out_session` ends when the response starts:
+    its registry record is removed and the audit log says so.
+
     A WebSocket handshake cannot store session changes (there is no response
     to carry a cookie), so it is accepted only for a session that an HTTP
     request or :func:`establish_session` already bound, and a refused
@@ -181,9 +186,32 @@ class SessionArmorMiddleware:
         self.evaluate_in_thread = evaluate_in_thread
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] not in ("http", "websocket"):
-            await self.app(scope, receive, send)
+        if scope["type"] != "http":
+            # A WebSocket stores nothing the application does to the session.
+            if scope["type"] == "websocket":
+                await self._serve(scope, receive, send)
+            else:
+                await self.app(scope, receive, send)
             return
+        watch = Watch(lambda: scope.get("session"))
+
+        async def send_when_settled(message: Message) -> None:
+            # The session middleware stores the session as it is now.
+            if message["type"] == "http.response.start" and watch.dropped():
+                connection = HTTPConnection(scope)
+
+                def settle() -> None:
+                    self.guard._end_dropped(watch, lambda: self._origin(connection))
+
+                await run_in_threadpool(settle) if self.evaluate_in_thread else settle()
+            await send(message)
+
+        try:
+            await self._serve(scope, receive, send_when_settled)
+        finally:
+            watch.close()
+
+    async def _serve(self, scope: Scope, receive: Receive, send: Send) -> None:
         state = scope.setdefault("state", {})
         state["session_assurance"] = SessionAssurance.unverified("not_evaluated")
         scope[_SCOPE_KEY] = self
@@ -261,7 +289,13 @@ class SessionArmorMiddleware:
         await self.app(scope, receive, send_with_headers)
 
     def context(self, connection: HTTPConnection) -> ClientContext:
-        factors = None if self.client_factors is None else self.client_factors(connection)
+        return self._origin(
+            connection, None if self.client_factors is None else self.client_factors(connection)
+        )
+
+    def _origin(
+        self, connection: HTTPConnection, factors: Mapping[str, str] | None = None
+    ) -> ClientContext:
         return client_context(
             connection,
             factors=factors,
@@ -423,15 +457,18 @@ def sign_out_session(connection: HTTPConnection, identity: SessionIdentity) -> b
     """Forget this session's binding and its registry record. Call it at logout.
 
     Call it before clearing the session: it needs the state to find the
-    record. Clearing the rest of the session is the application's job.
-    Returns False when the registry failed and the record could not be
-    removed: a copy of a cookie-held session then stays valid until it expires.
+    record. Clearing the rest of the session is the application's job. The
+    audit log says that the user signed out. Returns False when the registry
+    failed and the record could not be removed: a copy of a cookie-held
+    session then stays valid until it expires.
     """
 
     middleware = _middleware(connection)
     if "session" not in connection.scope:
         raise SessionConfigurationError("sign_out_session needs a session middleware.")
-    return middleware.guard.sign_out(connection.scope["session"], identity)
+    return middleware.guard.sign_out(
+        connection.scope["session"], identity, middleware._origin(connection)
+    )
 
 
 def require_trusted_session(

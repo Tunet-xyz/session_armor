@@ -90,9 +90,11 @@ def test_the_table_of_events_is_complete_and_right() -> None:
             event, document = both(sample)
             (told,) = CELL.findall(ocsf)
             assert told == (event["type_name"] if ":" in told else event["class_name"])
-            category, kind = CELL.findall(ecs)
+            *categories, kind = CELL.findall(ecs)
+            if sample.get("first_use"):
+                categories = ["session"]  # the text says so
             assert (document["event"]["category"], document["event"]["type"]) == (
-                [category],
+                categories,
                 [kind],
             )
 
@@ -102,7 +104,7 @@ def test_the_table_of_fields_is_complete_and_right() -> None:
     # The text and the impersonation guide have the others.
     written = {name for event in EVENTS.values() for name in event} - {"invoice"}
     others = {"actor", "why", "expires_at", "count", "credential", "impersonations"}
-    others |= {"type", "issuer", "issued_at"}
+    others |= {"type", "issued_at", "actor_sid"}
     assert rows.keys() == written - others
 
     for field, (ocsf, ecs) in rows.items():
@@ -129,6 +131,10 @@ def test_the_table_of_fields_is_complete_and_right() -> None:
                 in_ecs = value
             assert value in in_ocsf, (field, sample)
             assert in_ecs in (value, [value]), (field, sample)
+
+    acted, document = both(EVENTS["impersonation started"])
+    own = EVENTS["impersonation started"]["actor_sid"]
+    assert at(acted, "actor.session.uid") == at(document, "session_armor.actor_sid") == own
 
 
 # --- the rules --------------------------------------------------------------------------------
@@ -174,6 +180,7 @@ def test_each_rule_finds_what_it_says_and_nothing_else() -> None:
     expected = [
         {"stolen"},
         {"altered"},
+        {"not let in"},
         {"impersonation started"},
         {"refused", "unauthenticated"},
         {"lost"},

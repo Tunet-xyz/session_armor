@@ -120,13 +120,17 @@ def deliver(site, url: str = "/logout/", **claims):
     return http.post(url, form(logout_token(site, **claims)), content_type=FORM)
 
 
-def test_a_logout_at_the_provider_signs_the_user_out_here(site, users, caplog) -> None:
+def test_a_logout_at_the_provider_signs_the_user_out_here(
+    site, users, caplog, django_capture_on_commit_callbacks
+) -> None:
     caplog.set_level(logging.INFO, "security.audit")
     laptop = sign_in("ann", id_token(site, sid="laptop"))
     phone = sign_in("ann", id_token(site, sid="phone"))
     assert signed_in(laptop) == signed_in(phone) == "ann"
 
-    response = deliver(site, sub="ann-there", sid="laptop")
+    # A test runs in a transaction, and the events wait for it to commit.
+    with django_capture_on_commit_callbacks(execute=True):
+        response = deliver(site, sub="ann-there", sid="laptop")
 
     assert (response.status_code, response.content) == (200, b"")
     assert response["Cache-Control"] == "no-store"

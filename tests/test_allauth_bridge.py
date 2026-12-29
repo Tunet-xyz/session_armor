@@ -390,6 +390,26 @@ def audit_events(caplog) -> list[dict]:
 
 
 @pytest.mark.django_db
+def test_a_login_and_a_logout_are_one_session_in_the_audit_log(
+    registry, site, alice, caplog
+) -> None:
+    """allauth's views establish it in more than one step."""
+
+    caplog.set_level(logging.INFO, "security.audit")
+    http = browser()
+
+    sign_in(http)
+    http.get("/evidence/")
+    http.post("/accounts/logout/")
+
+    began, ended = audit_events(caplog)
+    assert (began["event"], began["uid"]) == ("session.established", str(alice.pk))
+    assert (ended["event"], ended["reason"]) == ("session.ended", "signed_out")
+    assert began["sid"] == ended["sid"]
+    assert registry.records(str(alice.pk)) == ()
+
+
+@pytest.mark.django_db
 def test_a_password_changed_through_allauth_ends_the_other_sessions(
     registry, site, alice, caplog
 ) -> None:
@@ -626,11 +646,21 @@ def test_a_provider_can_end_a_session_that_began_with_a_social_login(social_site
 
 @needs_records_of_a_user
 @pytest.mark.django_db
-def test_a_social_login_records_its_method_beside_its_provider(social_site, registry) -> None:
+def test_a_social_login_records_its_method_beside_its_provider(
+    social_site, registry, caplog
+) -> None:
+    caplog.set_level(logging.INFO, "security.audit")
     http = browser()
 
     sign_in_through(http)
 
+    # Established at the login and again for the provider: one session.
+    (began,) = audit_events(caplog)
+    assert (began["event"], began["issuer"], began["methods"]) == (
+        "session.established",
+        ISSUER,
+        ["social"],
+    )
     assert http.get("/evidence/").json()["methods"] == ["social"]
 
 
@@ -647,6 +677,9 @@ def test_a_social_login_the_provider_ended_meanwhile_is_not_established(
     # allauth's view goes on as if it had worked; the next request does not.
     assert response["Location"] == "/evidence/"
     assert "left a social login unestablished" in caplog.text
+    # The session that began a moment before the refusal never was one.
+    (refused,) = audit_events(caplog)
+    assert (refused["event"], refused["reason"]) == ("session.refused", "identity_provider")
     assert http.get("/evidence/").status_code == 302
     user = get_user_model().objects.get(email="alice@idp.example.com")
     assert registry.records(str(user.pk)) == ()

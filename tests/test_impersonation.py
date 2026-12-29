@@ -246,6 +246,7 @@ def test_only_the_named_actor_and_the_named_user_can_end_it() -> None:
 def test_starting_is_audited_with_the_reason(caplog) -> None:
     engine = guard()
     session = staff_session(engine)
+    own = engine.session_identifier(session, STAFF)
 
     with caplog.at_level(logging.INFO, logger="security.audit"):
         engine.impersonate(session, STAFF, ALICE, DESK, reason="  ticket 4711 ", now=NOW + 10)
@@ -256,6 +257,8 @@ def test_starting_is_audited_with_the_reason(caplog) -> None:
         "uid": "alice",
         "actor": "staff-7",
         "sid": engine.session_identifier(session, ALICE)[:16],
+        # The session of the actor's own that became this one.
+        "actor_sid": own[:16],
         "why": "ticket 4711",
         "expires_at": int(NOW + 910),
         "ip_hash": event["ip_hash"],

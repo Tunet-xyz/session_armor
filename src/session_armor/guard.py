@@ -13,13 +13,14 @@ termination reasons.
 
 from __future__ import annotations
 
+import functools
 import hmac
 import json
 import logging
 import secrets
 import time
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import authentication as _authentication
 from . import binding as _binding
@@ -34,6 +35,7 @@ from ._primitives import (
     binding_address,
     credential_name,
     ended_entry,
+    established_entry,
     forwarded_client_ip,
     header_client_ip,
     impersonation_entry,
@@ -41,14 +43,25 @@ from ._primitives import (
     provider_signal_entry,
     proxy_is_proved,
     proxy_network_is_too_broad,
+    refused_entry,
     sanitize_for_log,
+    short_identifier,
     validate_binding_prefixes,
     validate_client_ip_header,
     validate_proxy_secret,
 )
-from ._provider_records import ENDED_REASON, ProviderBook, provider_keys
+from ._provider_records import ENDED_REASON, ProviderBook, provider_keys, refusal_reason
 from ._provider_records import order as provider_order
 from ._records import IDENTIFIER_PURPOSE, SessionBook, asking_actor, refuse_reserved
+from ._served import (
+    REPLACED,
+    SIGNED_OUT,
+    Served,
+    Watch,
+    accounted_for,
+    is_watched,
+    note,
+)
 from .assurance import MAX_BINDING_FACTORS, AssuranceStatus, SessionAssurance
 from .audit_integrity import AuditSealer
 from .exceptions import SessionConfigurationError
@@ -487,7 +500,8 @@ class SessionGuard:
         ``authentication_methods`` names how the user just signed in, such as
         ``["pwd"]`` or ``["pwd", "otp"]``. SessionArmor does not verify them:
         pass only what your login verified. They reach evidence with the time
-        of this call (see :meth:`record_authentication`).
+        of this call (see :meth:`record_authentication`), and the
+        ``session.established`` audit event that this writes.
 
         With a registry and ``session_limit_action="refuse"``, raises
         :class:`~session_armor.registry.SessionLimitExceeded` when the user
@@ -643,6 +657,7 @@ class SessionGuard:
             # The second: no impersonating from an impersonated session.
             raise PermissionError(refusal)
         self._report_observed(session, actor, client, notes)
+        own = self._session_id(session, actor.subject, notes)
         started = float(session["_sa_started_at"])  # type: ignore[arg-type]
         found = _authentication.stored(session)
         grant = _impersonation.Grant(
@@ -664,13 +679,17 @@ class SessionGuard:
             claims_mac=self._claims_mac(target),
             grant=grant,
             refusal=refusal,
+            failed=lambda: self._audit_impersonation(
+                "session.impersonation_failed", target.subject, client, own, grant
+            ),
         )
         self._audit_impersonation(
             "session.impersonation_started",
-            target,
+            target.subject,
             client,
             identifier,
             grant,
+            actor_session=own,
         )
 
     def end_impersonation(
@@ -720,7 +739,7 @@ class SessionGuard:
         self._report_observed(session, target, client, notes)
         ended = self._session_id(session, target.subject, notes)
         old_nonce = str(session["_sa_nonce"])
-        self._switch(
+        own = self._switch(
             session,
             actor,
             client,
@@ -731,6 +750,9 @@ class SessionGuard:
             claims_mac=grant.actor_claims_mac,
             events=grant.actor_events,
             refusal=refusal,
+            failed=lambda: self._audit_impersonation(
+                "session.impersonation_failed", target.subject, client, ended, grant
+            ),
         )
         try:
             if self._book is not None:
@@ -739,7 +761,14 @@ class SessionGuard:
             # It names a session that no longer exists. It is counted by
             # nothing once the impersonation's own deadline has passed.
             logger.warning("SessionArmor could not remove a session record", exc_info=True)
-        self._audit_impersonation("session.impersonation_ended", target, client, ended, grant)
+        self._audit_impersonation(
+            "session.impersonation_ended",
+            target.subject,
+            client,
+            ended,
+            grant,
+            actor_session=own,
+        )
         return self.evaluate(session, actor, client, now=current)
 
     def _switch(
@@ -754,6 +783,7 @@ class SessionGuard:
         now: float,
         claims_mac: str,
         refusal: str,
+        failed: Callable[[], None],
         grant: _impersonation.Grant | None = None,
         events: _authentication.AuthenticationEvents = (),
     ) -> str:
@@ -763,10 +793,11 @@ class SessionGuard:
         verified as ``record``, moves to the new nonce: a copy of the state
         that is replaced stops working, and the session limit is not applied
         to a session that already counted. Returns the session's new
-        identifier.
+        identifier. ``failed`` is called when a failure ended the session.
         """
 
         binding = self._binding_mac(client)
+        old_nonce = session.get("_sa_nonce")
         nonce = secrets.token_hex(32)
         if self._book is not None and not self._book.move(str(record), nonce, owner):
             # Ended between the verification and here.
@@ -803,8 +834,13 @@ class SessionGuard:
                     )
                 except Exception:
                     logger.warning("SessionArmor could not remove a session record", exc_info=True)
+            accounted_for(old_nonce)
+            failed()
             raise
-        return self._mac(IDENTIFIER_PURPOSE, (nonce, owner))
+        accounted_for(old_nonce)
+        identifier = self._mac(IDENTIFIER_PURPOSE, (nonce, owner))
+        note(session, Served(identity.subject, nonce, identifier, grant))
+        return identifier
 
     def session_identifier(
         self, session: Mapping[str, object], identity: SessionIdentity
@@ -852,7 +888,9 @@ class SessionGuard:
 
         ended = self._registry_book().ledger.end(refuse_reserved(subject), session_identifier)
         if ended:
-            self._audit_ended(subject, session_identifier, "ended_on_request")
+            self._when_final(
+                lambda: self._audit_ended(subject, (session_identifier,), "ended_on_request")
+            )
         return ended
 
     def end_other_sessions(
@@ -986,22 +1024,20 @@ class SessionGuard:
                 user, None, reason=ENDED_REASON, now=current, only=only, signal=signal_id
             )
 
-        def report(owner: str, identifiers: Sequence[str]) -> None:
-            self._audit_ended(
-                owner,
-                identifiers[0] if len(identifiers) == 1 else None,
-                ENDED_REASON,
-                count=len(identifiers),
-                signal=signal_id,
+        def report(owner: str, identifiers: list[str]) -> None:
+            self._when_final(
+                lambda: self._audit_ended(owner, identifiers, ENDED_REASON, signal=signal_id)
             )
 
         count = self._provider_book().end(order, current, end_user=end_user, report=report)
-        self._audit(
-            lambda: provider_signal_entry(
-                signal_type, order.issuers[0], signal_id, order.issued_at, count
-            ),
-            routine=True,
-            what="an identity provider's signal",
+        self._when_final(
+            lambda: self._audit(
+                lambda: provider_signal_entry(
+                    signal_type, order.issuers[0], signal_id, order.issued_at, count
+                ),
+                routine=True,
+                what="an identity provider's signal",
+            )
         )
         return count
 
@@ -1031,11 +1067,18 @@ class SessionGuard:
             )
         return seen
 
-    def sign_out(self, session: MutableMapping[str, object], identity: SessionIdentity) -> bool:
+    def sign_out(
+        self,
+        session: MutableMapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext | None = None,
+    ) -> bool:
         """Remove this session's record and its state. Call it at logout.
 
         Without a registry it only discards the state. The rest of the session
-        mapping is the application's to clear.
+        mapping is the application's to clear. The audit log says that the
+        user signed out: ``session.ended`` with the reason ``signed_out``,
+        with the pseudonym of the address when ``client`` is given.
 
         Returns False when the record could not be removed because the
         registry failed. The state is discarded all the same, but a copy of a
@@ -1044,11 +1087,12 @@ class SessionGuard:
         """
 
         self._check_identity(identity)
-        removed = True
-        if self._ledger is not None:
-            removed = self._forget(session, identity, level=logging.ERROR)
+        served = self._held(session, identity)
+        found = self._forget(session, identity, level=logging.ERROR)
         self.discard_state(session)
-        return removed
+        if served is not None:
+            self._report_end(served, SIGNED_OUT, client, found)
+        return found is not None
 
     def evaluate(
         self,
@@ -1085,7 +1129,7 @@ class SessionGuard:
                     # No trust on first use: only establish() binds a session.
                     violation = "session_not_established"
                 else:
-                    self._init(session, identity, client, current)
+                    self._init(session, identity, client, current, first_use=True)
             if violation is None:
                 violation = self._validate(
                     session, identity, client, current, notes, rebind=True
@@ -1096,6 +1140,17 @@ class SessionGuard:
                     session["_sa_seen_at"] = current
                     session["_sa_state_mac"] = self._state_mac(session, identity)
                 assurance = self._assurance(session, identity, client, current, notes)
+                if is_watched(session):
+                    grant = _impersonation.stored(session)
+                    note(
+                        session,
+                        Served(
+                            identity.subject,
+                            str(session["_sa_nonce"]),
+                            assurance.session_identifier,
+                            grant if isinstance(grant, _impersonation.Grant) else None,
+                        ),
+                    )
         except SessionConfigurationError:
             raise
         except Exception:
@@ -1111,6 +1166,9 @@ class SessionGuard:
                 return SessionVerdict(assurance, binding_changed=True, changed_factors=changed)
             return SessionVerdict(assurance)
         reason = violation or "session_evaluation_error"
+        # Before its record and its state go.
+        identifier = self._audited_name(session, notes)
+        accounted_for(notes.get("nonce"))
         if self._ledger is not None and (
             reason in _RECORD_ENDING_REASONS or reason == "session_ended"
         ):
@@ -1129,6 +1187,7 @@ class SessionGuard:
             reason,
             changed if reason == "fingerprint_mismatch" else (),
             actor if isinstance(actor, str) else None,
+            identifier,
         )
         return SessionVerdict(SessionAssurance.unverified(reason), reason)
 
@@ -1183,6 +1242,118 @@ class SessionGuard:
             return self._book.known_as(nonce, owner)
         return self._mac(IDENTIFIER_PURPOSE, (nonce, owner))
 
+    def _name(self, nonce: str, owner: str) -> str | None:
+        """What evidence called a session, or ``None`` when nobody can tell:
+        its record is gone and more than one key could have named it."""
+
+        if self._book is not None:
+            return self._book.named(nonce, owner)
+        return self._mac(IDENTIFIER_PURPOSE, (nonce, owner))
+
+    def _audited_name(
+        self, session: Mapping[str, object], notes: Mapping[str, object]
+    ) -> str | None:
+        """What the audit event of a termination calls the session. ``None`` for
+        state that did not verify: it could name any session."""
+
+        owner = notes.get("owner")
+        if not isinstance(owner, str):
+            return None
+        try:
+            return self._name(str(session["_sa_nonce"]), owner)
+        except Exception:
+            logger.warning("SessionArmor could not name a terminated session", exc_info=True)
+            return None
+
+    def _held(
+        self, session: Mapping[str, object], identity: SessionIdentity
+    ) -> Served | None:
+        """The session this mapping holds, or ``None`` unless its state is
+        authentic and ``identity``'s. Whether it is still good is not asked."""
+
+        try:
+            nonce, mac = session.get("_sa_nonce"), session.get("_sa_state_mac")
+            if not isinstance(nonce, str) or not isinstance(mac, str):
+                return None
+            if self._verified_with(lambda key: self._state_mac(session, identity, key), mac) is None:
+                return None
+            # The state MAC covers the grant's, which covers the grant.
+            grant = _impersonation.stored(session)
+            if isinstance(grant, str):
+                return None
+            if grant is not None:
+                found = grant
+                granted = self._verified_with(
+                    lambda key: self._impersonation_mac(nonce, identity, found, key),
+                    str(session[_impersonation.MAC_KEY]),
+                )
+                if granted is None:
+                    return None
+        except Exception:
+            return None
+        served = Served(identity.subject, nonce, None, grant)
+        try:
+            return replace(served, identifier=self._name(nonce, served.owner))
+        except Exception:
+            # The registry failed. The rest is still worth saying.
+            return served
+
+    def _report_end(
+        self,
+        served: Served,
+        reason: str,
+        client: ClientContext | None,
+        found: bool | None,
+    ) -> None:
+        """Audit a session that ended in its own browser. ``found`` says whether
+        it had a record: one without was ended before, and that was audited."""
+
+        accounted_for(served.nonce)
+        if served.grant is not None:
+            self._audit_impersonation(
+                "session.impersonation_ended",
+                served.subject,
+                client,
+                served.identifier,
+                served.grant,
+            )
+        elif found is not False:
+            self._audit_ended(
+                served.subject,
+                () if served.identifier is None else (served.identifier,),
+                reason,
+                count=1,
+                client=client,
+            )
+
+    def _end_dropped(self, watch: Watch, client: Callable[[], ClientContext]) -> None:
+        """For an adapter, when a request has been answered: end the sessions
+        that its session mapping no longer holds.
+
+        The application cleared the mapping, or stored another user in it, and
+        did not call :meth:`sign_out`. Their records would stay, and with them
+        any copy of a client-held session. Nothing here raises.
+        """
+
+        try:
+            dropped = watch.dropped()
+            if not dropped:
+                return
+            reason = REPLACED if self.has_state(watch.mapping() or {}) else SIGNED_OUT
+            origin: ClientContext | None = None
+            try:
+                origin = client()
+            except Exception:
+                # Only the address is missing from the event then.
+                logger.warning("SessionArmor could not read where a request came from", exc_info=True)
+            for served in dropped:
+                found = self._remove(
+                    served.nonce, served.owner, served.subject, level=logging.ERROR
+                )
+                self._report_end(served, reason, origin, found)
+        except Exception:
+            logger.error("SessionArmor could not end a dropped session", exc_info=True)
+
     def _report_observed(
         self,
         session: Mapping[str, object],
@@ -1218,16 +1389,17 @@ class SessionGuard:
         refuse_reserved(subject)
         asked_by = asking_actor(actor)
 
-        def report(count: int, running: int) -> None:
-            self._audit_ended(
-                subject,
-                None,
-                reason,
-                count=count,
-                credential=credential,
-                impersonations=running,
-                actor=asked_by,
-                signal=signal,
+        def report(ended: list[str], running: int) -> None:
+            self._when_final(
+                lambda: self._audit_ended(
+                    subject,
+                    ended,
+                    reason,
+                    credential=credential,
+                    impersonations=running,
+                    actor=asked_by,
+                    signal=signal,
+                )
             )
 
         return self._registry_book().end_all(
@@ -1245,29 +1417,46 @@ class SessionGuard:
         identity: SessionIdentity,
         *,
         level: int = logging.WARNING,
-    ) -> bool:
-        """Remove the record of a session that is being terminated.
+    ) -> bool | None:
+        """Remove the record of the session a mapping holds, which is ending.
 
-        The mapping is cleared whatever happens here, so a registry failure is
-        logged, not raised: the record then lingers until it expires. Returns
-        whether the registry answered.
+        Returns what :meth:`_remove` does.
         """
 
+        if self._book is None:
+            return True
         try:
             nonce = session.get("_sa_nonce")
             # An impersonated session's record is its actor's. Unverified
             # state can name any actor, but a record is found only under the
             # identifier this guard's key gives this session's own nonce.
             grant = _impersonation.stored(session)
-            if self._book is not None and isinstance(nonce, str) and len(nonce) == 64:
-                if isinstance(grant, _impersonation.Grant):
-                    self._book.forget(nonce, grant.actor, identity.subject)
-                else:
-                    self._book.forget(nonce, identity.subject)
+            owner = grant.actor if isinstance(grant, _impersonation.Grant) else identity.subject
         except Exception:
             logger.log(level, "SessionArmor could not remove a session record", exc_info=True)
+            return None
+        return self._remove(nonce, owner, identity.subject, level=level)
+
+    def _remove(
+        self, nonce: object, owner: str, subject: str, *, level: int = logging.WARNING
+    ) -> bool | None:
+        """Remove the record of ``subject``'s session, which is kept under ``owner``.
+
+        The session ends whatever happens here, so a registry failure is
+        logged, not raised: the record then lingers until it expires. Returns
+        whether there was a record, ``None`` when the registry failed. Without
+        a registry the answer is yes: nothing says that the session was over.
+        """
+
+        if self._book is None:
+            return True
+        if not isinstance(nonce, str) or len(nonce) != 64:
             return False
-        return True
+        try:
+            return self._book.forget(nonce, owner, None if owner == subject else subject)
+        except Exception:
+            logger.log(level, "SessionArmor could not remove a session record", exc_info=True)
+            return None
 
     def _record(
         self,
@@ -1484,10 +1673,13 @@ class SessionGuard:
         now: float,
         methods: Sequence[str] = (),
         provider: ProviderSession | None = None,
+        first_use: bool = False,
     ) -> None:
         binding = self._binding_mac(client)
         claims = self._claims_mac(identity)
         came_from = None if provider is None else provider_keys(provider)
+        replaced = self._held(session, identity)
+        found: bool | None = True
         if self._book is not None:
             if came_from is None:
                 # Nobody said otherwise: it is still a session from the sign-in
@@ -1495,8 +1687,10 @@ class SessionGuard:
                 came_from = self._book.came_from(session.get("_sa_nonce"), identity.subject)
             # Establishing again replaces the session: its old record goes too,
             # so the same session is never counted twice against the limit.
-            self._forget(session, identity)
+            found = self._forget(session, identity)
         self.discard_state(session)
+        if replaced is not None:
+            self._report_end(replaced, REPLACED, client, found)
         session.update(
             {
                 "_sa_version": _STATE_VERSION,
@@ -1525,17 +1719,51 @@ class SessionGuard:
                 self._audit_limit(evicted)
                 if came_from is not None:
                     self._provider_book().confirm(record, self._audit_provider_ended)
-            except BaseException:
+            except BaseException as error:
                 # A session that is not registered must not stay bound.
                 self.discard_state(session)
+                self._audit_refused(identity.subject, client, error)
                 raise
+        nonce = str(session["_sa_nonce"])
+        identifier = self._mac(IDENTIFIER_PURPOSE, (nonce, identity.subject))
+        note(session, Served(identity.subject, nonce, identifier))
+        self._audit(
+            lambda: established_entry(
+                identity.subject,
+                identifier,
+                self._address(client),
+                methods=methods,
+                issuer=None if provider is None else provider.issuer,
+                first_use=first_use,
+            ),
+            routine=True,
+            what="an established session",
+        )
+
+    def _audit_refused(self, subject: str, client: ClientContext, error: BaseException) -> None:
+        """Record a sign-in that got no session, if that was a decision."""
+
+        reason = refusal_reason(error)
+        if reason is not None:
+            self._audit(
+                lambda: refused_entry(subject, reason, self._address(client)),
+                routine=False,
+                what="a refused sign-in",
+            )
 
     def _audit_limit(self, ended: Sequence[SessionRecord]) -> None:
         for record in ended:
-            self._audit_ended(record.subject, record.session_identifier, "session_limit")
+            self._when_final(
+                functools.partial(
+                    self._audit_ended,
+                    record.subject,
+                    (record.session_identifier,),
+                    "session_limit",
+                )
+            )
 
     def _audit_provider_ended(self, record: SessionRecord) -> None:
-        self._audit_ended(record.subject, record.session_identifier, ENDED_REASON)
+        self._audit_ended(record.subject, (record.session_identifier,), ENDED_REASON)
 
     def _validate(
         self,
@@ -1549,9 +1777,10 @@ class SessionGuard:
     ) -> str | None:
         """Why the session is not usable, or ``None``.
 
-        ``notes`` receives what the caller may need to know: ``record``, the
-        name of the session's registry record; ``impersonator``, once the
-        grant is verified; ``changed``, the binding factors that differ; and
+        ``notes`` receives what the caller may need to know: ``nonce``, once
+        the state is verified; ``owner``, whose the session's record is;
+        ``record``, the name of that record; ``impersonator``, once the grant
+        is verified; ``changed``, the binding factors that differ; and
         ``observed``, when a binding change was seen and not enforced. Only
         with ``rebind`` is such a session bound to this client, and reported
         by the caller, so that one change is reported once.
@@ -1587,6 +1816,10 @@ class SessionGuard:
         )
         if state is None:
             return "state_integrity_failure"
+        notes["nonce"] = nonce
+        grant = _impersonation.stored(session)
+        if grant is None:
+            notes["owner"] = identity.subject
         skew = self.config.clock_skew
         if started > now + skew or seen > now + skew:
             return "future_security_state"
@@ -1595,7 +1828,6 @@ class SessionGuard:
         )
         if violation is not None:
             return violation
-        grant = _impersonation.stored(session)
         if isinstance(grant, str):
             return grant
         granted: bool | None = True
@@ -1608,7 +1840,7 @@ class SessionGuard:
             if granted is None:
                 return "state_integrity_failure"
             # Verified: a termination may name who was using the session.
-            notes["impersonator"] = grant.actor
+            notes["impersonator"] = notes["owner"] = grant.actor
             violation = _impersonation.violation(grant, started=started, now=now, clock_skew=skew)
             if violation is not None:
                 return violation
@@ -1736,30 +1968,38 @@ class SessionGuard:
             ),
         )
 
+    def _address(self, client: ClientContext | None) -> str | None:
+        """The pseudonym of the client's address, as audit events carry it."""
+
+        ip = "" if client is None else self.client_ip(client)
+        return self.hash_ip(ip, length=32) if ip else None
+
     def _audit_impersonation(
         self,
         event: str,
-        target: SessionIdentity,
-        client: ClientContext,
-        session_identifier: str,
+        subject: str,
+        client: ClientContext | None,
+        session_identifier: str | None,
         grant: _impersonation.Grant,
+        actor_session: str | None = None,
     ) -> None:
-        """Record that an impersonation started or ended: who acted as whom,
-        the reason the actor gave and when the session ends."""
+        """Record that an impersonation started, ended or failed: who acted as
+        whom, the reason the actor gave and when the session ends."""
 
-        def entry() -> Mapping[str, object]:
-            ip = self.client_ip(client)
-            return impersonation_entry(
+        self._audit(
+            lambda: impersonation_entry(
                 event,
-                target.subject,
+                subject,
                 session_identifier,
                 grant.actor,
                 grant.reason,
                 grant.expires_at,
-                self.hash_ip(ip, length=32) if ip else None,
-            )
-
-        self._audit(entry, routine=True, what="an impersonation", denied=False)
+                self._address(client),
+                actor_session,
+            ),
+            routine=event != "session.impersonation_failed",
+            what="an impersonation",
+        )
 
     def _audit_termination(
         self,
@@ -1768,6 +2008,7 @@ class SessionGuard:
         reason: str,
         factors: Sequence[str] = (),
         impersonator: str | None = None,
+        session_identifier: str | None = None,
     ) -> None:
         """Record an invalidated session: the reason, the subject and a keyed
         address hash, never a path, User-Agent or raw address. A failure to
@@ -1776,13 +2017,15 @@ class SessionGuard:
         timeout = reason in _TIMEOUT_REASONS
 
         def entry() -> Mapping[str, object]:
-            ip = self.client_ip(client)
             event: dict[str, object] = {
                 "event": "session.terminated",
                 "reason": reason,
                 "uid": sanitize_for_log(identity.subject, max_length=500) or None,
-                "ip_hash": self.hash_ip(ip, length=32) if ip else None,
+                "ip_hash": self._address(client),
             }
+            if session_identifier is not None:
+                # Only of a session whose state verified.
+                event["sid"] = short_identifier(session_identifier)
             if factors:
                 # Which binding factors changed: names only, never a value.
                 event["factors"] = [sanitize_for_log(name, max_length=64) for name in factors]
@@ -1802,12 +2045,11 @@ class SessionGuard:
         """Record a binding change that was observed and not enforced."""
 
         def entry() -> Mapping[str, object]:
-            ip = self.client_ip(client)
             event: dict[str, object] = {
                 "event": "session.binding_changed",
                 "uid": sanitize_for_log(identity.subject, max_length=500) or None,
-                "sid": session_identifier[:16],
-                "ip_hash": self.hash_ip(ip, length=32) if ip else None,
+                "sid": short_identifier(session_identifier),
+                "ip_hash": self._address(client),
             }
             if factors:
                 event["factors"] = [sanitize_for_log(name, max_length=64) for name in factors]
@@ -1824,39 +2066,47 @@ class SessionGuard:
             return {
                 "event": "session.authentication_recorded",
                 "uid": sanitize_for_log(identity.subject, max_length=500) or None,
-                "sid": session_identifier[:16],
+                "sid": short_identifier(session_identifier),
                 "methods": list(methods),
             }
 
         self._audit(entry, routine=True, what="a recorded authentication")
 
+    def _when_final(self, act: Callable[[], None]) -> None:
+        """Call ``act``, which writes an audit event about sessions that were
+        ended through the registry, once that cannot be taken back: a
+        transaction that is rolled back brings the sessions back."""
+
+        self._registry_book().ledger.when_final(act)
+
     def _audit_ended(
         self,
         subject: str,
-        session_identifier: str | None,
+        identifiers: list[str] | tuple[str, ...],
         reason: str,
         *,
-        count: int = 1,
+        count: int | None = None,
         credential: str | None = None,
         impersonations: int = 0,
         actor: str | None = None,
         signal: str | None = None,
+        client: ClientContext | None = None,
     ) -> None:
-        """Record sessions ended through the registry: by the user, an
-        administrator, the session limit, a changed credential or an identity
-        provider. ``sid`` is a prefix of the session identifier, enough to
-        match evidence without being the whole value."""
+        """Record sessions that ended: by the user, an administrator, the
+        session limit, a changed credential or an identity provider. ``count``
+        is for sessions whose identifier is not known."""
 
         def entry() -> Mapping[str, object]:
             return ended_entry(
                 subject,
-                session_identifier,
+                identifiers,
                 reason,
-                count,
+                len(identifiers) if count is None else count,
                 credential,
                 impersonations,
                 actor,
                 signal,
+                self._address(client),
             )
 
         self._audit(entry, routine=True, what="an ended session")

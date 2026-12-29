@@ -428,6 +428,8 @@ def test_a_termination_is_audited_without_the_address_or_user_agent(
 ) -> None:
     engine = guard(audit_pepper="p" * 32)
     session = established(engine)
+    identifier = engine.session_identifier(session, ALICE)
+    assert identifier is not None
     thief = ClientContext("203.0.113.9", user_agent="Thief/1.0")
 
     with caplog.at_level(logging.INFO, logger="security.audit"):
@@ -439,6 +441,7 @@ def test_a_termination_is_audited_without_the_address_or_user_agent(
         "event": "session.terminated",
         "reason": "fingerprint_mismatch",
         "uid": "user-123",
+        "sid": identifier[:16],
         "ip_hash": engine.hash_ip("203.0.113.9", length=32),
         # Which factors changed, by name.
         "factors": ["ip", "user_agent"],
@@ -458,7 +461,7 @@ def test_a_timeout_is_audited_as_routine(caplog: pytest.LogCaptureFixture) -> No
     assert caplog.records[0].levelno == logging.INFO
 
 
-def test_terminations_are_sealed_when_a_signing_key_is_set(
+def test_every_event_is_sealed_when_a_signing_key_is_set(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     signing_key = "s" * 32
@@ -470,7 +473,11 @@ def test_terminations_are_sealed_when_a_signing_key_is_set(
             engine.evaluate(session, ALICE, ClientContext("10.0.0.2", user_agent="x"), now=NOW)
 
     report = verify_audit_log([record.getMessage() for record in caplog.records], signing_key)
-    assert report.ok and report.verified == 2
+    assert [event["event"] for _, event in _events(caplog)] == [
+        "session.established",
+        "session.terminated",
+    ] * 2
+    assert report.ok and report.verified == 4
 
 
 def test_a_failing_audit_logger_never_undoes_the_termination(

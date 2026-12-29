@@ -62,6 +62,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name under `unmapped` or `session_armor`, and a line that cannot be read
   becomes an event that says so. Sealed events verify in either form. See
   `docs/siem.md`, which also has rules to start with.
+- The audit log has the beginning and the end of every session, in Django,
+  Flask, FastAPI and Starlette, with or without a registry.
+  `session.established` is written when a user signs in, with the
+  authentication methods and the identity provider if the sign-in names them,
+  and with `first_use` for a session that a request bound and no login: that
+  is how to find a login that `SESSION_ARMOR_REQUIRE_ESTABLISH = True` would
+  lock out. `session.refused` is a sign-in that got no session, because of the
+  session limit or because the identity provider had ended it.
+  `session.ended` says why a session ended when somebody wanted it to:
+  `signed_out`, `replaced` by another sign-in, `ended_on_request`,
+  `session_limit`, `credential_changed` or `identity_provider`. All of them,
+  and `session.terminated`, name the session as `sid`, and in Django the
+  request as `rid`; several sessions that ended at once are named as `sids`.
+  Events of sessions that were ended through the registry are written when the
+  database transaction has committed, and not at all when it is rolled back,
+  which brings the sessions back. In Django a sign-in is written when the view
+  has answered: one that was established twice is one event, and one whose view
+  failed is none. See "Audit events" in `docs/sessions.md`.
+- A session that a view drops without signing it out, because it clears the
+  session or signs somebody else in, ends when the request is answered: its
+  registry record is removed, so a copy of its cookie is refused, and the audit
+  log says so. In every adapter; a path in `exempt_paths` is left alone.
+- MCP reference recipe `follow_a_session`, which reads one session's story out of
+  the audit log, workflow `investigate_a_session`, and the `sessionEvents` entry
+  of the public API resource.
 - Sign-outs an identity provider orders. `session_armor.identity_provider` has
   a receiver for each way a provider says that a user's session is over:
   `BackChannelLogout` (OpenID Connect; Keycloak, Auth0 and others),
@@ -264,8 +289,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SESSION_ARMOR_SESSION_LIMIT_ACTION` `"evict_oldest"` (the default) or
   `"refuse"` (`establish()` raises `SessionLimitExceeded`). With or without a
   limit, a user never keeps more than 1,000 session records.
-- A `session.ended` audit event for each session ended on request or by the
-  limit, sealed when an audit signing key is set.
 - Network binding: `SESSION_ARMOR_BIND_IPV6_PREFIX` and
   `SESSION_ARMOR_BIND_IPV4_PREFIX` (`bind_ipv6_prefix` and `bind_ipv4_prefix`
   on `SessionArmorConfig`) bind a session to the client's network instead of
@@ -280,7 +303,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `REPEATABLE READ`, and `session_armor.E006` for the database registry without
   its app.
   `session_armor.W014` (cookie-held sessions cannot be recalled) is not
-  raised when a registry is configured and `forget_on_logout` is connected.
+  raised when a registry is configured, unless there are exempt paths, where
+  only `forget_on_logout` notices a sign-out, and it is not connected.
 - MCP reference recipes `list_and_end_sessions`,
   `session_records_any_framework` and `ipv6_network_binding`, the six new
   settings, and the new termination reason. A settings review never
@@ -291,6 +315,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Two faults of the code in `main` that no release has had. A Flask view that
+  made a request to its own application in the same thread went on with that
+  request's evidence (`g.session_assurance`), which can be another user's: each
+  request now has its own, also after one inside it. And `session.ended`
+  events were written while the view's transaction was still open, so when it
+  was rolled back the log said that sessions had ended which lived on.
 - The audit-log verifier (`verify_audit_log`, `python -m
   session_armor.verify_audit`) accepted an event that names a field twice:
   it verified the last value, while another reader of the same line can keep
@@ -325,6 +355,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `request.completed` and `request.failed` have a `sid`, which names the
+  session the request was made in, when `SessionSecurityMiddleware` is
+  installed. A `sid` of your own from `get_user_identity()` or
+  `get_extra_fields()` is written in its place. `session.terminated` has the
+  `sid` too, when the state of the session verified, and the `rid` of the
+  request.
 - `establish()` called twice in one request gives the Django session one new
   key, not two, so that whatever noted the key in between, such as allauth's
   `usersessions`, stays right.

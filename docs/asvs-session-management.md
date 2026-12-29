@@ -2,10 +2,10 @@
 
 This page lines up chapter V7 of the
 [OWASP Application Security Verification Standard 5.0.0](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x16-V7-Session-Management.md)
-with what SessionArmor does and what stays with your application. Use it to
-prepare a verification, not as its result: a requirement is met by a deployed
-application, never by a library, and nobody has assessed SessionArmor against
-the ASVS on your behalf.
+with what SessionArmor does and what stays with your application, and the part
+of chapter V16 that its audit log concerns. Use it to prepare a verification,
+not as its result: a requirement is met by a deployed application, never by a
+library, and nobody has assessed SessionArmor against the ASVS on your behalf.
 
 The requirement column is a summary in our words. Read the standard for the
 exact text. "Level" is the lowest ASVS level that includes the requirement.
@@ -108,8 +108,9 @@ whose stored times were changed ends with `state_integrity_failure`.
   mechanisms the standard names: a session registry, where a session is valid
   only while its record exists (connect `forget_on_logout`; with the engine,
   call `sign_out()`), or a per-user cut-off with `get_sessions_valid_after()`.
-  `manage.py check --deploy` reports `session_armor.W014` when a signed-cookie
-  deployment has neither.
+  With a registry, a session that a view drops without signing it out ends as
+  well (*1.3*). `manage.py check --deploy` reports `session_armor.W014` when a
+  signed-cookie deployment has neither.
 
 **7.4.2 (level 1): end all sessions when an account is disabled or deleted.**
 SessionArmor provides the call and your account code makes it:
@@ -183,6 +184,22 @@ provider when its authentication is too old is yours.
 
 **7.6.2 (level 2): a session is created only with the user's consent or an
 explicit action.** Not covered. It concerns your sign-in flow.
+
+## The audit log (V16)
+
+[Chapter V16](https://github.com/OWASP/ASVS/blob/v5.0.0/5.0/en/0x25-V16-Security-Logging-and-Error-Handling.md)
+is about the logs of the whole application. These of its requirements, all of
+level 2, concern what SessionArmor writes about sessions (*1.3*):
+
+| Requirement | SessionArmor |
+| --- | --- |
+| 16.2.1 Entries say when, where, who and what | Each event names the user, the session, a pseudonym of the client's address and, in Django, the request. The time is your log formatter's to write; the [OCSF and ECS formatters](siem.md) write it |
+| 16.2.2 Clocks agree, and times are in UTC or say their offset | The OCSF and ECS formatters write UTC. Keeping the clocks right is yours |
+| 16.3.1 Every authentication is logged, whether it succeeded or not | Covers what reaches it: a sign-in that got a session, with the methods your code names, one that was refused a session, and a method proven later. A wrong password or code does not: your sign-in logs it |
+| 16.4.1 Logged data is encoded against log injection | An event is one line of ASCII JSON, without control characters or terminal sequences in its values |
+| 16.4.2 Logs are protected and cannot be modified | With a [signing key](../README.md#tamper-evident-audit-events), changed and forged events are found, and missing ones unless they were the last. Who may read or delete the logs is yours |
+
+The [table of events](sessions.md#audit-events) says what is written when.
 
 ## What a verifier should also read
 

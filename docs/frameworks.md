@@ -50,7 +50,7 @@ application at start-up, not on the first request.
 | `max_sessions`, `session_limit_action`, `registry_touch_interval` | `None`, `"evict_oldest"`, `60` | The session limit, for a guard that has a registry. See [session records](sessions.md). |
 | `audit_pepper` | `state_key` | Keys the pseudonym of the client address in audit events. |
 | `audit_signing_key` | `None` | Seals each audit event (see "Tamper-evident audit events" in the README). At least 32 bytes. |
-| `audit_logger_name` | `"security.audit"` | The logger that receives `session.terminated` events. |
+| `audit_logger_name` | `"security.audit"` | The logger that receives the [audit events](sessions.md#audit-events). |
 
 `SessionGuard(config, sessions_valid_after=lookup)` adds revocation:
 `lookup(identity)` returns a timestamp, and every session established before it
@@ -141,6 +141,10 @@ What the middleware does on each HTTP request:
    `Clear-Site-Data` header to a violation response and to the response of a
    request that signed the user out
    ([what it clears](sessions.md#clearing-the-browser-when-a-session-ends)).
+6. *New after 1.2.* Ends the session if the application dropped it, by clearing
+   it or by storing another user in its place, and did not call
+   `sign_out_session()`: its registry record is removed, and the
+   [audit log](sessions.md#audit-events) says that the user signed out.
 
 `require_trusted_session(max_age=..., binding_factors=..., claims_bound=...)`
 is a dependency for sensitive routes. A request with no trusted session gets
@@ -219,10 +223,11 @@ def create_api_key():
 `init_app` places the check ahead of every other `before_request` function,
 including ones registered earlier, so no hook or view sees a session that has
 not been verified. The evidence is `flask.g.session_assurance`. Violations,
-`exempt_paths`, `on_violation(reason)`, `client_factors()`, `no_store` and
-`clear_site_data` work as in the Starlette adapter. Behind Werkzeug's `ProxyFix`, leave
-`trusted_proxy_depth=0`. With `client_ip_header`, do not use `ProxyFix` for
-the client address ([behind a CDN](sessions.md#behind-a-cdn)).
+dropped sessions, `exempt_paths`, `on_violation(reason)`, `client_factors()`,
+`no_store` and `clear_site_data` work as in the Starlette adapter. Behind
+Werkzeug's `ProxyFix`, leave `trusted_proxy_depth=0`. With `client_ip_header`,
+do not use `ProxyFix` for the client address
+([behind a CDN](sessions.md#behind-a-cdn)).
 
 Flask runs `before_request` functions for static files too. If the application
 serves its own static files, add `exempt_paths=("/static",)` so they stay

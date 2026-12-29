@@ -151,8 +151,11 @@ class SessionRegistry(Protocol):
     ``after_commit(callback) -> bool``: with a transaction open it arranges
     for ``callback()`` to be called once that transaction has committed and
     returns ``True``; otherwise it returns ``False`` and does not call it.
-    The limit is then applied again when every record can be seen. Without
-    the method, such a store can hold more sessions than the limit.
+    The limit is then applied again when every record can be seen, and the
+    audit events of the sessions that were ended in the transaction are
+    written: not if it is rolled back, which brings the sessions back.
+    Without the method, such a store can hold more sessions than the limit,
+    and an event can tell of an end that was taken back.
 
     A record may be dropped once its session can no longer be used, and not
     earlier: some records stand for a session, or a sign-in, that was ended,
@@ -542,6 +545,26 @@ class SessionLedger:
                 )
 
         after_commit(settle)
+
+    def when_final(self, act: Callable[[], None]) -> None:
+        """Call ``act`` once what the registry was told cannot be taken back.
+
+        That is now, unless a transaction is still open that the registry
+        writes in (see ``after_commit`` of :class:`SessionRegistry`). Then it
+        is when that has committed, and never when it is rolled back.
+        """
+
+        after_commit = getattr(self.registry, "after_commit", None)
+        waits = False
+        if callable(after_commit):
+            try:
+                waits = bool(after_commit(act))
+            except Exception:
+                logger.warning(
+                    "SessionArmor could not wait for a transaction to commit", exc_info=True
+                )
+        if not waits:
+            act()
 
     def settle(self, subject: str, now: float) -> tuple[SessionRecord, ...]:
         """Apply the limit to the subject's sessions as they are stored now.

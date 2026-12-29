@@ -97,16 +97,23 @@ class SessionBook:
                 return name
         return None
 
+    def named(self, nonce: str, owner: str) -> str | None:
+        """The name of the session's record, not marked as seen, or ``None``
+        when several keys could have named it and no record tells which did."""
+
+        if len(self._keys) == 1:
+            return self.name(nonce, owner)
+        for key in self._keys:
+            name = self.name(nonce, owner, key)
+            if self.ledger.registry.get(owner, name) is not None:
+                return name
+        return None
+
     def known_as(self, nonce: str, owner: str) -> str:
         """The name of the session's record, not marked as seen. Without a
         record it is the one the current key gives."""
 
-        if len(self._keys) > 1:
-            for key in self._keys:
-                name = self.name(nonce, owner, key)
-                if self.ledger.registry.get(owner, name) is not None:
-                    return name
-        return self.name(nonce, owner)
+        return self.named(nonce, owner) or self.name(nonce, owner)
 
     def came_from(self, nonce: object, owner: str) -> ProviderKeys | None:
         """Which sign-in at an identity provider the session came from.
@@ -134,14 +141,17 @@ class SessionBook:
 
         return self.ledger.migrate(owner, record, self.name(nonce, owner))
 
-    def forget(self, nonce: str, owner: str, target: str | None = None) -> None:
+    def forget(self, nonce: str, owner: str, target: str | None = None) -> bool:
         """Remove a session's record and, for an impersonated session of
-        ``target``, its link."""
+        ``target``, its link. Returns whether there was a record."""
 
+        found = False
         for key in self._keys:
-            self.ledger.end(owner, self.name(nonce, owner, key))
+            # Every name is asked for, also after one was found.
+            found = self.ledger.end(owner, self.name(nonce, owner, key)) or found
         if target is not None:
             self.unlink(nonce, owner, target)
+        return found
 
     # -- impersonations -----------------------------------------------------
 
@@ -185,7 +195,7 @@ class SessionBook:
         *,
         impersonations: bool,
         now: float,
-        report: Callable[[int, int], None],
+        report: Callable[[list[str], int], None],
         only: Callable[[SessionRecord], bool] | None = None,
     ) -> int:
         """End every session of the user except the one whose record is ``keep``.
@@ -193,8 +203,8 @@ class SessionBook:
         ``impersonations`` ends the impersonated sessions of the user too, but
         not one that is itself the session to keep. ``only`` narrows both to
         the records it returns true for. Returns how many sessions of the user
-        ended. ``report`` receives that number and how many impersonations
-        that were still running ended, unless both are zero; also when the
+        ended. ``report`` receives their names and how many impersonations
+        that were still running ended, unless there was neither; also when the
         registry fails part of the way, for what did end.
         """
 
@@ -224,4 +234,4 @@ class SessionBook:
             return count
         finally:
             if ended or running:
-                report(len(ended), running)
+                report(ended, running)

@@ -155,19 +155,21 @@ _FACTORS = {
     "password": (11, "Password"),  # nosec B105
 }
 
-# ECS: the category and the type of each event, and its outcome if it has one.
+# ECS: the categories and the type of each event, and its outcome if it has one.
 # The status of a request decides its outcome.
-_ECS_EVENTS: dict[str, tuple[str, str, str | None]] = {
-    "session.terminated": ("session", "end", None),
-    "session.ended": ("session", "end", None),
-    "session.binding_changed": ("session", "info", None),
-    "session.provider_signal": ("session", "info", None),
-    "session.authentication_recorded": ("authentication", "info", "success"),
-    "session.impersonation_started": ("session", "start", "success"),
-    "session.impersonation_ended": ("session", "end", None),
-    "session.impersonation_failed": ("session", "end", "failure"),
-    "request.completed": ("web", "access", None),
-    "request.failed": ("web", "error", None),
+_ECS_EVENTS: dict[str, tuple[tuple[str, ...], str, str | None]] = {
+    "session.established": (("authentication", "session"), "start", "success"),
+    "session.refused": (("authentication", "session"), "start", "failure"),
+    "session.terminated": (("session",), "end", None),
+    "session.ended": (("session",), "end", None),
+    "session.binding_changed": (("session",), "info", None),
+    "session.provider_signal": (("session",), "info", None),
+    "session.authentication_recorded": (("authentication",), "info", "success"),
+    "session.impersonation_started": (("session",), "start", "success"),
+    "session.impersonation_ended": (("session",), "end", None),
+    "session.impersonation_failed": (("session",), "end", "failure"),
+    "request.completed": (("web",), "access", None),
+    "request.failed": (("web",), "error", None),
 }
 
 
@@ -259,13 +261,29 @@ def _of_class(kind: _Class, activity_id: int, activity: str) -> dict[str, object
     }
 
 
-def _actor(identifier: str | None) -> dict[str, object] | None:
-    return None if identifier is None else {"user": {"uid": identifier}}
+def _actor(identifier: str | None, session: str | None = None) -> dict[str, object]:
+    """Who acted, and in which session of theirs."""
+
+    return _without_nothing(
+        {
+            "user": None if identifier is None else {"uid": identifier},
+            "session": None if session is None else {"uid": session},
+        }
+    )
 
 
 def _factor(method: str) -> dict[str, object]:
     number, name = _FACTORS.get(method, (99, method))
     return {"factor_type_id": number, "factor_type": name}
+
+
+def _factors(event: _Event) -> dict[str, object]:
+    methods = event.names("methods")
+    return {
+        "auth_factors": [_factor(method) for method in methods if method != "mfa"],
+        # "mfa" says that there was more than one, not which.
+        "is_mfa": True if "mfa" in methods else None,
+    }
 
 
 def _endpoint(event: _Event) -> dict[str, object] | None:
@@ -283,8 +301,19 @@ def _authentication(event: _Event, service: str) -> dict[str, object]:
     outcome: dict[str, object] = _SUCCESS
     control: dict[str, object] = {}
     more: dict[str, object] = {}
-    detail = event.text("reason")
-    if name == "session.terminated":
+    detail, uid = event.text("reason"), event.text("uid")
+    # The class needs a user. One that is known has a "uid", never a name.
+    user = {"name": "unknown"} if uid is None else {"uid": uid}
+    actor = _actor(event.text("actor"), event.text("actor_sid"))
+    if name in ("session.established", "session.refused"):
+        activity, more = (1, "Logon"), _factors(event)
+        issuer = event.text("issuer")
+        if issuer is not None:
+            # The user acts, unless the event names somebody else.
+            actor = {"user": user, **actor, "idp": {"uid": issuer, "issuer": issuer}}
+        if name == "session.refused":
+            outcome, control = _FAILURE, _BLOCKED
+    elif name == "session.terminated":
         control = {} if detail in _TIMEOUTS else _REVOKED
     elif name in ("session.impersonation_started", "session.impersonation_failed"):
         activity = (7, "Account Switch")
@@ -294,23 +323,15 @@ def _authentication(event: _Event, service: str) -> dict[str, object]:
     elif name == "session.binding_changed":
         activity, outcome, control = (99, "Binding Changed"), {}, _DETECTED
     elif name == "session.authentication_recorded":
-        activity = (99, "Authentication Recorded")
-        methods = event.names("methods")
-        more = {
-            "auth_factors": [_factor(method) for method in methods if method != "mfa"],
-            # "mfa" says that there was more than one, not which.
-            "is_mfa": True if "mfa" in methods else None,
-        }
-    user = event.text("uid")
+        activity, more = (99, "Authentication Recorded"), _factors(event)
     expires_at = event.number("expires_at")
     return {
         **_of_class(_AUTHENTICATION, *activity),
         **outcome,
         "status_detail": detail,
         **control,
-        # The class needs a user. One that is known has a "uid", never a name.
-        "user": {"name": "unknown"} if user is None else {"uid": user},
-        "actor": _actor(event.text("actor")),
+        "user": user,
+        "actor": actor,
         "session": _without_nothing(
             {
                 "uid": event.text("sid"),
@@ -319,6 +340,7 @@ def _authentication(event: _Event, service: str) -> dict[str, object]:
         ),
         "service": {"name": service},
         "src_endpoint": _endpoint(event),
+        "http_request": _without_nothing({"uid": event.text("rid")}),
         **more,
     }
 
@@ -365,7 +387,7 @@ def _request(event: _Event, service: str) -> dict[str, object] | None:
         "status_code": str(status),
         "status_detail": event.text("error_type"),
         **(_UNAUTHORIZED if status in (401, 403) else {}),
-        "actor": _actor(who),
+        "actor": _actor(who, event.text("sid")),
         "app_name": service,
         "http_request": _without_nothing(
             {
@@ -383,6 +405,8 @@ def _request(event: _Event, service: str) -> dict[str, object] | None:
 _OCSF_EVENTS = {
     **dict.fromkeys(
         (
+            "session.established",
+            "session.refused",
             "session.terminated",
             "session.ended",
             "session.binding_changed",
@@ -583,14 +607,19 @@ def _ecs_event(
     # Any other event is the application's own, or of a later version. What
     # its fields mean is not known here, so they keep their names.
     if native.name in _ECS_EVENTS:
-        category, kind, outcome = _ECS_EVENTS[native.name]
-        about = {"category": [category], "type": [kind], "outcome": outcome}
+        categories, kind, outcome = _ECS_EVENTS[native.name]
+        if native.left.get("first_use") is True:
+            # A request bound the session. Nobody signed in with it.
+            categories = ("session",)
+        about = {"category": list(categories), "type": [kind], "outcome": outcome}
         fields = _ecs_people(native)
-        if category == "web":
+        if categories == ("web",):
             more, own = _ecs_request(native)
             about, fields = {**about, **more}, {**fields, **own}
         else:
             about["reason"] = native.text("reason") or native.text("why")
+            request = native.text("rid")
+            fields["http"] = None if request is None else {"request": {"id": request}}
     return _ecs(
         {
             "event": _without_nothing(

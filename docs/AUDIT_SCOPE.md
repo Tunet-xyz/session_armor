@@ -34,6 +34,8 @@ event, timestamp validation, HMAC framing and domain separation, proxy-chain
 traversal, gate cache identity and version binding, audit reserved-field
 handling, the checks on an identity provider's message
 (`identity_provider.py`) and the order in which it and a sign-in are stored
-(`_provider_records.py`), and the SessionArmor–AccessGate context bridge.
+(`_provider_records.py`), how a session that a request dropped is noticed and
+ended (`_served.py`, and `_Journal` in the Django adapter), and the
+SessionArmor–AccessGate context bridge.
 Record tool versions, and distinguish automated findings from manual design
 conclusions.

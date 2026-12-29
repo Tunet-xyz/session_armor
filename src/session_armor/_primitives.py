@@ -365,31 +365,92 @@ def credential_name(value: object) -> str:
     return value
 
 
+#: The most sessions one ``session.ended`` event names.
+_MAX_NAMED = 100
+
+
+def short_identifier(session_identifier: str | None) -> str | None:
+    """How audit events name a session: enough of its identifier to match
+    evidence and records, without being the whole value."""
+
+    return session_identifier[:16] if session_identifier else None
+
+
+def established_entry(
+    subject: str,
+    session_identifier: str,
+    ip_hash: str | None,
+    *,
+    methods: Sequence[str] = (),
+    issuer: str | None = None,
+    first_use: bool = False,
+) -> dict[str, object]:
+    """The ``session.established`` audit event, the same from the engine and from Django.
+
+    ``methods`` are how the user signed in, as the application says.
+    ``issuer`` is the identity provider the sign-in came from. ``first_use``
+    says that no sign-in established the session: the first request that
+    presented it did.
+    """
+
+    entry: dict[str, object] = {
+        "event": "session.established",
+        "uid": sanitize_for_log(subject, max_length=500) or None,
+        "sid": short_identifier(session_identifier),
+        "ip_hash": ip_hash,
+    }
+    if methods:
+        entry["methods"] = list(methods)
+    if issuer:
+        entry["issuer"] = sanitize_for_log(issuer, max_length=500)
+    if first_use:
+        entry["first_use"] = True
+    return entry
+
+
+def refused_entry(subject: str, reason: str, ip_hash: str | None) -> dict[str, object]:
+    """The ``session.refused`` audit event: a sign-in that got no session."""
+
+    return {
+        "event": "session.refused",
+        "reason": reason,
+        "uid": sanitize_for_log(subject, max_length=500) or None,
+        "ip_hash": ip_hash,
+    }
+
+
 def ended_entry(
     subject: str,
-    session_identifier: str | None,
+    identifiers: list[str] | tuple[str, ...],
     reason: str,
     count: int,
-    credential: str | None,
+    credential: str | None = None,
     impersonations: int = 0,
     actor: str | None = None,
     signal: str | None = None,
+    ip_hash: str | None = None,
 ) -> dict[str, object]:
     """The ``session.ended`` audit event, the same from the engine and from Django.
 
-    ``impersonations`` is how many impersonated sessions of the subject were
-    ended as well; they are not in ``count``. ``actor`` is who asked, when
-    that was someone using the subject's account in an impersonated session.
-    ``signal`` identifies the signal of an identity provider that ended them.
+    ``identifiers`` are those of the sessions that ended, as far as they are
+    known. ``impersonations`` is how many impersonated sessions of the subject
+    were ended as well; they are not in ``count``. ``actor`` is who asked,
+    when that was someone using the subject's account in an impersonated
+    session. ``signal`` identifies the signal of an identity provider that
+    ended them. ``ip_hash`` is for a session that ended in its own browser.
     """
 
     entry: dict[str, object] = {
         "event": "session.ended",
         "reason": reason,
         "uid": sanitize_for_log(subject, max_length=500) or None,
-        "sid": None if session_identifier is None else session_identifier[:16],
+        "sid": short_identifier(identifiers[0]) if len(identifiers) == 1 else None,
         "count": count,
     }
+    if len(identifiers) > 1:
+        entry["sids"] = [name[:16] for name in identifiers[:_MAX_NAMED]]
+    if ip_hash:
+        entry["ip_hash"] = ip_hash
     if credential is not None:
         entry["credential"] = credential
     if impersonations:
@@ -421,23 +482,31 @@ def provider_signal_entry(
 def impersonation_entry(
     event: str,
     subject: str,
-    session_identifier: str,
+    session_identifier: str | None,
     actor: str,
     reason: str,
     expires_at: float,
     ip_hash: str | None,
+    actor_session: str | None = None,
 ) -> dict[str, object]:
-    """An impersonation audit event, the same from the engine and from Django."""
+    """An impersonation audit event, the same from the engine and from Django.
 
-    return {
+    ``actor_session`` is the actor's own session: the one that became the
+    impersonated session when it started, and the one it became when it ended.
+    """
+
+    entry: dict[str, object] = {
         "event": event,
         "uid": sanitize_for_log(subject, max_length=500) or None,
         "actor": sanitize_for_log(actor, max_length=500) or None,
-        "sid": session_identifier[:16],
+        "sid": short_identifier(session_identifier),
         "why": sanitize_for_log(reason, max_length=200),
         "expires_at": int(expires_at),
         "ip_hash": ip_hash,
     }
+    if actor_session:
+        entry["actor_sid"] = short_identifier(actor_session)
+    return entry
 
 
 def validate_proxy_secret(

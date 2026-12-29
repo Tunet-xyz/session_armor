@@ -429,6 +429,12 @@ def terminated(reason, **fields):
     }
 
 
+def short_name(middleware, request):
+    """What audit events call the request's session."""
+
+    return middleware.session_identifier(request)[:16]
+
+
 def change_user_agent(request):
     request.META["HTTP_USER_AGENT"] = "AttackerAgent/9.9"
 
@@ -461,12 +467,16 @@ class TestTerminationAudit:
         middleware = SessionSecurityMiddleware(ok_response)
         request = make_request("/private/area/")
         initialize(middleware, request)
+        sid = short_name(middleware, request)
         tamper(request)
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         assert request.session == {"_flushed": True}
         # A binding mismatch also names the factor that changed, never its value.
         named = {"factors": ["user_agent"]} if reason == "fingerprint_mismatch" else {}
+        if reason in ("fingerprint_mismatch", "claim_drift"):
+            # State that does not verify could name any session.
+            named["sid"] = sid
         assert audit_events(caplog) == [
             (logging.WARNING, "AUDIT_DENIED", terminated(reason, **named))
         ]
@@ -508,8 +518,13 @@ class TestTerminationAudit:
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         assert request.session == {"_flushed": True}
-        assert [record.levelno for record in caplog.records if record.name == "security.audit"] == [
-            logging.CRITICAL
+        assert [
+            (record.levelno, record.getMessage())
+            for record in caplog.records
+            if record.name == "security.audit"
+        ] == [
+            (logging.CRITICAL, "Security audit failed while recording an established session"),
+            (logging.CRITICAL, "Security audit failed while recording a session termination"),
         ]
 
     @pytest.mark.parametrize(
@@ -519,9 +534,10 @@ class TestTerminationAudit:
         middleware = SessionSecurityMiddleware(ok_response)
         request = make_request()
         initialize(middleware, request)
+        sid = short_name(middleware, request)
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, now).status_code == 302
-        assert audit_events(caplog) == [(logging.INFO, "AUDIT", terminated(reason))]
+        assert audit_events(caplog) == [(logging.INFO, "AUDIT", terminated(reason, sid=sid))]
 
     def test_the_documented_middleware_order_records_the_termination(self, caplog):
         # SessionSecurityMiddleware runs first, so AuditMiddleware never sees
@@ -529,12 +545,19 @@ class TestTerminationAudit:
         middleware = SessionSecurityMiddleware(AuditMiddleware(ok_response))
         request = make_request()
         initialize(middleware, request)
+        sid = short_name(middleware, request)
         change_user_agent(request)
+        # The next request has none until AuditMiddleware is reached.
+        del request.META["X_REQUEST_ID"]
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         assert audit_events(caplog) == [
-            (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch", factors=["user_agent"]))
+            (
+                logging.WARNING,
+                "AUDIT_DENIED",
+                terminated("fingerprint_mismatch", factors=["user_agent"], sid=sid),
+            )
         ]
 
     def test_request_and_termination_events_name_the_same_subject_and_address(self, caplog):
@@ -542,12 +565,24 @@ class TestTerminationAudit:
         request = make_request()
         request.user.sub = "user-\x1b[31m123\n"
         initialize(middleware, request)
+        sid = short_name(SessionSecurityMiddleware(ok_response), request)
         change_user_agent(request)
         caplog.clear()
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         termination, completed = audit_events(caplog)
-        assert termination == (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch", factors=["user_agent"]))
+        # Around the session middleware, the request has its identifier already.
+        assert termination == (
+            logging.WARNING,
+            "AUDIT_DENIED",
+            terminated(
+                "fingerprint_mismatch",
+                factors=["user_agent"],
+                sid=sid,
+                rid=completed[2]["rid"],
+            ),
+        )
+        assert completed[2]["sid"] == sid
         assert completed[2]["event"] == "request.completed"
         assert completed[2]["status"] == 302
         assert completed[2]["uid"] == termination[2]["uid"] == "user-123"
@@ -565,22 +600,28 @@ class TestTerminationAudit:
         middleware = SignsOut(ok_response)
         request = make_request()
         initialize(middleware, request)
+        sid = short_name(middleware, request)
         change_email(request)
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 403
         assert audit_events(caplog) == [
-            (logging.WARNING, "AUDIT_DENIED", terminated("claim_drift"))
+            (logging.WARNING, "AUDIT_DENIED", terminated("claim_drift", sid=sid))
         ]
 
     def test_an_address_that_cannot_be_validated_is_recorded_as_null(self, caplog):
         middleware = SessionSecurityMiddleware(ok_response)
         request = make_request()
         initialize(middleware, request)
+        sid = short_name(middleware, request)
         request.META["REMOTE_ADDR"] = "not-an-ip"
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         assert audit_events(caplog) == [
-            (logging.WARNING, "AUDIT_DENIED", terminated("session_evaluation_error", ip_hash=None))
+            (
+                logging.WARNING,
+                "AUDIT_DENIED",
+                terminated("session_evaluation_error", ip_hash=None, sid=sid),
+            )
         ]
 
     def test_a_failure_to_record_never_undoes_the_termination(self, caplog, settings):
@@ -605,11 +646,16 @@ class TestTerminationAudit:
         middleware = Renamed(ok_response)
         request = make_request()
         initialize(middleware, request)
+        sid = short_name(middleware, request)
         change_user_agent(request)
         with caplog.at_level(logging.DEBUG, logger="example.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         assert audit_events(caplog, "example.audit") == [
-            (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch", factors=["user_agent"]))
+            (
+                logging.WARNING,
+                "AUDIT_DENIED",
+                terminated("fingerprint_mismatch", factors=["user_agent"], sid=sid),
+            )
         ]
         assert audit_events(caplog) == []
 
@@ -621,11 +667,16 @@ class TestTerminationAudit:
         middleware = OwnInit(ok_response)
         request = make_request()
         initialize(middleware, request)
+        sid = short_name(middleware, request)
         change_user_agent(request)
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
             assert call_at(middleware, request, 1_001.0).status_code == 302
         assert audit_events(caplog) == [
-            (logging.WARNING, "AUDIT_DENIED", terminated("fingerprint_mismatch", factors=["user_agent"]))
+            (
+                logging.WARNING,
+                "AUDIT_DENIED",
+                terminated("fingerprint_mismatch", factors=["user_agent"], sid=sid),
+            )
         ]
 
     @pytest.mark.parametrize("name", ["", None, b"security.audit"])
@@ -1060,6 +1111,7 @@ class TestRevocation:
         request = make_request()
         initialize(middleware, request, now=1_000.0)
         assert call_at(middleware, request, 1_010.0).status_code == 200
+        sid = short_name(middleware, request)
 
         request.user.sessions_valid_after = 1_020.0
         with caplog.at_level(logging.DEBUG, logger="security.audit"):
@@ -1067,7 +1119,7 @@ class TestRevocation:
         assert request.session == {"_flushed": True}
         assert request.session_assurance.reason == "session_revoked"
         assert audit_events(caplog) == [
-            (logging.WARNING, "AUDIT_DENIED", terminated("session_revoked"))
+            (logging.WARNING, "AUDIT_DENIED", terminated("session_revoked", sid=sid))
         ]
 
     def test_a_session_established_after_the_revocation_is_kept(self):

@@ -14,6 +14,8 @@ from enum import Enum
 
 from django.http.response import HttpResponseBase
 
+from ..._primitives import short_identifier
+from ..._served import REQUEST_SESSION
 from ...assurance import SessionAssurance
 from ...audit_integrity import SEAL_FIELDS
 from ...exceptions import AuditEmissionError, SessionConfigurationError
@@ -171,7 +173,13 @@ class AuditMiddleware:
         return getattr(request, "path", "")
 
     def get_user_identity(self, request) -> Mapping[str, object]:
-        # The identifier session.terminated events and assurance evidence carry.
+        """Return who made the request, as fields of the event.
+
+        The default is ``uid``, the identifier that session events and
+        assurance evidence carry. ``sid``, which names the session as they do,
+        is added when the session middleware knows it. Return a ``sid`` of
+        your own, or ``None`` for it, to write that instead.
+        """
         return {"uid": subject_identifier(request.user)}
 
     def get_extra_fields(self, request, response) -> Mapping[str, object]:
@@ -230,6 +238,11 @@ class AuditMiddleware:
             )
             identity = {name: value for name, value in identity.items() if name != "actor"}
             extra = {name: value for name, value in extra.items() if name != "actor"}
+        if "sid" not in identity and "sid" not in extra:
+            # Not reserved: it was an ordinary field name before this.
+            session = self._session(request)
+            if session is not None:
+                identity = {**identity, "sid": session}
         for fields in (identity, extra):
             conflict = reserved & set(fields)
             if conflict:
@@ -330,6 +343,27 @@ class AuditMiddleware:
                     noted = None
             actor = noted
         return actor if isinstance(actor, str) and actor else None
+
+    @staticmethod
+    def _session(request) -> str | None:
+        """What session events call the session of the user this event names,
+        or ``None`` when the session middleware noted none of theirs."""
+
+        noted = getattr(getattr(request, "_request", request), REQUEST_SESSION, None)
+        try:
+            if callable(noted):
+                noted = noted()
+            if noted is None:
+                return None
+            user, identifier = noted
+            # A view can sign somebody else in without establishing a session.
+            if user is not request.user and (
+                subject_identifier(user) != subject_identifier(request.user)
+            ):
+                return None
+            return short_identifier(identifier)
+        except Exception:
+            return None
 
     def _render(self, entry: Mapping[str, object]) -> str:
         message = self.format_entry(entry)

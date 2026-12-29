@@ -90,7 +90,8 @@ def signed_in(request, user, claims):
 ```
 
 It does no harm that `establish_on_login` established the session a moment
-before: the session gets a new record that names the provider.
+before: the session gets a new record that names the provider, and the audit
+log has one event for the two.
 
 If your library calls `login()` in a view of its own, override
 `get_provider_session(request, user)` in your subclass of
@@ -465,11 +466,13 @@ tries again.
 
 | Event | When | Fields |
 | --- | --- | --- |
+| `session.established` | A user signed in through a provider that `establish()` was told of | The [usual fields](sessions.md#audit-events) and `issuer` |
+| `session.refused` with the reason `identity_provider` | The provider had ended the sign-in before it was complete | The usual fields |
 | `session.provider_signal` | A signal was verified and acted on, also when no session ended | `type` (`backchannel-logout`, `session-revoked`, `global-token-revocation`), `issuer`, `signal` (the token's `jti`), `issued_at`, `count` |
-| `session.ended` with the reason `identity_provider` | Once for each user whose sessions ended | The [usual fields](sessions.md#audit-events) and the same `signal` |
+| `session.ended` with the reason `identity_provider` | Once for each user whose sessions ended | The usual fields and the same `signal` |
 
-An event that ends no session by its type, such as a verification event, writes
-neither.
+A message that ends no session by its type, such as a verification event, writes
+neither of the last two.
 
 ## What this does not do
 

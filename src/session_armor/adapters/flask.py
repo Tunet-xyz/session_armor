@@ -19,14 +19,25 @@ import functools
 import logging
 import time
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
 
-from flask import Flask, abort, current_app, g, redirect, request, session
+from flask import (
+    Flask,
+    abort,
+    current_app,
+    g,
+    has_request_context,
+    redirect,
+    request,
+    session,
+)
 from flask.wrappers import Response as FlaskResponse
 from werkzeug.wrappers import Response
 
 from .._primitives import clear_site_data_value, path_is_exempt, require_plain
+from .._served import Watch
 from ..assurance import SessionAssurance
 from ..authentication import method_names
 from ..exceptions import SessionConfigurationError
@@ -47,11 +58,24 @@ logger = logging.getLogger("session_armor.session")
 step_up_logger = logging.getLogger("session_armor.step_up")
 _EXTENSION_KEY = "session_armor"
 _VERIFIED_FLAG = "_session_armor_verified"
+# What this adapter writes to ``g``.
+_ON_G = ("session_assurance", _VERIFIED_FLAG)
+_KEPT = "_session_armor_kept"
 
 IdentityResolver = Callable[[], "SessionIdentity | None"]
 FactorsResolver = Callable[[], "Mapping[str, str] | None"]
 ViolationHandler = Callable[[str], "Response | None"]
 BindingChangeHandler = Callable[["tuple[str, ...]"], None]
+
+
+@dataclass(slots=True)
+class _Kept:
+    """What the adapter keeps on a request. ``g`` is no place for it: a request
+    that a view makes to its own application shares that with the view's."""
+
+    watch: Watch
+    #: For such a request: what ``g`` says about the one that goes on after it.
+    outer: dict[str, object]
 
 
 class FlaskSessionArmor:
@@ -71,6 +95,10 @@ class FlaskSessionArmor:
     ``on_binding_change(factors)`` is called with the names of the factors that
     changed (empty when they cannot be told). The request continues whatever
     it returns or raises.
+
+    A session that a view cleared, or replaced with another user's, without
+    calling :meth:`sign_out` ends when the request is answered: its registry
+    record is removed and the audit log says so.
     """
 
     def __init__(
@@ -128,7 +156,10 @@ class FlaskSessionArmor:
         app.extensions[_EXTENSION_KEY] = self
         # First, so no other before_request function sees an unverified session.
         app.before_request_funcs.setdefault(None, []).insert(0, self._before_request)
-        app.after_request(self._after_request)
+        # Flask runs these from the last to the first: this one sees the session
+        # as it is stored, whatever the application's own functions did to it.
+        app.after_request_funcs.setdefault(None, []).insert(0, self._after_request)
+        app.teardown_request(self._teardown_request)
 
     def context(self) -> ClientContext:
         """Read where the current request came from.
@@ -142,7 +173,9 @@ class FlaskSessionArmor:
         directly can write.
         """
 
-        factors = None if self.client_factors is None else self.client_factors()
+        return self._origin(None if self.client_factors is None else self.client_factors())
+
+    def _origin(self, factors: Mapping[str, str] | None = None) -> ClientContext:
         header = self.guard.config.client_ip_header
         secret = self.guard.config.proxy_secret_header
         remote = request.remote_addr or ""
@@ -264,12 +297,12 @@ class FlaskSessionArmor:
 
         Call it before clearing the session: it needs the state to find the
         record. Clearing the rest of the session is the application's job.
-        Returns False when the registry failed and the record could not be
-        removed: a copy of a cookie-held session then stays valid until it
-        expires.
+        The audit log says that the user signed out. Returns False when the
+        registry failed and the record could not be removed: a copy of a
+        cookie-held session then stays valid until it expires.
         """
 
-        return self.guard.sign_out(session, identity)
+        return self.guard.sign_out(session, identity, self._origin())
 
     def require_trusted_session(
         self,
@@ -332,6 +365,16 @@ class FlaskSessionArmor:
         return decorator
 
     def _before_request(self) -> Response | None:
+        environ = request.environ
+
+        def mapping() -> Mapping[str, object] | None:
+            # A proxy: in a request inside this one it is another session.
+            return session if has_request_context() and request.environ is environ else None
+
+        watch = Watch(mapping)
+        outer = {name: g.get(name) for name in _ON_G if name in g} if watch.nested else {}
+        setattr(request, _KEPT, _Kept(watch, outer))
+        setattr(g, _VERIFIED_FLAG, False)
         g.session_assurance = SessionAssurance.unverified("not_evaluated")
         if path_is_exempt(request.path, self.exempt_paths):
             g.session_assurance = SessionAssurance.unverified("exempt_path")
@@ -356,7 +399,17 @@ class FlaskSessionArmor:
             return None
         return self._violation_response(verdict.violation)
 
+    def _teardown_request(self, _error: BaseException | None) -> None:
+        kept = getattr(request, _KEPT, None)
+        if isinstance(kept, _Kept):
+            kept.watch.close()
+            for name, value in kept.outer.items():
+                setattr(g, name, value)
+
     def _after_request(self, response: FlaskResponse) -> FlaskResponse:
+        kept = getattr(request, _KEPT, None)
+        if isinstance(kept, _Kept):
+            self.guard._end_dropped(kept.watch, self._origin)
         if not g.get(_VERIFIED_FLAG, False):
             return response
         if self.no_store:

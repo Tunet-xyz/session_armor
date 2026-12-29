@@ -728,16 +728,18 @@ def test_ending_sessions_is_audited_with_a_prefix_of_the_identifier(
 ) -> None:
     engine = guard(max_sessions=2)
     laptop = sign_in(engine, LAPTOP, now=NOW)
-    sign_in(engine, PHONE, now=NOW + 1)
+    phone = sign_in(engine, PHONE, now=NOW + 1)
     laptop_id = engine.session_identifier(laptop, ALICE)
-    assert laptop_id is not None
+    phone_id = engine.session_identifier(phone, ALICE)
+    assert laptop_id is not None and phone_id is not None
 
     with caplog.at_level(logging.INFO, logger="security.audit"):
-        sign_in(engine, TABLET, now=NOW + 2)  # evicts the laptop
+        tablet = sign_in(engine, TABLET, now=NOW + 2)  # evicts the laptop
+        tablet_id = engine.session_identifier(tablet, ALICE)
         engine.end_all_sessions("alice")
         engine.end_all_sessions("alice")  # nothing left: no event
 
-    limit, requested = audit_lines(caplog)
+    limit, began, requested = audit_lines(caplog)
     assert limit == {
         "event": "session.ended",
         "reason": "session_limit",
@@ -745,6 +747,9 @@ def test_ending_sessions_is_audited_with_a_prefix_of_the_identifier(
         "sid": laptop_id[:16],
         "count": 1,
     }
+    assert tablet_id is not None
+    assert (began["event"], began["sid"]) == ("session.established", tablet_id[:16])
+    assert sorted(requested.pop("sids")) == sorted([tablet_id[:16], phone_id[:16]])
     assert requested == {
         "event": "session.ended",
         "reason": "ended_on_request",

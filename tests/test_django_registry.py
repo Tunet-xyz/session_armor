@@ -431,6 +431,10 @@ MIDDLEWARE = [
 ]
 
 
+class ExemptingMiddleware(SessionSecurityMiddleware):
+    exempt_paths = ("/accounts/logout/",)
+
+
 def test_the_deploy_check_warns_about_an_in_memory_registry_only() -> None:
     def ids(**settings) -> set[str]:
         with override_settings(SESSION_ARMOR_STATE_KEY=KEY, MIDDLEWARE=MIDDLEWARE, **settings):
@@ -446,25 +450,29 @@ def test_the_deploy_check_warns_about_an_in_memory_registry_only() -> None:
 def test_signed_cookie_sessions_with_a_registry_are_not_flagged_as_unrevocable() -> None:
     cookies = "django.contrib.sessions.backends.signed_cookies"
 
-    def ids(**settings) -> set[str]:
+    def found(armor: str = MIDDLEWARE[2], **settings) -> str:
         with override_settings(
-            SESSION_ARMOR_STATE_KEY=KEY, SESSION_ENGINE=cookies, MIDDLEWARE=MIDDLEWARE, **settings
+            SESSION_ARMOR_STATE_KEY=KEY,
+            SESSION_ENGINE=cookies,
+            MIDDLEWARE=[*MIDDLEWARE[:2], armor],
+            **settings,
         ):
-            return {message.id for message in checks.check_deployment()}
+            messages = checks.check_deployment()
+        return " ".join(item.msg for item in messages if item.id == "session_armor.W014")
 
-    assert "session_armor.W014" in ids()
-    # A registry ends a signed-out cookie session only if sign-out removes its record.
-    assert "session_armor.W014" in ids(SESSION_ARMOR_REGISTRY=DB_REGISTRY)
+    assert "keeps working after sign-out" in found()
+    # The middleware notices a sign-out itself, except on a path it does not look at.
+    assert found(SESSION_ARMOR_REGISTRY=DB_REGISTRY) == ""
+    exempting = f"{__name__}.ExemptingMiddleware"
+    assert "on an exempt path" in found(exempting, SESSION_ARMOR_REGISTRY=DB_REGISTRY)
 
-    class Mine(SessionSecurityMiddleware):
-        pass
-
-    user_logged_out.connect(Mine.forget_on_logout)
+    user_logged_out.connect(ExemptingMiddleware.forget_on_logout)
     try:
-        assert "session_armor.W014" not in ids(SESSION_ARMOR_REGISTRY=DB_REGISTRY)
+        assert found(exempting, SESSION_ARMOR_REGISTRY=DB_REGISTRY) == ""
+        assert "keeps working after sign-out" in found(exempting)
     finally:
-        user_logged_out.disconnect(Mine.forget_on_logout)
-    assert "session_armor.W014" in ids(SESSION_ARMOR_REGISTRY=DB_REGISTRY)
+        user_logged_out.disconnect(ExemptingMiddleware.forget_on_logout)
+    assert "on an exempt path" in found(exempting, SESSION_ARMOR_REGISTRY=DB_REGISTRY)
 
 
 # -- network binding ----------------------------------------------------------
@@ -804,6 +812,37 @@ def test_deleting_records_in_the_admin_is_audited(caplog) -> None:
     assert [event["event"] for event in events] == ["session.ended"] * 3
     assert sorted(event["sid"] for event in events) == ["a" * 16, "b" * 16, "c" * 16]
     assert {event["reason"] for event in events} == {"ended_on_request"}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_deletion_in_the_admin_that_is_rolled_back_is_not_audited(caplog) -> None:
+    """The admin deletes in a transaction, and a log entry of its own that
+    cannot be written takes the deletion back."""
+
+    from django.conf import settings
+    from django.db import transaction
+
+    installed = [*settings.INSTALLED_APPS, "django.contrib.messages", "django.contrib.admin"]
+    with override_settings(
+        INSTALLED_APPS=installed, SESSION_ARMOR_STATE_KEY=KEY, SESSION_ARMOR_REGISTRY=DB_REGISTRY
+    ):
+        from django.contrib import admin
+
+        DatabaseSessionRegistry().add(record("a" * 64))
+        model_admin = admin.site._registry[SessionEntry]
+        request = RequestFactory().post("/")
+
+        with caplog.at_level(logging.INFO, logger="security.audit"):
+            with pytest.raises(RuntimeError), transaction.atomic():
+                model_admin.delete_model(request, SessionEntry.objects.get())
+                raise RuntimeError("the admin's log could not be written")
+            assert caplog.records == [] and SessionEntry.objects.count() == 1
+            with transaction.atomic():
+                model_admin.delete_queryset(request, SessionEntry.objects.all())
+                assert caplog.records == []
+
+    (event,) = [json.loads(item.getMessage().split(" ", 1)[1]) for item in caplog.records]
+    assert (event["event"], event["sid"]) == ("session.ended", "a" * 16)
 
 
 # -- key rotation -------------------------------------------------------------
@@ -1190,7 +1229,7 @@ def test_the_limit_is_applied_again_when_the_sign_ins_transaction_commits(
                 # see when it counted and which has committed by now.
                 DatabaseSessionRegistry().add(record("other"))
                 assert SessionEntry.objects.count() == 2
-                assert _audited(caplog) == []
+                assert [entry["event"] for entry in _audited(caplog)] == ["session.established"]
 
             # Committed: the limit holds, and the session that went is audited.
             (left,) = SessionEntry.objects.all()

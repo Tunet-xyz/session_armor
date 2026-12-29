@@ -12,15 +12,23 @@ from ..session import SessionSecurityMiddleware
 from .models import SessionEntry
 
 
-def _audit(subject: str, session_identifier: str, count: int) -> None:
+def _audit(request: object, subject: str, session_identifier: str) -> None:
     # The same session.ended event the middleware writes when a user ends one.
     writer = SessionSecurityMiddleware(lambda _request: None)  # type: ignore[arg-type,return-value]
-    if reserved_subject(subject):
-        # The link of an impersonated session: its subject is derived from
-        # the user's and names nobody, so the event names nobody either.
-        writer._audit_ended("", session_identifier, "ended_on_request", count=0, impersonations=1)
-        return
-    writer._audit_ended(subject, session_identifier, "ended_on_request", count=count)
+    # The link of an impersonated session: its subject is derived from the
+    # user's and names nobody, so the event names nobody either.
+    link = reserved_subject(subject)
+    # The admin deletes in a transaction, which can still be rolled back.
+    writer._when_final(
+        lambda: writer._audit_ended(
+            "" if link else subject,
+            (session_identifier,),
+            "ended_on_request",
+            count=0 if link else 1,
+            impersonations=1 if link else 0,
+            request=request,
+        )
+    )
 
 
 @admin.register(SessionEntry)
@@ -62,13 +70,13 @@ class SessionEntryAdmin(admin.ModelAdmin):  # type: ignore[type-arg]
     def delete_model(self, request, obj) -> None:  # type: ignore[no-untyped-def]
         subject, identifier = obj.subject, obj.session_identifier
         super().delete_model(request, obj)
-        _audit(subject, identifier, 1)
+        _audit(request, subject, identifier)
 
     def delete_queryset(self, request, queryset) -> None:  # type: ignore[no-untyped-def]
         ended = list(queryset.values_list("subject", "session_identifier"))
         super().delete_queryset(request, queryset)
         for subject, identifier in ended:
-            _audit(subject, identifier, 1)
+            _audit(request, subject, identifier)
 
     @admin.display(description="established", ordering="established_at")
     def established(self, entry: SessionEntry) -> datetime:

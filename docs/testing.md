@@ -85,6 +85,33 @@ test client sends. If your client sends a User-Agent, pass the same one:
 `force_login(client, user, user_agent="...")`. Pass `middleware=YourSubclass`
 if `MIDDLEWARE` lists a subclass.
 
+## Audit events in Django's `TestCase`
+
+The events of sessions that were ended [through the
+registry](sessions.md#transactions), such as `sessions.end_all_sessions(user)`
+or the session limit, are written when the transaction has committed. Django's
+`TestCase` and pytest-django's `db` fixture run each test in a transaction that
+never commits, so ask for the callbacks:
+
+```python
+from django.contrib.auth import get_user_model
+from django.test import TestCase
+
+from session_armor.adapters.django.testing import force_login
+
+
+class SignOutEverywhere(TestCase):
+    def test_is_audited(self):
+        force_login(self.client, get_user_model().objects.create_user("ada"))
+        with self.assertLogs("security.audit", "INFO") as log:
+            with self.captureOnCommitCallbacks(execute=True):
+                self.client.post("/sessions/end-all/")
+        self.assertIn('"reason":"ended_on_request"', "".join(log.output))
+```
+
+With pytest-django, use its `django_capture_on_commit_callbacks` fixture the
+same way. Signing in and signing out write their events at once.
+
 ## An AccessGate policy
 
 ```python

@@ -529,19 +529,27 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
         middleware.get_sessions_valid_after
         is not SessionSecurityMiddleware.get_sessions_valid_after
     )
-    if (
-        getattr(settings, "SESSION_ENGINE", "") == _SIGNED_COOKIES
-        and not overrides_revocation
-        # A registry ends a signed-out session only if sign-out removes its record.
-        and (registry is None or not _forgets_on_logout())
-    ):
+    recalled = getattr(settings, "SESSION_ENGINE", "") != _SIGNED_COOKIES or overrides_revocation
+    if not recalled and registry is None:
         messages.append(
             Warning(
                 "Sessions are stored in signed cookies, which no server can delete: a "
                 "copied cookie keeps working after sign-out until it times out.",
-                hint="Use a server-side session backend, set SESSION_ARMOR_REGISTRY and "
-                "connect forget_on_logout so a signed-out session is refused, or override "
-                "get_sessions_valid_after() so sessions can be revoked.",
+                hint="Use a server-side session backend, set SESSION_ARMOR_REGISTRY so that "
+                "a signed-out session is refused, or override get_sessions_valid_after() so "
+                "sessions can be revoked.",
+                id="session_armor.W014",
+            )
+        )
+    elif not recalled and middleware.exempt_paths and not _forgets_on_logout():
+        # With a registry the middleware ends a signed-out session wherever
+        # it looks at sessions, which it does not on an exempt path.
+        messages.append(
+            Warning(
+                "Sessions are stored in signed cookies, and nothing ends one that is signed "
+                "out on an exempt path: a copied cookie keeps working until it times out.",
+                hint="Connect forget_on_logout to user_logged_out, or do not exempt the path "
+                "users sign out on.",
                 id="session_armor.W014",
             )
         )

@@ -1229,8 +1229,8 @@ def test_deleting_a_link_in_the_admin_is_audited_as_an_impersonation(registry, c
         from session_armor.adapters.django.registry import admin
 
         with caplog.at_level(logging.INFO, logger="security.audit"):
-            admin._audit(link.subject, link.session_identifier, 1)
-            admin._audit("staff-7", "s" * 64, 1)
+            admin._audit(None, link.subject, link.session_identifier)
+            admin._audit(None, "staff-7", "s" * 64)
     link_event, own = _ended(caplog)
     # The link's subject names nobody, so the event does not pretend to.
     assert (link_event["uid"], link_event["count"], link_event["impersonations"]) == (None, 0, 1)

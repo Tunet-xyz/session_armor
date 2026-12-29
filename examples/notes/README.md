@@ -79,6 +79,10 @@ AUDIT_DENIED {"event":"session.terminated","reason":"fingerprint_mismatch","uid"
 Reload the page in your browser: you are signed out there too. The session no
 longer exists on the server, so the copied cookie is worth nothing.
 
+Every line of a session has the same `sid`. Search the output for the one in
+this line, and you have the session's whole story: `session.established` when
+you signed in, each request since, and how it ended.
+
 ## 3. How permissions are decided (3 minutes)
 
 Every rule is in [`notes/policies.py`](notes/policies.py):

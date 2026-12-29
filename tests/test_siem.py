@@ -40,6 +40,7 @@ REQUEST = {
     "event": "request.completed",
     "rid": "0f1e2d3c4b5a69788796a5b4c3d2e1f0",
     "uid": "42",
+    "sid": SID,
     "method": "GET",
     "path": "/orders/7",
     "status": 200,
@@ -51,21 +52,52 @@ IMPERSONATION = {
     "uid": "42",
     "actor": "7",
     "sid": SID,
+    "actor_sid": "71f8e3b20c9d4a56",
     "why": "ticket 311",
     "expires_at": 1_798_554_000,
     "ip_hash": HASH,
 }
 EVENTS: dict[str, dict[str, object]] = {
+    "signed in": {
+        "event": "session.established",
+        "uid": "42",
+        "sid": SID,
+        "ip_hash": HASH,
+        "methods": ["pwd", "otp", "mfa"],
+        "rid": REQUEST["rid"],
+    },
+    "signed in at a provider": {
+        "event": "session.established",
+        "uid": "42",
+        "sid": SID,
+        "ip_hash": HASH,
+        "issuer": "https://idp.example.com/",
+    },
+    "bound on first use": {
+        "event": "session.established",
+        "uid": "42",
+        "sid": SID,
+        "ip_hash": HASH,
+        "first_use": True,
+    },
+    "not let in": {
+        "event": "session.refused",
+        "reason": "session_limit",
+        "uid": "42",
+        "ip_hash": HASH,
+    },
     "timeout": {
         "event": "session.terminated",
         "reason": "idle_timeout",
         "uid": "42",
+        "sid": SID,
         "ip_hash": HASH,
     },
     "stolen": {
         "event": "session.terminated",
         "reason": "fingerprint_mismatch",
         "uid": "42",
+        "sid": SID,
         "ip_hash": HASH,
         "factors": ["ip", "user_agent"],
     },
@@ -74,6 +106,15 @@ EVENTS: dict[str, dict[str, object]] = {
         "reason": "session_evaluation_error",
         "uid": None,
         "ip_hash": HASH,
+    },
+    "signed out": {
+        "event": "session.ended",
+        "reason": "signed_out",
+        "uid": "42",
+        "sid": SID,
+        "count": 1,
+        "ip_hash": HASH,
+        "rid": REQUEST["rid"],
     },
     "ended": {
         "event": "session.ended",
@@ -88,7 +129,8 @@ EVENTS: dict[str, dict[str, object]] = {
         "reason": "identity_provider",
         "uid": "42",
         "sid": None,
-        "count": 3,
+        "sids": [SID, "0a1b2c3d4e5f6071"],
+        "count": 2,
         "signal": "jti-1",
     },
     "ended by the actor": {
@@ -122,7 +164,7 @@ EVENTS: dict[str, dict[str, object]] = {
         "issuer": "https://idp.example.com/",
         "signal": "jti-1",
         "issued_at": 1_798_549_990,
-        "count": 3,
+        "count": 2,
     },
     "request": REQUEST,
     "refused": {**REQUEST, "status": 403},
@@ -185,7 +227,7 @@ def test_every_event_the_library_writes_has_its_place() -> None:
             text = path.read_text(encoding="utf-8")
             names.update(re.findall(r'"((?:session|request)\.[a-z_]+)"', text))
 
-    assert len(names) == 10
+    assert len(names) == 12
     assert names == set(module._OCSF_EVENTS) == set(module._ECS_EVENTS)
 
 
@@ -222,7 +264,7 @@ def test_random_events_are_valid_and_complete() -> None:
         {"deep": ["b"]},
         "\u202e\u0085'\"<",
     ]
-    for _ in range(3000):
+    for _ in range(6000):
         event = dict(rng.choice(list(EVENTS.values())))
         for name in rng.sample(sorted(event), k=min(2, len(event))):
             if rng.random() < 0.3:
@@ -230,7 +272,9 @@ def test_random_events_are_valid_and_complete() -> None:
             else:
                 event[name] = rng.choice(odd)
         if rng.random() < 0.3:
-            event[rng.choice(["tenant", "truncated", "signal", "actor", "type"])] = rng.choice(odd)
+            more = ["tenant", "truncated", "signal", "actor", "actor_sid", "type", "sid", "rid"]
+            more += ["issuer", "first_use", "sids"]
+            event[rng.choice(more)] = rng.choice(odd)
 
         for document, problems in ((ocsf(event), ocsf_problems), (ecs(event), ecs_problems)):
             assert problems(document) == [], event
@@ -248,6 +292,11 @@ def test_random_events_are_valid_and_complete() -> None:
 @pytest.mark.parametrize(
     ("name", "activity", "status", "disposition"),
     [
+        ("signed in", "Authentication: Logon", "Success", None),
+        ("signed in at a provider", "Authentication: Logon", "Success", None),
+        ("bound on first use", "Authentication: Logon", "Success", None),
+        ("not let in", "Authentication: Logon", "Failure", "Blocked"),
+        ("signed out", "Authentication: Logoff", "Success", None),
         ("timeout", "Authentication: Logoff", "Success", None),
         ("stolen", "Authentication: Logoff", "Success", "Access Revoked"),
         ("nobody", "Authentication: Logoff", "Success", "Access Revoked"),
@@ -277,6 +326,12 @@ def test_ocsf_says_what_happened(
 @pytest.mark.parametrize(
     ("name", "category", "kind", "outcome"),
     [
+        ("signed in", "authentication session", "start", "success"),
+        ("signed in at a provider", "authentication session", "start", "success"),
+        # Nobody signed in: a request came with a session that had no binding yet.
+        ("bound on first use", "session", "start", "success"),
+        ("not let in", "authentication session", "start", "failure"),
+        ("signed out", "session", "end", None),
         ("timeout", "session", "end", None),
         ("stolen", "session", "end", None),
         ("nobody", "session", "end", None),
@@ -295,7 +350,7 @@ def test_ocsf_says_what_happened(
 def test_ecs_says_what_happened(name: str, category: str, kind: str, outcome: str | None) -> None:
     event = ecs(EVENTS[name])["event"]
 
-    assert (event["category"], event["type"]) == ([category], [kind])
+    assert (event["category"], event["type"]) == (category.split(), [kind])
     assert event.get("outcome") == outcome
     assert event["action"] == EVENTS[name]["event"]
 
@@ -322,6 +377,7 @@ def test_a_whole_event_in_both_forms() -> None:
         "disposition_id": 24,
         "disposition": "Access Revoked",
         "user": {"uid": "42"},
+        "session": {"uid": SID},
         "service": {"name": "shop"},
         "src_endpoint": {"uid": HASH},
         "metadata": {
@@ -352,8 +408,58 @@ def test_a_whole_event_in_both_forms() -> None:
         },
         "user": {"id": "42"},
         "related": {"user": ["42"], "hash": [HASH]},
-        "session_armor": {"factors": ["ip", "user_agent"], "ip_hash": HASH},
+        "session_armor": {"factors": ["ip", "user_agent"], "ip_hash": HASH, "sid": SID},
     }
+
+
+def test_a_sign_in_says_how_and_where_the_user_signed_in() -> None:
+    event, document = ocsf(EVENTS["signed in"]), ecs(EVENTS["signed in"])
+
+    assert event["auth_factors"] == [
+        {"factor_type_id": 11, "factor_type": "Password"},
+        {"factor_type_id": 7, "factor_type": "OTP"},
+    ]
+    assert event["is_mfa"] is True and event["session"] == {"uid": SID}
+    assert document["session_armor"]["methods"] == ["pwd", "otp", "mfa"]
+    # The identity provider vouched for the user, who is the one acting.
+    vouched = ocsf(EVENTS["signed in at a provider"])
+    issuer = "https://idp.example.com/"
+    assert vouched["actor"] == {"user": {"uid": "42"}, "idp": {"uid": issuer, "issuer": issuer}}
+    assert "actor" not in event and "is_mfa" not in vouched
+    assert ecs(EVENTS["signed in at a provider"])["session_armor"]["issuer"] == issuer
+    # A field of that name from the application is not lost to the provider's.
+    named = ocsf({**EVENTS["signed in at a provider"], "actor": "7", "actor_sid": "a1"})["actor"]
+    assert (named["user"], named["session"], named["idp"]["uid"]) == (
+        {"uid": "7"},
+        {"uid": "a1"},
+        issuer,
+    )
+    first = EVENTS["bound on first use"]
+    assert ocsf(first)["unmapped"] == {"first_use": True}
+    assert ecs(first)["session_armor"]["first_use"] is True
+
+
+@pytest.mark.parametrize("name", ["signed in", "signed out", "request"])
+def test_what_happened_in_a_request_is_found_with_the_request(name: str) -> None:
+    rid = REQUEST["rid"]
+
+    assert ocsf(EVENTS[name])["http_request"]["uid"] == rid
+    assert ecs(EVENTS[name])["http"]["request"]["id"] == rid
+
+
+def test_a_request_names_the_session_it_was_made_in() -> None:
+    assert ocsf(REQUEST)["actor"] == {"user": {"uid": "42"}, "session": {"uid": SID}}
+    assert ecs(REQUEST)["session_armor"]["sid"] == SID
+    # Also without a user: a session alone can be the actor.
+    assert ocsf({**REQUEST, "uid": None})["actor"] == {"session": {"uid": SID}}
+
+
+def test_an_impersonation_names_both_sessions() -> None:
+    event = ocsf(EVENTS["impersonation started"])
+
+    assert event["session"]["uid"] == SID
+    assert event["actor"] == {"user": {"uid": "7"}, "session": {"uid": "71f8e3b20c9d4a56"}}
+    assert ecs(EVENTS["impersonation started"])["session_armor"]["actor_sid"] == "71f8e3b20c9d4a56"
 
 
 @pytest.mark.parametrize(
@@ -404,9 +510,10 @@ def test_the_status_of_a_request_decides_its_outcome(
 
 
 def test_only_text_and_whole_numbers_identify_a_user() -> None:
-    assert ocsf({**REQUEST, "uid": 42})["actor"] == {"user": {"uid": "42"}}
+    request = {name: value for name, value in REQUEST.items() if name != "sid"}
+    assert ocsf({**request, "uid": 42})["actor"] == {"user": {"uid": "42"}}
     for odd in (True, 4.2, ["42"], {"id": "42"}):
-        event, document = ocsf({**REQUEST, "uid": odd}), ecs({**REQUEST, "uid": odd})
+        event, document = ocsf({**request, "uid": odd}), ecs({**request, "uid": odd})
         assert "actor" not in event and event["unmapped"] == {"uid": odd}
         assert "user" not in document and document["session_armor"]["uid"] == odd
 
@@ -418,7 +525,7 @@ def test_a_user_who_is_not_known_is_told_from_one_who_is() -> None:
 
 
 def test_a_request_without_impersonation_is_the_users_own() -> None:
-    assert ocsf(REQUEST)["actor"] == {"user": {"uid": "42"}}
+    assert ocsf(REQUEST)["actor"]["user"] == {"uid": "42"}
     assert ecs(REQUEST)["user"] == {"id": "42"}
     assert "unmapped" not in ocsf(REQUEST)
 
@@ -530,13 +637,16 @@ def test_logging_configured_as_documented_writes_the_engines_events(formatter: t
 
     guard.evaluate(session, alice, ClientContext("198.51.100.9", "Other/1.0"), now=NOW + 5)
 
-    (written,) = [json.loads(handler.format(item)) for item in handler.buffer]
+    began, written = [json.loads(handler.format(item)) for item in handler.buffer]
     if formatter is OCSFFormatter:
-        assert ocsf_problems(written) == []
+        assert ocsf_problems(began) == ocsf_problems(written) == []
+        assert began["type_name"] == "Authentication: Logon"
+        assert began["session"] == written["session"]
         assert written["user"] == {"uid": "alice"} and written["disposition"] == "Access Revoked"
         assert written["metadata"]["log_name"] == "siem.test"
     else:
-        assert ecs_problems(written) == []
+        assert ecs_problems(began) == ecs_problems(written) == []
+        assert began["event"]["category"] == ["authentication", "session"]
         assert written["user"] == {"id": "alice"} and written["log"]["logger"] == "siem.test"
 
 
