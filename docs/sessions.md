@@ -320,6 +320,8 @@ the limit to what is stored, for a store that has to do this some other way.
 | `SESSION_ARMOR_USER_AGENT_BINDING` | `"exact"` | `"stable"` binds to the User-Agent without its version numbers, so a browser update does not end the session. See [User-Agent binding](#user-agent-binding). |
 | `SESSION_ARMOR_BINDING_ENFORCEMENT` | `"enforce"` | `"observe"` audits a binding change and keeps the session. See [Observing before you enforce](#observing-before-you-enforce). |
 | `SESSION_ARMOR_CLEAR_SITE_DATA` | `()` | *New after 1.2.* What the browser is asked to drop when a session ends, such as `("cache", "storage")`. See [Clearing the browser when a session ends](#clearing-the-browser-when-a-session-ends). |
+| `SESSION_ARMOR_RECHECK_INTERVAL` | `None` | *New after 1.2.* Look at the session of an open event stream again after this many seconds, 1 to 86400, and end the stream when the session is over. See [Connections that stay open](connections.md). |
+| `SESSION_ARMOR_LIVE_MEDIA_TYPES` | `("text/event-stream", "multipart/x-mixed-replace")` | *New after 1.2.* The media types of the streamed responses that this applies to: those that have no end of their own. |
 
 `manage.py check` reports an invalid value as `session_armor.E001`.
 `check --deploy` warns (`session_armor.W018`) when the registry is the

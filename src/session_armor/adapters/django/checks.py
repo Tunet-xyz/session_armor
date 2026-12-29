@@ -25,6 +25,7 @@ from ...binding import OBSERVE
 from ...exceptions import SessionConfigurationError
 from ...nist import AAL_LIMITS, timeout_findings
 from ...registry import InMemorySessionRegistry
+from ._live import live_media_types, recheck_interval
 from .gate import GateMiddleware
 from .session import (
     SessionSecurityMiddleware,
@@ -360,6 +361,8 @@ def _setting_errors(middleware: type[SessionSecurityMiddleware]) -> list[CheckMe
         _clear_site_data,
         # Validates the settings and then imports the registry, as a request does.
         _session_ledger,
+        recheck_interval,
+        live_media_types,
     ]
     readers.extend(
         (lambda name=name, default=default: _boolean(name, default))

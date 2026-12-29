@@ -7,12 +7,14 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import secrets
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from typing import cast
 
 from django.conf import settings
 from django.http.response import HttpResponseBase
@@ -20,6 +22,7 @@ from django.shortcuts import redirect
 from django.utils.functional import Promise
 from django.utils.module_loading import import_string
 
+from ... import _connections
 from ... import authentication as _authentication
 from ... import binding as _binding
 from ... import impersonation as _impersonation
@@ -29,6 +32,7 @@ from ..._primitives import (
     _subkey,
     binding_address,
     clear_site_data_value,
+    closed_entry,
     credential_name,
     ended_entry,
     established_entry,
@@ -52,6 +56,14 @@ from ...registry import (
     SessionRecord,
     SessionRegistry,
     validate_limit,
+)
+from ._live import (
+    LiveConnection,
+    as_stored,
+    end_with_session,
+    goes_on,
+    live_media_types,
+    recheck_interval,
 )
 from .utils import (
     _audit_sealer,
@@ -413,6 +425,17 @@ def _verified_with(compute: Callable[[bytes | None], str], stored: str) -> bool 
     return None
 
 
+def _times_out(assurance: SessionAssurance, absolute_timeout: int, idle_timeout: int) -> float:
+    """When a session that was just verified times out if nobody uses it before."""
+
+    established, active = assurance.established_at, assurance.last_activity_at
+    return min(
+        math.inf if established is None else established + absolute_timeout,
+        math.inf if active is None else active + idle_timeout,
+        assurance.impersonation_expires_at or math.inf,
+    )
+
+
 class SessionSecurityMiddleware:
     """Continuously evaluate authenticated Django sessions and publish evidence."""
 
@@ -452,6 +475,8 @@ class SessionSecurityMiddleware:
         return response
 
     def _serve(self, request) -> HttpResponseBase:
+        # Before the session is loaded, so that nothing which ends it later is missed.
+        since = _connections.calls()
         request.session_assurance = SessionAssurance.unverified("not_evaluated")
         if self._is_exempt(request):
             request.session_assurance = SessionAssurance.unverified("exempt_path")
@@ -484,6 +509,9 @@ class SessionSecurityMiddleware:
             _binding_enforcement()
             _clear_site_data()
             _session_ledger()
+            interval = recheck_interval()
+            if interval is not None:
+                live_media_types()
             resolution = (
                 _seconds("SESSION_ARMOR_LAST_ACTIVE_RESOLUTION", 0, allow_zero=True)
                 if self.last_active_resolution is None
@@ -563,12 +591,33 @@ class SessionSecurityMiddleware:
 
         # Application exceptions retain their normal Django behavior. Only the
         # security evaluation above is contained as a session violation.
+        nonce = None if interval is None else request.session["_sa_nonce"]
         response = self.get_response(request)
         if enforce_no_store:
             response.headers.setdefault("Cache-Control", "private, no-store")
         if not is_authenticated(request):
             # The request arrived signed in and leaves signed out.
             self._clear_site_data(response)
+        elif (
+            interval is not None
+            and goes_on(response)
+            # Not the answer of a sign-in, which is no more verified than that
+            # of one that came without a session.
+            and request.session.get("_sa_nonce") == nonce
+        ):
+            end_with_session(
+                response,
+                LiveConnection(
+                    self,
+                    request,
+                    "stream",
+                    opened_with=evidence,
+                    subjects=self._rests_on(evidence),
+                    interval=interval,
+                    until=_times_out(evidence, absolute_timeout, idle_timeout),
+                    since=since,
+                ),
+            )
         return response
 
     # -- the sessions of a request ------------------------------------------
@@ -614,6 +663,8 @@ class SessionSecurityMiddleware:
             for entry in journal.renamed:
                 if not entry.final:
                     self._remove(entry.session, level=logging.ERROR)
+                # What was opened with it is not of the session that took its place.
+                _connections.recheck((entry.session.subject,))
             for entry, reason, found in journal.ended:
                 if not entry.final:
                     found = self._remove(entry.session, level=logging.ERROR) or found
@@ -706,6 +757,8 @@ class SessionSecurityMiddleware:
                 request=request,
                 ip_hash=lambda: self._address(request),
             )
+        # A registry has seen to it when the record went. Without one, nobody else does.
+        _connections.recheck((session.subject,))
 
     def _accounted_for(self, request, nonce: str) -> None:
         """The audit log is about to say what became of a session: nothing is
@@ -996,6 +1049,21 @@ class SessionSecurityMiddleware:
         """
 
         return None
+
+    def reload_user(self, request):
+        """Return who a connection that stays open is of, as they are now.
+
+        Only with ``SESSION_ARMOR_RECHECK_INTERVAL``. ``request`` is the one
+        that opened it, with the session as it is stored now. Django is asked
+        whose session that is, so a user who was deactivated or whose password
+        was changed is not signed in any more. A user that something else
+        signed in is returned as they were: override this to look them up. The
+        connection is closed when the user is not authenticated.
+        """
+
+        from django.contrib.auth import SESSION_KEY, get_user
+
+        return get_user(request) if SESSION_KEY in request.session else request.user
 
     def get_login_url(self, request) -> str:
         return getattr(settings, "LOGIN_URL", "/")
@@ -2066,7 +2134,9 @@ class SessionSecurityMiddleware:
         self._note_session(request, (user, identifier))
         self._accounted_for(request, old.nonce)
         journal = _journal(request)
-        if journal is not None:
+        if journal is None:
+            _connections.recheck((old.subject,))
+        else:
             journal.renamed.append(self._told(_Open(old)))
             self._open(journal, _Open(session, fresh=True))
         return identifier
@@ -2361,6 +2431,7 @@ class SessionSecurityMiddleware:
         notes: dict[str, object],
         user=None,
         rebind: bool = False,
+        passive: bool = False,
     ) -> str | None:
         """Why the session is not usable, or ``None``.
 
@@ -2371,9 +2442,16 @@ class SessionSecurityMiddleware:
         binding change was seen and not enforced. Only with ``rebind`` is such
         a session bound to this client, and reported by the caller, so that
         one change is reported once.
+
+        ``passive`` is a look at a session that is not being used, by a
+        request that :func:`~._live.as_stored` made: its record is read and
+        not marked as seen, and ``notes`` receives ``until``, when it times
+        out if nobody uses it.
         """
 
-        refuse_reserved(self.get_subject_identifier(request.user if user is None else user))
+        claims_user = request.user if user is None else user
+        subject = self.get_subject_identifier(claims_user)
+        refuse_reserved(subject)
         if request.session.get("_sa_version") != _STATE_VERSION:
             return "unsupported_security_state"
         if not _STATE_KEYS <= set(request.session.keys()):
@@ -2405,12 +2483,12 @@ class SessionSecurityMiddleware:
             return "state_integrity_failure"
         grant = _impersonation.stored(request.session)
         if grant is None:
-            notes["owner"] = self.get_subject_identifier(request.user if user is None else user)
+            notes["owner"] = subject
         if started > now + clock_skew or seen > now + clock_skew:
             return "future_security_state"
         _events, violation = self._authentication_events(
             request,
-            request.user if user is None else user,
+            claims_user,
             nonce,
             started=started,
             now=now,
@@ -2423,11 +2501,10 @@ class SessionSecurityMiddleware:
         granted: bool | None = True
         if grant is not None:
             found = grant
-            subject_now = self.get_subject_identifier(request.user if user is None else user)
             granted = _verified_with(
                 lambda key: _mac(
                     _impersonation.MAC_PURPOSE,
-                    _impersonation.mac_values(nonce, subject_now, found),
+                    _impersonation.mac_values(nonce, subject, found),
                     key=key,
                 ),
                 str(request.session[_impersonation.MAC_KEY]),
@@ -2444,7 +2521,7 @@ class SessionSecurityMiddleware:
             if user is None and not self._impersonator_stands(grant):
                 # The actor was revoked, deactivated or removed: so is this session.
                 return "session_revoked"
-        valid_after = self.get_sessions_valid_after(request.user if user is None else user)
+        valid_after = self.get_sessions_valid_after(claims_user)
         if valid_after is not None:
             if _stored_timestamp(valid_after) is None:
                 # Contained by the caller: an unusable answer never keeps a session.
@@ -2453,7 +2530,27 @@ class SessionSecurityMiddleware:
                 return "session_revoked"
         if now - started > absolute_timeout:
             return "absolute_timeout"
-        if now - seen > idle_timeout:
+        # An impersonated session lives on its actor's record: ending the
+        # actor's sessions ends it, and it takes no place among the user's.
+        owner = subject if grant is None else grant.actor
+        known: SessionRecord | None = None
+        idle_since = seen
+        if passive:
+            book = _session_book()
+            if book is not None:
+                known = book.look(nonce, owner)
+                if known is None:
+                    return "session_ended"
+                if request.session.held_by_client:
+                    # What the browser held then says nothing of the requests
+                    # since. The record trails them by up to this much. A
+                    # session that may still be in use is not given up.
+                    trails = _registry_settings()[3]
+                    idle_since = max(seen, known.last_seen_at + trails)
+                    request.session["_sa_seen_at"] = max(seen, known.last_seen_at)
+            ends = [started + absolute_timeout, idle_since + idle_timeout]
+            notes["until"] = min(ends if grant is None else [*ends, grant.expires_at])
+        if now - idle_since > idle_timeout:
             return "idle_timeout"
         binding = _verified_with(lambda key: self._binding_mac(request, key=key), stored_binding)
         if binding is None:
@@ -2482,7 +2579,6 @@ class SessionSecurityMiddleware:
             # and the change reported, only if nothing else ends the session;
             # without ``rebind`` that is left to the next request.
             observed, binding = rebind, not rebind
-        claims_user = request.user if user is None else user
         claims: bool | None = True
         if _boolean("SESSION_ARMOR_DETECT_CLAIM_DRIFT", True):
             claims = _verified_with(
@@ -2501,17 +2597,12 @@ class SessionSecurityMiddleware:
             if grant is not None and not granted:
                 request.session[_impersonation.MAC_KEY] = _mac(
                     _impersonation.MAC_PURPOSE,
-                    _impersonation.mac_values(
-                        nonce, self.get_subject_identifier(claims_user), grant
-                    ),
+                    _impersonation.mac_values(nonce, subject, grant),
                 )
             request.session["_sa_state_mac"] = self._state_mac(request, user=user)
         book = _session_book()
         if book is not None:
-            # An impersonated session lives on its actor's record: ending the
-            # actor's sessions ends it, and it takes no place among the user's.
-            subject = self.get_subject_identifier(claims_user)
-            record = book.find(nonce, subject if grant is None else grant.actor, now)
+            record = book.find(nonce, owner, now) if known is None else known.session_identifier
             if record is None:
                 # Ended from another session, by an administrator, or by the limit.
                 return "session_ended"
@@ -2523,6 +2614,70 @@ class SessionSecurityMiddleware:
         if observed:
             notes["observed"] = True
         return None
+
+    def _look_again(
+        self, request, opened_with: SessionAssurance
+    ) -> tuple[_connections.Found, SessionAssurance | None]:
+        """Verify the session of a request that was answered before, as it is
+        stored now. It changes nothing, and is no activity of the user."""
+
+        from django.contrib.auth import SESSION_KEY
+
+        asked = as_stored(request)
+        if not asked.session.keys():
+            # Signed out, ended from elsewhere, expired, or given another key.
+            return _connections.Found("session_ended"), None
+        if SESSION_KEY in request.session and SESSION_KEY not in asked.session:
+            return _connections.Found("unauthenticated"), None
+        asked.user = self.reload_user(asked)
+        if not is_authenticated(asked):
+            return _connections.Found("unauthenticated"), None
+        if self.get_subject_identifier(asked.user) != opened_with.subject_identifier:
+            # The application still has the user that the connection was opened by.
+            return _connections.Found("subject_changed"), None
+        if "_sa_version" not in asked.session:
+            partial = any(str(key).startswith(_PREFIX) for key in asked.session.keys())
+            return _connections.Found(
+                "partial_security_state" if partial else "session_not_established"
+            ), None
+        now = time.time()
+        notes: dict[str, object] = {}
+        violation = self._validate_state(
+            asked,
+            now=now,
+            absolute_timeout=_seconds("SESSION_ARMOR_ABSOLUTE_TIMEOUT", 28_800),
+            idle_timeout=_seconds("SESSION_ARMOR_IDLE_TIMEOUT", 1_800),
+            clock_skew=_seconds("SESSION_ARMOR_CLOCK_SKEW", 60, allow_zero=True),
+            notes=notes,
+            passive=True,
+        )
+        if violation is not None:
+            return _connections.Found(violation), None
+        assurance = self._assurance(asked, now, notes)
+        return _connections.Found(None, cast(float, notes["until"])), assurance
+
+    def _rests_on(self, assurance: SessionAssurance) -> set[str]:
+        """The subjects whose sessions a connection depends on."""
+
+        target, actor = str(assurance.subject_identifier), assurance.impersonator
+        if actor is None:
+            return {target}
+        book = _session_book()
+        return {actor, target} if book is None else book.impersonation_rests_on(actor, target)
+
+    def recheck_connections(self, user) -> int:
+        """Look at the event streams and WebSockets of ``user`` now, not when
+        ``SESSION_ARMOR_RECHECK_INTERVAL`` has passed.
+
+        That happens by itself when this process ends a session of theirs.
+        Call it in every process when something else did: you deactivated the
+        user, stored a time that :meth:`get_sessions_valid_after` returns, or
+        another server says in a message that it ended a session. It returns
+        how many of them this process has, without waiting: each is closed if
+        its session is over. From any thread.
+        """
+
+        return _connections.recheck((self._subject(user),))
 
     def _assurance(
         self,
@@ -2626,6 +2781,11 @@ class SessionSecurityMiddleware:
             request.session.flush()
         except Exception as error:
             raise RuntimeError("SessionArmor could not invalidate the session.") from error
+        try:
+            # Only now is it gone for whoever looks. Its record was before.
+            _connections.recheck((self.get_subject_identifier(user),))
+        except Exception:
+            logger.warning("SessionArmor could not check a user's connections", exc_info=True)
         self._audit_termination(
             request, user, reason, factors, impersonator, session_identifier
         )
@@ -2733,6 +2893,27 @@ class SessionSecurityMiddleware:
             denied=True,
         )
 
+    def _audit_closed(
+        self, request, opened_with: SessionAssurance, reason: str, connection: str
+    ) -> None:
+        """Record that a connection was closed because its session is over."""
+
+        failed = reason == _connections.FAILED
+        self._audit(
+            lambda: closed_entry(
+                opened_with.subject_identifier,
+                opened_with.session_identifier,
+                reason,
+                connection,
+                self._address(request),
+                opened_with.impersonator,
+            ),
+            "a closed connection",
+            request=request,
+            level=logging.WARNING if failed else logging.INFO,
+            denied=failed,
+        )
+
     def _audit_binding_change(
         self, request, session_identifier: str | None, factors: Sequence[str]
     ) -> None:
@@ -2801,7 +2982,7 @@ class SessionSecurityMiddleware:
         )
 
     @staticmethod
-    def _when_final(act: Callable[[], None]) -> None:
+    def _when_final(act: Callable[[], object]) -> None:
         """Call ``act`` once the registry's records are as they will stay.
 
         Audit events about sessions that were ended through the registry are

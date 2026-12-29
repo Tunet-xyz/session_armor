@@ -93,8 +93,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   For other frameworks `SessionGuard.recheck()` looks at the session of an open
   connection without changing anything, and
   `SessionGuard.recheck_connections(subject)` has the watched connections of a
-  user looked at now, when another process ended the session. Off by default.
-  See `docs/connections.md`.
+  user looked at now, when another process ended the session. In Django
+  `SESSION_ARMOR_RECHECK_INTERVAL = 20` does it for the event streams that views
+  return, and `SESSION_ARMOR_LIVE_MEDIA_TYPES` names what else has no end. Each
+  look reads the session and the user again, so a user who was deactivated or
+  has a new password loses the stream too. `sessions.recheck_connections(user)`
+  has them looked at now, and the middleware's `reload_user(request)` can be
+  overridden for users that something other than Django's `login()` signs in.
+  Off by default. See `docs/connections.md`.
 - Django session engines that do not store session keys.
   `session_armor.adapters.django.backends.db`, `.cached_db` and `.cache` are
   Django's engines of the same name, except that they store a session under a

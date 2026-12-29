@@ -118,13 +118,11 @@ class SessionBook:
                 return name
         return None
 
-    def subjects(self, owner: str, target: str | None = None) -> set[str]:
-        """Whom a session rests on: its records are under these subjects, and
-        ``target`` is the user in whose place it is used, if it is."""
+    def impersonation_rests_on(self, actor: str, target: str) -> set[str]:
+        """The subjects that a session of ``actor`` in the place of ``target``
+        depends on: its records are under them, or its user is one."""
 
-        if target is None:
-            return {owner}
-        return {owner, target, *(self.link_subject(target, key) for key in self._keys)}
+        return {actor, target, *(self.link_subject(target, key) for key in self._keys)}
 
     def known_as(self, nonce: str, owner: str) -> str:
         """The name of the session's record, not marked as seen. Without a

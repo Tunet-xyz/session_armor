@@ -148,6 +148,13 @@ def test_missing_middleware_is_reported(middleware) -> None:
         {"SESSION_ARMOR_REQUIRE_ESTABLISH": 0},
         {"SESSION_ARMOR_NO_STORE": "on"},
         {"SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS": "yes"},
+        {"SESSION_ARMOR_RECHECK_INTERVAL": 0},
+        {"SESSION_ARMOR_RECHECK_INTERVAL": 86_401},
+        {"SESSION_ARMOR_RECHECK_INTERVAL": True},
+        {"SESSION_ARMOR_RECHECK_INTERVAL": 2.5},
+        {"SESSION_ARMOR_LIVE_MEDIA_TYPES": "text/event-stream"},
+        {"SESSION_ARMOR_LIVE_MEDIA_TYPES": None},
+        {"SESSION_ARMOR_LIVE_MEDIA_TYPES": ["text/event-stream; charset=utf-8"]},
         {"SESSION_ARMOR_LAST_ACTIVE_RESOLUTION": 1_800},
         {"SESSION_ARMOR_IDLE_TIMEOUT": 60, "SESSION_ARMOR_LAST_ACTIVE_RESOLUTION": 61},
     ],
@@ -203,6 +210,13 @@ def test_valid_proxy_and_resolution_settings_pass() -> None:
         )
         == []
     )
+
+
+def test_valid_settings_for_open_connections_pass() -> None:
+    for interval in (None, 1, 20, 86_400):
+        assert configuration(SESSION_ARMOR_RECHECK_INTERVAL=interval) == []
+    assert configuration(SESSION_ARMOR_LIVE_MEDIA_TYPES=("text/csv",)) == []
+    assert configuration(SESSION_ARMOR_LIVE_MEDIA_TYPES=[]) == []
 
 
 def test_the_installed_subclass_resolution_is_checked() -> None:

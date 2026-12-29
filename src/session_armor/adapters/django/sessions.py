@@ -52,6 +52,7 @@ __all__ = [
     "impersonate",
     "impersonator",
     "provider_signal_seen",
+    "recheck_connections",
     "record_authentication",
     "record_expires_at",
     "require_provider_registry",
@@ -231,6 +232,21 @@ def end_all_sessions(
     return _instance(middleware).end_all_sessions(
         user, end_impersonations=end_impersonations, actor=actor
     )
+
+
+def recheck_connections(
+    user: Any, *, middleware: _Middleware = SessionSecurityMiddleware
+) -> int:
+    """Look at the event streams and WebSockets that ``user`` has open in this
+    process now, not when ``SESSION_ARMOR_RECHECK_INTERVAL`` has passed.
+
+    Ending a session here does that by itself. Call it when something else
+    ended one: you deactivated the user, or another server says in a message
+    that it did. Returns how many connections there are, without waiting: each
+    is closed if its session is over.
+    """
+
+    return _instance(middleware).recheck_connections(user)
 
 
 def end_provider_sessions(

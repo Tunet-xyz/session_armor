@@ -16,28 +16,24 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-import random
-import time
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping
-from typing import Any, NamedTuple
+import sys
+import weakref
+from collections.abc import AsyncIterable, Awaitable, Callable, Mapping, MutableMapping
+from inspect import isawaitable
+from typing import Any, cast
 
-from ._connections import Opened
+from ._connections import CHECK_FAILED, FAILED, Found, Plan, Schedule
 from .exceptions import SessionConfigurationError
 
 logger = logging.getLogger("session_armor.session")
 
-#: What a check that failed says, in place of why the session is over.
-FAILED = "session_evaluation_error"
 #: The code for "policy violation" of RFC 6455, and the words that go with it.
 #: They tell the client that its session is over and not why.
 CLOSE_CODE = 1008
 CLOSE_REASON = "Session ended."
-# How often in a row a session that cannot be checked is given another chance.
-_CHANCES = 1
+CLOSING_FAILED = "SessionArmor could not close a connection whose session is over"
 # How long a check may take, in seconds, before it counts as failed.
 _PATIENCE = 10
-# A clock that runs a little ahead of the event loop's must not make it spin.
-_SHORTEST_PAUSE = 0.05
 # How long whoever listens for the end of a response has to stop it, in
 # seconds, before the end is an error of whoever goes on sending.
 _LAST_PART = 1
@@ -66,28 +62,49 @@ def require_asyncio() -> None:
         ) from None
 
 
-class Found(NamedTuple):
-    """What a look at a session found."""
-
-    #: Why it is over, or ``None``.
-    violation: str | None
-    #: The moment it times out if nobody uses it until then.
-    until: float | None = None
-
-
 # -- looking again -----------------------------------------------------------------------------
 
 
-class Plan(NamedTuple):
-    """How a connection is looked after."""
+class _Looker:
+    """Looks at the session of one connection, with one look at a time."""
 
-    opened: Opened
-    #: Looks at the session again. Whatever it raises is a check that failed.
-    look: Callable[[], Awaitable[Found]]
-    #: Records that the connection is closed, and why.
-    closed: Callable[[str], object]
-    #: When the session times out, as far as is known when the connection opens.
-    until: float | None
+    def __init__(self, plan: Plan[Awaitable[Found]], answered: Callable[[], None]) -> None:
+        self.schedule = Schedule(plan)
+        #: The look that is running.
+        self.running: asyncio.Future[Found] | None = None
+        self._plan = plan
+        self._answered = answered
+
+    async def look(self) -> str | None:
+        """Why the connection has to be closed, or ``None`` until the next look."""
+
+        self.schedule.begin()
+        return self.schedule.judge(await self._find())
+
+    async def _find(self) -> Found:
+        """What a look finds, or that the check failed: also when it takes too long."""
+
+        if self.running is None:
+            self.running = asyncio.ensure_future(self._plan.look())
+            # If it took too long, its answer is still of use when it comes.
+            self.running.add_done_callback(lambda _looked: self._answered())
+        else:
+            # It took too long. It began before whatever made this look
+            # necessary, so another one follows at once.
+            self._plan.opened.woken = True
+        done, _ = await asyncio.wait({self.running}, timeout=_PATIENCE)
+        if not done:
+            logger.warning(
+                "SessionArmor has waited %d seconds for the check of an open connection's session",
+                _PATIENCE,
+            )
+            return Found(FAILED)
+        looked, self.running = self.running, None
+        error = asyncio.CancelledError() if looked.cancelled() else looked.exception()
+        if error is None:
+            return looked.result()
+        logger.warning(CHECK_FAILED, exc_info=error)
+        return Found(FAILED)
 
 
 def _release(waiter: asyncio.Future[None], _done: object = None) -> None:
@@ -98,81 +115,41 @@ def _release(waiter: asyncio.Future[None], _done: object = None) -> None:
 class _Watcher:
     """Looks at the session of one connection until it is over, then calls ``end``."""
 
-    def __init__(self, plan: Plan, end: Callable[[str], Awaitable[None]]) -> None:
-        self._plan = plan
+    def __init__(self, plan: Plan[Awaitable[Found]], end: Callable[[str], Awaitable[None]]) -> None:
         self._end = end
         self._loop = asyncio.get_running_loop()
         self._resting: asyncio.Future[None] | None = None
-        self._looking: asyncio.Future[Found] | None = None
+        self._looker = _Looker(plan, self._rouse)
         plan.opened.on_wake(lambda: self._loop.call_soon_threadsafe(self._rouse))
         self.task = self._loop.create_task(self._run())
 
     def tasks(self) -> list[asyncio.Future[Any]]:
         """What is still running, for whoever has to stop it."""
 
-        running: list[asyncio.Future[Any]] = [self.task]
-        if self._looking is not None:
-            running.append(self._looking)
-        return running
+        looking = self._looker.running
+        return [self.task] if looking is None else [self.task, looking]
 
-    def _rouse(self, _looked: object = None) -> None:
+    def _rouse(self) -> None:
         if self._resting is not None:
             _release(self._resting)
 
-    async def _rest(self, until: float | None) -> None:
-        # Not all at the same moment: many clients come back together when a
-        # server has been restarted. Nothing secret depends on the number.
-        pause = self._plan.opened.interval * random.uniform(0.8, 1.0)  # nosec B311
-        if until is not None:
-            pause = min(pause, until - time.time())
+    async def _rest(self) -> None:
+        pause = self._looker.schedule.pause()
+        if not pause:
+            return
         self._resting = self._loop.create_future()
-        timer = self._loop.call_later(max(pause, _SHORTEST_PAUSE), _release, self._resting)
+        timer = self._loop.call_later(pause, _release, self._resting)
         try:
-            if not self._plan.opened.woken:
-                await self._resting
+            await self._resting
         finally:
             timer.cancel()
             self._resting = None
 
-    async def _look(self) -> Found:
-        """What a look finds, or that the check failed: also when it takes too long."""
-
-        if self._looking is None:
-            self._looking = asyncio.ensure_future(self._plan.look())
-            # If it took too long, its answer is still of use when it comes.
-            self._looking.add_done_callback(self._rouse)
-        else:
-            # It took too long. It began before whatever made this look
-            # necessary, so another one follows at once.
-            self._plan.opened.woken = True
-        done, _ = await asyncio.wait({self._looking}, timeout=_PATIENCE)
-        if not done:
-            logger.warning(
-                "SessionArmor has waited %d seconds for the check of an open connection's session",
-                _PATIENCE,
-            )
-            return Found(FAILED)
-        looked, self._looking = self._looking, None
-        error = asyncio.CancelledError() if looked.cancelled() else looked.exception()
-        if error is None:
-            return looked.result()
-        logger.warning(
-            "SessionArmor could not check the session of an open connection", exc_info=error
-        )
-        return Found(FAILED)
-
     async def _until_over(self) -> str:
-        until, chances = self._plan.until, _CHANCES
         while True:
-            await self._rest(until)
-            self._plan.opened.woken = False
-            violation, until = await self._look()
-            if violation is None:
-                chances = _CHANCES
-            elif violation == FAILED and chances:
-                # One failure may be a database that is being restarted.
-                chances -= 1
-            else:
+            await self._rest()
+            violation = await self._looker.look()
+            if violation is not None:
                 return violation
 
     async def _run(self) -> None:
@@ -182,13 +159,221 @@ class _Watcher:
             # Nobody would look at the connection any more.
             logger.exception("SessionArmor could not go on checking an open connection")
             violation = FAILED
-        if self._looking is not None:
+        if self._looker.running is not None:
             # Whatever it finds, it is too late.
-            self._looking.cancel()
+            self._looker.running.cancel()
         try:
             await self._end(violation)
         except Exception:
-            logger.exception("SessionArmor could not close a connection whose session is over")
+            logger.exception(CLOSING_FAILED)
+
+
+# -- an asynchronous iterator ------------------------------------------------------------------
+
+_NOTHING = object()
+
+
+def _weakly(method: Callable[[], object]) -> Callable[[], None]:
+    """Calls ``method`` as long as its object is in use, and does not keep it in use."""
+
+    reference = weakref.WeakMethod(method)
+
+    def call() -> None:
+        alive = reference()
+        if alive is not None:
+            alive()
+
+    return call
+
+
+def _cancel_requests(task: asyncio.Task[Any]) -> int:
+    if sys.version_info >= (3, 11):
+        return task.cancelling()
+    # It does not count them. Two at the same moment look like one.
+    return 0
+
+
+class LiveParts:
+    """The parts of a response that goes on, until its session is over.
+
+    For a framework that sends what an asynchronous iterator gives it. When
+    the session is over there are no more parts. The application's own
+    iterator learns of it as it does when the client goes away: it is
+    cancelled while it waits for something to send, in the task it runs in.
+    ``start`` is called when the first part is asked for.
+
+    Nothing happens while nobody asks for one. A reader may go without a word,
+    and no connection is recorded as closed that was gone before.
+    """
+
+    def __init__(
+        self, parts: AsyncIterable[Any], start: Callable[[], Plan[Awaitable[Found]]]
+    ) -> None:
+        self._parts = aiter(parts)
+        self._start = start
+        self._plan: Plan[Awaitable[Found]] | None = None
+        self._violation: str | None = None
+        self._closing: object = None
+        self._done = False
+        # The task that waits for a part, and whether it was stopped from here.
+        self._reader: asyncio.Task[Any] | None = None
+        self._stopped = False
+        self._timer: asyncio.TimerHandle | None = None
+        self._looking: asyncio.Task[str | None] | None = None
+
+    def __aiter__(self) -> LiveParts:
+        return self
+
+    async def __anext__(self) -> Any:
+        if self._done:
+            raise StopAsyncIteration
+        part = _NOTHING
+        try:
+            if self._violation is None:
+                part = await self._next_part()
+            else:
+                # It was found while the last part was being sent.
+                self._close()
+        finally:
+            if part is _NOTHING or self._violation is not None:
+                self._finish()
+        if self._violation is not None:
+            await self._clean_up()
+        elif part is not _NOTHING:
+            return part
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        """For a reader that wants no more parts."""
+
+        self._finish()
+        await self._clean_up()
+
+    def close(self) -> None:
+        """The response is done with. From any thread."""
+
+        if self._plan is None or self._done:
+            self._done = True
+            return
+        self._done = True
+        self._plan.opened.close()
+        try:
+            self._loop.call_soon_threadsafe(self._finish)
+        except RuntimeError:
+            # The event loop is closed, with all that it was to do.
+            logger.debug("SessionArmor found an event loop already closed", exc_info=True)
+
+    async def _next_part(self) -> Any:
+        """The application's next part, or ``_NOTHING`` when there is none or
+        the session is over."""
+
+        if self._plan is None:
+            self._begin()
+        elif self._loop is not asyncio.get_running_loop():
+            raise RuntimeError("The parts of a response belong to one event loop.")
+        if self._looking is None and not self._looker.schedule.pause():
+            # A look became due while nobody asked, perhaps long ago: a slow
+            # client keeps its reader waiting. No part is sent before it.
+            await asyncio.wait({self._look()})
+            if self._violation is not None:
+                self._close()
+                return _NOTHING
+        reader = cast("asyncio.Task[Any]", asyncio.current_task())
+        before = _cancel_requests(reader)
+        self._reader, self._stopped = reader, False
+        if self._timer is None:
+            self._check()
+        try:
+            return await self._parts.__anext__()
+        except StopAsyncIteration:
+            return _NOTHING
+        except asyncio.CancelledError:
+            if not self._stopped or _cancel_requests(reader) > before + 1:
+                # The client has gone, or the server is being stopped.
+                raise
+            return _NOTHING
+        finally:
+            self._reader = None
+            if self._stopped and sys.version_info >= (3, 11):
+                reader.uncancel()
+
+    def _begin(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._plan = self._start()
+        self._looker = _Looker(self._plan, _weakly(self._check))
+        self._plan.opened.on_wake(_weakly(self._wake))
+        weakref.finalize(self, self._plan.opened.close).atexit = False
+
+    def _wake(self) -> None:
+        self._loop.call_soon_threadsafe(self._check)
+
+    def _check(self) -> None:
+        """While somebody waits for a part: look at the session if that is due,
+        or see to it that this is called again when it is."""
+
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        if self._reader is None or self._looking is not None or self._violation is not None:
+            return
+        pause = self._looker.schedule.pause()
+        if pause:
+            self._timer = self._loop.call_later(pause, _weakly(self._check))
+        else:
+            self._look()
+
+    def _look(self) -> asyncio.Task[str | None]:
+        self._looking = self._loop.create_task(self._looker.look())
+        self._looking.add_done_callback(self._looked)
+        return self._looking
+
+    def _looked(self, looking: asyncio.Task[str | None]) -> None:
+        self._looking = None
+        if looking.cancelled():
+            return
+        error = looking.exception()
+        if error is not None:
+            # Nobody would look at the connection any more.
+            logger.error("SessionArmor could not go on checking a response", exc_info=error)
+        self._violation = FAILED if error is not None else looking.result()
+        if self._violation is None:
+            self._check()
+        elif self._reader is not None:
+            self._close()
+            self._stopped = True
+            self._reader.cancel()
+
+    def _close(self) -> None:
+        """Record that the connection is closed. The rest follows at once."""
+
+        try:
+            self._closing = cast(Any, self._plan).closed(self._violation)
+        except Exception:
+            logger.exception(CLOSING_FAILED)
+
+    def _finish(self) -> None:
+        """No more parts are asked for."""
+
+        self._done = True
+        if self._plan is None:
+            return
+        self._plan.opened.close()
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        for looking in (self._looking, self._looker.running):
+            if looking is not None:
+                looking.cancel()
+
+    async def _clean_up(self) -> None:
+        try:
+            if isawaitable(self._closing):
+                await self._closing
+        except Exception:
+            logger.exception(CLOSING_FAILED)
+        aclose = getattr(self._parts, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
 
 # -- ASGI --------------------------------------------------------------------------------------
@@ -204,7 +389,7 @@ class _Live:
     #: With what the server is told.
     _closing: Message
 
-    def __init__(self, receive: Receive, send: Send, plan: Plan) -> None:
+    def __init__(self, receive: Receive, send: Send, plan: Plan[Awaitable[Found]]) -> None:
         self._server_receive = receive
         self._server_send = send
         self._plan = plan
@@ -369,7 +554,7 @@ class LiveStream(_Live):
         self,
         receive: Receive,
         send: Send,
-        plan: Plan,
+        plan: Plan[Awaitable[Found]],
         *,
         endless: Callable[[Message], bool],
     ) -> None:

@@ -1299,7 +1299,7 @@ class SessionGuard:
             return {target}
         if self._book is None:
             return {grant.actor, target}
-        return self._book.subjects(grant.actor, target)
+        return self._book.impersonation_rests_on(grant.actor, target)
 
     @staticmethod
     def _check_identity(identity: object) -> None:

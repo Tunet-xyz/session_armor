@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from django.contrib import admin
 
+from .... import _connections
 from ...._provider_records import MARK_SUBJECT_PREFIX, SIGNAL_SUBJECT_PREFIX
 from ....registry import reserved_subject
 from ..session import SessionSecurityMiddleware
@@ -19,6 +20,7 @@ def _audit(request: object, subject: str, session_identifier: str) -> None:
     # user's and names nobody, so the event names nobody either.
     link = reserved_subject(subject)
     # The admin deletes in a transaction, which can still be rolled back.
+    writer._when_final(lambda: _connections.recheck((subject,)))
     writer._when_final(
         lambda: writer._audit_ended(
             "" if link else subject,

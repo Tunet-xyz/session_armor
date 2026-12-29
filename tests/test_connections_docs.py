@@ -48,7 +48,12 @@ from .test_live_connections import (  # noqa: E402
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 GUIDE = (DOCS / "connections.md").read_text(encoding="utf-8")
-STARLETTE, OTHER_PROCESSES, OTHER_FRAMEWORKS = re.findall(r"```python\n(.*?)```", GUIDE, re.DOTALL)
+# The two of Django are run in tests/test_django_live.py.
+STARLETTE, OTHER_PROCESSES, OTHER_FRAMEWORKS = (
+    block
+    for block in re.findall(r"```python\n(.*?)```", GUIDE, re.DOTALL)
+    if "SESSION_ARMOR_" not in block and "adapters.django" not in block
+)
 # The guide's lines are wrapped where they happen to be.
 TEXT = " ".join(GUIDE.split())
 
@@ -266,7 +271,7 @@ def test_the_numbers_and_names_in_the_guide() -> None:
     first, second = _connections.LIVE_MEDIA_TYPES
     assert f"media types `{first}` and `{second}`" in TEXT
     assert f"A look that takes more than {_live._PATIENCE} seconds has failed" in TEXT
-    assert _live._CHANCES == 1 and "One failed look is forgiven" in TEXT
+    assert _connections._CHANCES == 1 and "One failed look is forgiven" in TEXT
     assert f"with the reason `{_live.FAILED}`" in TEXT
     # 10,000 connections and an interval of 20 seconds, of which a pause is 80 to 100 %.
     assert "with 10,000 connections and 20 seconds, about 500 a second" in TEXT

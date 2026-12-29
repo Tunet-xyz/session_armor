@@ -114,7 +114,8 @@ whose stored times were changed ends with `state_integrity_failure`.
   well (*1.3*). `manage.py check --deploy` reports `session_armor.W014` when a
   signed-cookie deployment has neither.
 - A WebSocket or an event stream that is open when the session ends goes on
-  unless it is closed. `recheck_interval` does that (*1.3*); see
+  unless it is closed. `recheck_interval` does that (*1.3*;
+  `SESSION_ARMOR_RECHECK_INTERVAL` for the event streams of Django); see
   [Connections that stay open](connections.md).
 
 **7.4.2 (level 1): end all sessions when an account is disabled or deleted.**

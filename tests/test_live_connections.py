@@ -533,9 +533,10 @@ def test_a_session_is_looked_at_again_and_again_and_gives_fresh_evidence() -> No
         started = time.monotonic()
         while world.registry.asked < asked + 2:
             await asyncio.sleep(0.01)
-        assert 1.6 <= time.monotonic() - started < 5
+        # The first after half of the interval at the earliest, the second after most of it.
+        assert 1.25 < time.monotonic() - started < 5
         assert connection.evidence.trusted
-        assert connection.evidence.verified_at >= first.verified_at + 0.8
+        assert connection.evidence.verified_at > first.verified_at + 0.45
         assert connection.evidence.last_activity_at == first.last_activity_at
 
         # Ended by another server: nobody tells this one.
