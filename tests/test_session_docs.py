@@ -11,7 +11,12 @@ from django.test import override_settings
 from django.urls import path
 
 from session_armor import _provider_records, _served
-from session_armor._primitives import ended_entry, established_entry, refused_entry
+from session_armor._primitives import (
+    closed_entry,
+    ended_entry,
+    established_entry,
+    refused_entry,
+)
 from session_armor.adapters.django import sessions
 from session_armor.adapters.django.testing import force_login
 
@@ -35,7 +40,7 @@ def tables(text: str) -> list[dict[str, str]]:
     return found
 
 
-EVENTS, COMMON, ESTABLISHED, ENDED = tables(section(SESSIONS, "Audit events"))
+EVENTS, COMMON, ESTABLISHED, ENDED, CLOSED = tables(section(SESSIONS, "Audit events"))
 
 
 def test_the_tables_have_every_event_and_field() -> None:
@@ -44,6 +49,7 @@ def test_the_tables_have_every_event_and_field() -> None:
         "session.refused",
         "session.ended",
         "session.terminated",
+        "session.connection_closed",
     }
     everywhere = {"event", *COMMON} - {"rid"}
 
@@ -58,6 +64,11 @@ def test_the_tables_have_every_event_and_field() -> None:
     assert more.keys() == everywhere | ENDED.keys()
 
     assert refused_entry("ada", "session_limit", "hash").keys() == everywhere - {"sid"} | {"reason"}
+
+    closed = closed_entry("ada", "a" * 64, "session_ended", "websocket", "hash", "staff")
+    assert closed.keys() == everywhere | CLOSED.keys()
+    without = closed_entry("ada", "a" * 64, "session_ended", "stream", "hash")
+    assert without.keys() == closed.keys() - {"actor"}
 
 
 def test_the_reasons_are_those_the_code_gives() -> None:

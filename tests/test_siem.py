@@ -142,6 +142,23 @@ EVENTS: dict[str, dict[str, object]] = {
         "impersonations": 1,
         "actor": "7",
     },
+    "connection closed": {
+        "event": "session.connection_closed",
+        "reason": "session_ended",
+        "connection": "websocket",
+        "uid": "42",
+        "sid": SID,
+        "ip_hash": HASH,
+        "actor": "7",
+    },
+    "connection timed out": {
+        "event": "session.connection_closed",
+        "reason": "idle_timeout",
+        "connection": "stream",
+        "uid": "42",
+        "sid": SID,
+        "ip_hash": HASH,
+    },
     "binding": {
         "event": "session.binding_changed",
         "uid": "42",
@@ -234,7 +251,7 @@ def test_every_event_the_library_writes_has_its_place() -> None:
             text = path.read_text(encoding="utf-8")
             names.update(re.findall(r'"((?:session|request)\.[a-z_]+)"', text))
 
-    assert len(names) == 13
+    assert len(names) == 14
     assert names == set(module._OCSF_EVENTS) == set(module._ECS_EVENTS)
 
 
@@ -308,6 +325,13 @@ def test_random_events_are_valid_and_complete() -> None:
         ("stolen", "Authentication: Logoff", "Success", "Access Revoked"),
         ("nobody", "Authentication: Logoff", "Success", "Access Revoked"),
         ("ended", "Authentication: Logoff", "Success", None),
+        (
+            "connection closed",
+            "Authentication: Connection Closed",
+            "Success",
+            "Access Revoked",
+        ),
+        ("connection timed out", "Authentication: Connection Closed", "Success", None),
         ("binding", "Authentication: Binding Changed", None, "Detected"),
         ("leaked", "Authentication: Logon", "Failure", "Blocked"),
         ("methods", "Authentication: Authentication Recorded", "Success", None),

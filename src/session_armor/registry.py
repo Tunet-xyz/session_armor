@@ -21,10 +21,11 @@ from __future__ import annotations
 import logging
 import math
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol, runtime_checkable
 
+from . import _connections
 from ._primitives import sanitize_for_log
 from .exceptions import SessionArmorError, SessionConfigurationError
 
@@ -495,11 +496,7 @@ class SessionLedger:
         # Make room first: if a record cannot be removed, nothing is added and
         # no record is left without a session. One that another sign-in
         # already removed is that sign-in's to report.
-        ended = [
-            old
-            for old in evicted
-            if self.registry.remove(old.subject, old.session_identifier)
-        ]
+        ended = self._end_records(evicted)
         self.add(record, now)
         if self._max_sessions is not None:
             after = self.live(record.subject, now)
@@ -508,11 +505,7 @@ class SessionLedger:
                 if self._limit_action == LIMIT_REFUSE:
                     self.registry.remove(record.subject, record.session_identifier)
                     raise SessionLimitExceeded("The subject has too many sessions.")
-                ended.extend(
-                    old
-                    for old in after[self._max_sessions :]
-                    if self.registry.remove(old.subject, old.session_identifier)
-                )
+                ended.extend(self._end_records(after[self._max_sessions :]))
             try:
                 self._settle_after_commit(record.subject, now, on_settled)
             except BaseException:
@@ -546,7 +539,7 @@ class SessionLedger:
 
         after_commit(settle)
 
-    def when_final(self, act: Callable[[], None]) -> None:
+    def when_final(self, act: Callable[[], object]) -> None:
         """Call ``act`` once what the registry was told cannot be taken back.
 
         That is now, unless a transaction is still open that the registry
@@ -588,9 +581,7 @@ class SessionLedger:
             excess = earliest[self._max_sessions :]
         else:
             excess = list(live[self._max_sessions :])
-        return tuple(
-            old for old in excess if self.registry.remove(old.subject, old.session_identifier)
-        )
+        return tuple(self._end_records(excess))
 
     def attach(self, record: SessionRecord, now: float) -> None:
         """Store a record that the session limit does not count.
@@ -605,8 +596,7 @@ class SessionLedger:
             for other in self.live(record.subject, now)
             if other.session_identifier != record.session_identifier
         ]
-        for old in others[MAX_SESSIONS_PER_SUBJECT - 1 :]:
-            self.registry.remove(old.subject, old.session_identifier)
+        self._end_records(others[MAX_SESSIONS_PER_SUBJECT - 1 :])
         self.add(record, now)
 
     def migrate(self, subject: str, old_identifier: str, new_identifier: str) -> bool:
@@ -617,17 +607,15 @@ class SessionLedger:
         subject's sessions at the same moment then either removes the old one
         first, and nothing is moved, or finds the new one (see
         :meth:`end_all`).
+
+        Open connections of the old name are not looked at now, but when their
+        next look is due. The client has its new cookie only once the request
+        is answered, and would come back at once with the old one.
         """
 
-        record = self.registry.get(subject, old_identifier)
+        record = self.look(subject, old_identifier)
         if record is None:
             return False
-        if (
-            not isinstance(record, SessionRecord)
-            or record.subject != subject
-            or record.session_identifier != old_identifier
-        ):
-            raise TypeError("The session registry returned an invalid record.")
         self.registry.add(replace(record, session_identifier=new_identifier))
         moved = False
         try:
@@ -637,18 +625,24 @@ class SessionLedger:
                 self.registry.remove(subject, new_identifier)
         return moved
 
-    def check(self, subject: str, session_identifier: str, now: float) -> bool:
-        """Whether the session is still registered. Refreshes ``last_seen_at`` when stale."""
+    def look(self, subject: str, session_identifier: str) -> SessionRecord | None:
+        """The session's record as it is, or ``None`` without one. Changes nothing."""
 
         record = self.registry.get(subject, session_identifier)
-        if record is None:
-            return False
-        if (
+        if record is not None and (
             not isinstance(record, SessionRecord)
             or record.subject != subject
             or record.session_identifier != session_identifier
         ):
             raise TypeError("The session registry returned an invalid record.")
+        return record
+
+    def check(self, subject: str, session_identifier: str, now: float) -> bool:
+        """Whether the session is still registered. Refreshes ``last_seen_at`` when stale."""
+
+        record = self.look(subject, session_identifier)
+        if record is None:
+            return False
         if now - record.last_seen_at >= self._touch_interval and now > record.last_seen_at:
             self.registry.touch(subject, session_identifier, now)
         return True
@@ -658,7 +652,29 @@ class SessionLedger:
 
         if not isinstance(subject, str) or not isinstance(session_identifier, str):
             raise TypeError("The subject and the session identifier must be strings.")
-        return bool(self.registry.remove(subject, session_identifier))
+        ended = bool(self.registry.remove(subject, session_identifier))
+        if ended:
+            self._recheck_connections({subject})
+        return ended
+
+    def _end_records(self, records: Iterable[SessionRecord]) -> list[SessionRecord]:
+        """Remove these records. Returns those that were still there."""
+
+        ended: list[SessionRecord] = []
+        try:
+            for old in records:
+                if self.registry.remove(old.subject, old.session_identifier):
+                    ended.append(old)
+        finally:
+            self._recheck_connections({old.subject for old in ended})
+        return ended
+
+    def _recheck_connections(self, subjects: Collection[str]) -> None:
+        """Have the connections that rest on the sessions of ``subjects``
+        looked at, once it is certain that sessions have ended."""
+
+        if subjects:
+            self.when_final(lambda: _connections.recheck(subjects))
 
     def end_all(
         self,
@@ -705,26 +721,31 @@ class SessionLedger:
         """
 
         count = 0
+        subjects: set[str] = set()
         stuck: list[tuple[str, str]] | None = None
-        for _ in range(_MAX_END_ALL_PASSES):
-            found = find()
-            if not found:
-                break
-            before = count
-            for record in found:
-                if self.registry.remove(record.subject, record.session_identifier):
-                    count += 1
-                    removed(record)
-            if count > before:
-                stuck = None
-                continue
-            names = [(record.subject, record.session_identifier) for record in found]
-            if names == stuck:
-                logger.warning(
-                    "SessionArmor: the session registry goes on showing records it no longer "
-                    "has. It reads a copy that is behind (a replica, or REPEATABLE READ "
-                    "inside a transaction), so a session of this subject may have been missed."
-                )
-                break
-            stuck = names
+        try:
+            for _ in range(_MAX_END_ALL_PASSES):
+                found = find()
+                if not found:
+                    break
+                before = count
+                for record in found:
+                    if self.registry.remove(record.subject, record.session_identifier):
+                        count += 1
+                        subjects.add(record.subject)
+                        removed(record)
+                if count > before:
+                    stuck = None
+                    continue
+                names = [(record.subject, record.session_identifier) for record in found]
+                if names == stuck:
+                    logger.warning(
+                        "SessionArmor: the session registry goes on showing records it no longer "
+                        "has. It reads a copy that is behind (a replica, or REPEATABLE READ "
+                        "inside a transaction), so a session of this subject may have been missed."
+                    )
+                    break
+                stuck = names
+        finally:
+            self._recheck_connections(subjects)
         return count

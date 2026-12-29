@@ -17,11 +17,13 @@ import functools
 import hmac
 import json
 import logging
+import math
 import secrets
 import time
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
 
+from . import _connections
 from . import authentication as _authentication
 from . import binding as _binding
 from . import impersonation as _impersonation
@@ -33,6 +35,7 @@ from ._primitives import (
     _stored_timestamp,
     _subkey,
     binding_address,
+    closed_entry,
     credential_name,
     ended_entry,
     established_entry,
@@ -346,8 +349,8 @@ class SessionVerdict:
 
     ``assurance`` is the evidence to publish for the request. ``violation`` is
     ``None`` when the session is valid; otherwise it is the termination reason,
-    the session mapping has been cleared, and the request must not proceed as
-    the signed-in user.
+    and the request must not proceed as the signed-in user:
+    :meth:`SessionGuard.evaluate` has cleared the session mapping.
     """
 
     assurance: SessionAssurance
@@ -1191,7 +1194,112 @@ class SessionGuard:
         )
         return SessionVerdict(SessionAssurance.unverified(reason), reason)
 
+    def recheck(
+        self,
+        session: Mapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        *,
+        now: float | None = None,
+    ) -> SessionVerdict:
+        """Verify again the session of a connection that stays open.
+
+        A WebSocket or an event stream is verified once, by :meth:`evaluate`
+        when it is opened, and would go on after its session has ended. Call
+        this from time to time while it is open, with the same ``session`` and
+        ``client`` and with the ``identity`` as it is now, and close the
+        connection when ``verdict.ok`` is false. ``verdict.assurance`` is
+        evidence of this moment. The adapters do it with ``recheck_interval``.
+
+        It changes nothing: ``session`` stays as it is, the audit log says
+        nothing, and the session's record is not marked as seen, because an
+        open connection is no activity of its user. What the user does
+        elsewhere counts. With a registry the idle timeout runs from the last
+        request of the session, up to ``registry_touch_interval`` late.
+        Without one nobody knows of those requests: it runs from the request
+        that opened the connection.
+
+        A failure of the check itself is ``session_evaluation_error`` here as
+        well. One such answer can be a database that is being restarted: look
+        once more before you close the connection for it.
+        """
+
+        return self._recheck(session, identity, client, time.time() if now is None else now)[0]
+
+    def recheck_connections(self, subject: str) -> int:
+        """Check the open connections of a user's sessions now, not when their
+        ``recheck_interval`` has passed.
+
+        That happens by itself when this process ends a session through the
+        registry. Call it in every process when something else did: another
+        server, from a message of yours that names the user, or a stored time
+        that ``sessions_valid_after`` returns. It concerns the connections of
+        this process that an adapter watches, impersonated ones included. It
+        can be called from any thread, and returns how many there are without
+        waiting for them: each is closed if its session is over.
+        """
+
+        return _connections.recheck((refuse_reserved(subject),))
+
     # -- internals ----------------------------------------------------------
+
+    def _recheck(
+        self,
+        session: Mapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        now: float,
+    ) -> tuple[SessionVerdict, float | None]:
+        """:meth:`recheck`, and when the session times out if nobody uses it before."""
+
+        self._check_identity(identity)
+        notes: dict[str, object] = {}
+        assurance: SessionAssurance | None = None
+        violation: str | None
+        try:
+            # A copy: what the check writes is for the next request to store.
+            state = dict(session)
+            if "_sa_version" not in state:
+                partial = self.has_state(state)
+                violation = "partial_security_state" if partial else "session_not_established"
+            else:
+                violation = self._validate(state, identity, client, now, notes, passive=True)
+            if violation is None:
+                assurance = self._assurance(state, identity, client, now, notes)
+        except SessionConfigurationError:
+            raise
+        except Exception:
+            logger.warning("SessionArmor session evaluation failed", exc_info=True)
+            violation = "session_evaluation_error"
+        if violation is None and assurance is not None:
+            until = notes.get("until")
+            return SessionVerdict(assurance), until if isinstance(until, float) else None
+        reason = violation or "session_evaluation_error"
+        return SessionVerdict(SessionAssurance.unverified(reason), reason), None
+
+    def _times_out(self, assurance: SessionAssurance) -> float | None:
+        """When a session that was just verified times out if nobody uses it before."""
+
+        if assurance.established_at is None or assurance.last_activity_at is None:
+            return None
+        return min(
+            assurance.established_at + self.config.absolute_timeout,
+            assurance.last_activity_at + self.config.idle_timeout,
+            assurance.impersonation_expires_at or math.inf,
+        )
+
+    def _rests_on(self, session: Mapping[str, object], identity: SessionIdentity) -> set[str]:
+        """The subjects whose sessions a connection with this session depends
+        on. The session need not be verified yet: they only say who can have
+        the connection looked at."""
+
+        grant = _impersonation.stored(session)
+        target = identity.subject
+        if not isinstance(grant, _impersonation.Grant):
+            return {target}
+        if self._book is None:
+            return {grant.actor, target}
+        return self._book.subjects(grant.actor, target)
 
     @staticmethod
     def _check_identity(identity: object) -> None:
@@ -1774,6 +1882,7 @@ class SessionGuard:
         notes: dict[str, object],
         *,
         rebind: bool = False,
+        passive: bool = False,
     ) -> str | None:
         """Why the session is not usable, or ``None``.
 
@@ -1784,6 +1893,11 @@ class SessionGuard:
         ``observed``, when a binding change was seen and not enforced. Only
         with ``rebind`` is such a session bound to this client, and reported
         by the caller, so that one change is reported once.
+
+        ``passive`` is a look at a session that is not being used: its record
+        is read and not marked as seen, and says how far its other requests
+        got. ``session`` receives that as well, so it has to be a copy, and
+        ``notes`` receives ``until``, when it times out if nobody uses it.
         """
 
         if session.get("_sa_version") != _STATE_VERSION or isinstance(
@@ -1859,7 +1973,24 @@ class SessionGuard:
                         return "session_revoked"
         if now - started > self.config.absolute_timeout:
             return "absolute_timeout"
-        if now - seen > self.config.idle_timeout:
+        # An impersonated session lives on its actor's record: ending the
+        # actor's sessions ends it, and it takes no place among the user's.
+        owner = identity.subject if grant is None else grant.actor
+        known: SessionRecord | None = None
+        idle_since = seen
+        if passive:
+            if self._book is not None:
+                known = self._book.look(nonce, owner)
+                if known is None:
+                    return "session_ended"
+                # The record trails the session's last request by up to this
+                # much. A session that may still be in use is not given up.
+                trails = self.config.registry_touch_interval
+                idle_since = max(seen, known.last_seen_at + trails)
+                session["_sa_seen_at"] = max(seen, known.last_seen_at)
+            ends = [started + self.config.absolute_timeout, idle_since + self.config.idle_timeout]
+            notes["until"] = min(ends if grant is None else [*ends, grant.expires_at])
+        if now - idle_since > self.config.idle_timeout:
             return "idle_timeout"
         binding = self._verified_with(lambda key: self._binding_mac(client, key), stored_binding)
         if binding is None:
@@ -1902,17 +2033,14 @@ class SessionGuard:
             if grant is not None and not granted:
                 session[_impersonation.MAC_KEY] = self._impersonation_mac(nonce, identity, grant)
             session["_sa_state_mac"] = self._state_mac(session, identity)
-        # An impersonated session lives on its actor's record: ending the
-        # actor's sessions ends it, and it takes no place among the user's.
         if self._book is not None:
-            owner = identity.subject if grant is None else grant.actor
-            record = self._book.find(nonce, owner, now)
+            record = (
+                self._book.find(nonce, owner, now) if known is None else known.session_identifier
+            )
             if record is None:
                 # Ended from another session, by an administrator, or by the limit.
                 return "session_ended"
-            if grant is not None and not self._book.linked(
-                nonce, grant.actor, identity.subject, now
-            ):
+            if grant is not None and not self._book.linked(nonce, grant.actor, identity.subject):
                 # The user's sessions were ended, as after a changed password. The
                 # actor's record of this session is removed when it is terminated.
                 return "session_ended"
@@ -2056,6 +2184,25 @@ class SessionGuard:
             return event
 
         self._audit(entry, routine=False, what="a binding change", denied=False)
+
+    def _audit_closed(
+        self, opened: SessionAssurance, client: ClientContext, reason: str, connection: str
+    ) -> None:
+        """Record that a connection was closed because its session is over.
+        ``opened`` is the evidence it was opened with."""
+
+        self._audit(
+            lambda: closed_entry(
+                opened.subject_identifier,
+                opened.session_identifier,
+                reason,
+                connection,
+                self._address(client),
+                opened.impersonator,
+            ),
+            routine=reason != "session_evaluation_error",
+            what="a closed connection",
+        )
 
     def _audit_authentication(
         self, identity: SessionIdentity, session_identifier: str, methods: Sequence[str]

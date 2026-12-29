@@ -462,6 +462,35 @@ def ended_entry(
     return entry
 
 
+def closed_entry(
+    subject: str | None,
+    session_identifier: str | None,
+    reason: str,
+    connection: str,
+    ip_hash: str | None,
+    actor: str | None = None,
+) -> dict[str, object]:
+    """The ``session.connection_closed`` audit event, the same from every adapter.
+
+    A connection that outlasted the request it was opened with was closed
+    because its session is over. ``reason`` is why, as the next request of the
+    session is told, and ``connection`` is what it was: ``websocket`` or
+    ``stream``. ``actor`` is who used the session in the user's place.
+    """
+
+    entry: dict[str, object] = {
+        "event": "session.connection_closed",
+        "reason": reason,
+        "connection": connection,
+        "uid": None if subject is None else sanitize_for_log(subject, max_length=500) or None,
+        "sid": short_identifier(session_identifier),
+        "ip_hash": ip_hash,
+    }
+    if actor:
+        entry["actor"] = sanitize_for_log(actor, max_length=500)
+    return entry
+
+
 def provider_signal_entry(
     signal_type: str, issuer: str, signal: str | None, issued_at: float, count: int
 ) -> dict[str, object]:

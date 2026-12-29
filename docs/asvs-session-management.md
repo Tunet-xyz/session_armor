@@ -113,6 +113,9 @@ whose stored times were changed ends with `state_integrity_failure`.
   With a registry, a session that a view drops without signing it out ends as
   well (*1.3*). `manage.py check --deploy` reports `session_armor.W014` when a
   signed-cookie deployment has neither.
+- A WebSocket or an event stream that is open when the session ends goes on
+  unless it is closed. `recheck_interval` does that (*1.3*); see
+  [Connections that stay open](connections.md).
 
 **7.4.2 (level 1): end all sessions when an account is disabled or deleted.**
 SessionArmor provides the call and your account code makes it:

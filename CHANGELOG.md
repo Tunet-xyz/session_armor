@@ -80,6 +80,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which brings the sessions back. In Django a sign-in is written when the view
   has answered: one that was established twice is one event, and one whose view
   failed is none. See "Audit events" in `docs/sessions.md`.
+- Open connections end with their session. A WebSocket or an event stream was
+  verified when it was opened, and went on after the user had signed out. With
+  `recheck_interval=20` on the Starlette adapter's `SessionArmorMiddleware` its
+  session is looked at again every 20 seconds, at the moment it times out, and
+  at once when the same process ends it, and the connection is closed when the
+  session is over: a WebSocket with code 1008, an event stream by ending the
+  response. The application sees a client that has left and needs no code for
+  it. An open connection never counts as activity of its user. Other responses
+  are finished; `live_media_types` names those that have no end of their own.
+  Each connection that is closed is audited as `session.connection_closed`.
+  For other frameworks `SessionGuard.recheck()` looks at the session of an open
+  connection without changing anything, and
+  `SessionGuard.recheck_connections(subject)` has the watched connections of a
+  user looked at now, when another process ended the session. Off by default.
+  See `docs/connections.md`.
 - Django session engines that do not store session keys.
   `session_armor.adapters.django.backends.db`, `.cached_db` and `.cache` are
   Django's engines of the same name, except that they store a session under a

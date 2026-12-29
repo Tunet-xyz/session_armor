@@ -167,8 +167,10 @@ pool, which you want when `sessions_valid_after` queries a database.
 **WebSockets.** A handshake has no response that could carry a session cookie,
 so it is accepted only for a session an HTTP request or `establish_session()`
 already bound, and a refused handshake is closed with code 1008. The session is
-checked at the handshake only. Close long-lived connections yourself when a
-session ends.
+checked at the handshake, and the connection goes on when the session has ended.
+*New after 1.2:* with `recheck_interval=20`, WebSockets and event streams are
+closed when their session is over. See
+[Connections that stay open](connections.md).
 
 **Behind a proxy.** Either let the server rewrite the client address (uvicorn's
 `--proxy-headers` with `--forwarded-allow-ips`) and leave
@@ -281,6 +283,9 @@ request_evidence = verdict.assurance
 `evaluate()` fails closed: an error inside the check is the violation
 `session_evaluation_error`, not an accepted request. Only a
 `SessionConfigurationError` propagates.
+
+A connection that stays open is verified once by this. `guard.recheck()` looks
+at its session again ([how](connections.md#in-another-framework)).
 
 ## Sign-outs an identity provider orders
 

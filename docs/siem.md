@@ -137,6 +137,7 @@ logger keeps its text and its traceback.
 | `session.refused` | `Authentication: Logon` | `authentication` and `session`, `start` |
 | `session.terminated` | `Authentication: Logoff` | `session`, `end` |
 | `session.ended` | `Authentication: Logoff` | `session`, `end` |
+| `session.connection_closed` | `Authentication: Connection Closed` | `session`, `info` |
 | `session.binding_changed` | `Authentication: Binding Changed` | `session`, `info` |
 | `session.store_leaked` | `Authentication: Logon` | `intrusion_detection`, `denied` |
 | `session.authentication_recorded` | `Authentication: Authentication Recorded` | `authentication`, `info` |
@@ -158,11 +159,11 @@ its fields under `unmapped`, or an ECS event with its fields under
 `session_armor`.
 
 What SessionArmor did about it is in OCSF's `disposition`: `Access Revoked` for
-a session it ended for any reason but a timeout, `Blocked` for a sign-in that
-got no session, for an impersonation that failed and for a request that came
-with a leaked name in place of a session key, `Detected` for a binding change
-that is only observed, and `Unauthorized` for a request answered with 401 or
-403.
+a session it ended, or a connection it closed, for any reason but a timeout,
+`Blocked` for a sign-in that got no session, for an impersonation that failed
+and for a request that came with a leaked name in place of a session key,
+`Detected` for a binding change that is only observed, and `Unauthorized` for a
+request answered with 401 or 403.
 
 One event is marked as an alert, because no mistake of a user, a browser or a
 network causes it: `session.store_leaked` has `is_alert` in OCSF, and its
@@ -181,6 +182,7 @@ network causes it: `session.store_leaked` has `is_alert` in OCSF, and its
 | `methods` | `auth_factors` | `session_armor.methods` |
 | `issuer` | `actor.idp.issuer` | `session_armor.issuer` |
 | `first_use` | `unmapped.first_use` | `session_armor.first_use` |
+| `connection` | `unmapped.connection` | `session_armor.connection` |
 | `signal` | `metadata.correlation_uid` | `session_armor.signal` |
 | `rid` | `http_request.uid` | `http.request.id` |
 | `method` | `http_request.http_method` | `http.request.method` |

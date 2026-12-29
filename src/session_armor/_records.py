@@ -97,6 +97,15 @@ class SessionBook:
                 return name
         return None
 
+    def look(self, nonce: str, owner: str) -> SessionRecord | None:
+        """The session's record, not marked as seen, or ``None`` without one."""
+
+        for key in self._keys:
+            record = self.ledger.look(owner, self.name(nonce, owner, key))
+            if record is not None:
+                return record
+        return None
+
     def named(self, nonce: str, owner: str) -> str | None:
         """The name of the session's record, not marked as seen, or ``None``
         when several keys could have named it and no record tells which did."""
@@ -108,6 +117,14 @@ class SessionBook:
             if self.ledger.registry.get(owner, name) is not None:
                 return name
         return None
+
+    def subjects(self, owner: str, target: str | None = None) -> set[str]:
+        """Whom a session rests on: its records are under these subjects, and
+        ``target`` is the user in whose place it is used, if it is."""
+
+        if target is None:
+            return {owner}
+        return {owner, target, *(self.link_subject(target, key) for key in self._keys)}
 
     def known_as(self, nonce: str, owner: str) -> str:
         """The name of the session's record, not marked as seen. Without a
@@ -175,11 +192,12 @@ class SessionBook:
             now,
         )
 
-    def linked(self, nonce: str, actor: str, target: str, now: float) -> bool:
+    def linked(self, nonce: str, actor: str, target: str) -> bool:
         """Whether the impersonation still stands for the user it is of."""
 
         return any(
-            self.ledger.check(*self._link(nonce, actor, target, key), now) for key in self._keys
+            self.ledger.look(*self._link(nonce, actor, target, key)) is not None
+            for key in self._keys
         )
 
     def unlink(self, nonce: str, actor: str, target: str) -> None:

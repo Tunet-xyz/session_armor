@@ -162,6 +162,7 @@ _ECS_EVENTS: dict[str, tuple[tuple[str, ...], str, str | None]] = {
     "session.refused": (("authentication", "session"), "start", "failure"),
     "session.terminated": (("session",), "end", None),
     "session.ended": (("session",), "end", None),
+    "session.connection_closed": (("session",), "info", None),
     "session.binding_changed": (("session",), "info", None),
     "session.store_leaked": (("intrusion_detection",), "denied", "failure"),
     "session.provider_signal": (("session",), "info", None),
@@ -323,6 +324,10 @@ def _authentication(event: _Event, service: str) -> dict[str, object]:
         more = {"account_switch_type_id": 2, "account_switch_type": "Impersonate"}
         if name == "session.impersonation_failed":
             outcome, control = _FAILURE, _BLOCKED
+    elif name == "session.connection_closed":
+        # The session is over already. Its end is an event of its own, or a timeout.
+        activity = (99, "Connection Closed")
+        control = {} if detail in _TIMEOUTS else _REVOKED
     elif name == "session.binding_changed":
         activity, outcome, control = (99, "Binding Changed"), {}, _DETECTED
     elif name == "session.store_leaked":
@@ -416,6 +421,7 @@ _OCSF_EVENTS = {
             "session.refused",
             "session.terminated",
             "session.ended",
+            "session.connection_closed",
             "session.binding_changed",
             "session.store_leaked",
             "session.authentication_recorded",

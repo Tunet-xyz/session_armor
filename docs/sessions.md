@@ -548,6 +548,7 @@ FastAPI and Starlette, with or without a registry:
 | `session.refused` (a warning, `AUDIT_DENIED`) | A sign-in got no session |
 | `session.ended` | A session ended because somebody wanted it to: its user, another sign-in, an administrator, a changed credential, the limit, the identity provider |
 | `session.terminated` | SessionArmor refused a session and ended it: its reasons are in the [README](../README.md#customizing-audit-logging) |
+| `session.connection_closed` | A WebSocket or an event stream was closed because its session is over, if you [turned that on](connections.md) |
 
 They are sealed when an audit signing key is set, and a session goes by the
 same `sid` in all of them, so the log answers when a stolen session began, what
@@ -593,6 +594,17 @@ A session that was ended from elsewhere is refused at its next request, which
 is recorded as `session.terminated` with the reason `session_ended`. When ending
 several sessions fails part of the way, the event has the sessions that were
 ended before the failure.
+
+`session.connection_closed` comes with or after the event that ended the session. It
+has:
+
+| Field | Value |
+| --- | --- |
+| `reason` | Why the session is over, as `session.terminated` has it, or `unauthenticated` when the application says that nobody is signed in any more. A warning only with `session_evaluation_error`: the session could not be checked |
+| `connection` | `websocket` or `stream` |
+| `actor` | Present for an impersonated session: who was using it |
+
+Its `ip_hash` is that of the address the connection was opened from.
 
 What to know when you read them:
 

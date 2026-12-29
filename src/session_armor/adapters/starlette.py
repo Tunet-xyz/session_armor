@@ -28,7 +28,16 @@ from starlette.exceptions import HTTPException
 from starlette.requests import ClientDisconnect, HTTPConnection, Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from starlette.websockets import WebSocketDisconnect
 
+from .._connections import (
+    LIVE_MEDIA_TYPES,
+    Opened,
+    check_interval,
+    check_media_types,
+    media_type,
+)
+from .._live import Found, LiveSocket, LiveStream, Plan, listening, require_asyncio
 from .._primitives import clear_site_data_value, path_is_exempt
 from .._served import Watch
 from ..assurance import SessionAssurance
@@ -61,6 +70,8 @@ logger = logging.getLogger("session_armor.session")
 step_up_logger = logging.getLogger("session_armor.step_up")
 _SCOPE_KEY = "session_armor"
 _POLICY_VIOLATION = 1008
+# With what Starlette says that the client has disconnected.
+_GONE = (ClientDisconnect, WebSocketDisconnect)
 
 IdentityResolver = Callable[
     [HTTPConnection], "SessionIdentity | None | Awaitable[SessionIdentity | None]"
@@ -131,8 +142,16 @@ class SessionArmorMiddleware:
     A WebSocket handshake cannot store session changes (there is no response
     to carry a cookie), so it is accepted only for a session that an HTTP
     request or :func:`establish_session` already bound, and a refused
-    handshake is closed with code 1008. The session is checked at the
-    handshake only: close long-lived connections yourself when it matters.
+    handshake is closed with code 1008.
+
+    ``recheck_interval`` ends connections with their session. Without it a
+    WebSocket or an event stream is verified when it is opened, and goes on
+    after the user has signed out. With it, their session and the identity are
+    looked at again at least every so many seconds, when the session times
+    out, and at once when this process ends it. The connection is closed when
+    the session is over (a WebSocket with code 1008), and until then
+    ``state.session_assurance`` is evidence of the last look. Other responses
+    are finished: ``live_media_types`` are those that have no end of their own.
     """
 
     def __init__(
@@ -149,6 +168,8 @@ class SessionArmorMiddleware:
         evaluate_in_thread: bool = False,
         on_binding_change: BindingChangeHandler | None = None,
         clear_site_data: Iterable[str] = (),
+        recheck_interval: int | None = None,
+        live_media_types: Iterable[str] = LIVE_MEDIA_TYPES,
     ) -> None:
         if not isinstance(guard, SessionGuard):
             raise SessionConfigurationError("guard must be a SessionGuard.")
@@ -184,6 +205,8 @@ class SessionArmorMiddleware:
         self.client_factors = client_factors
         self.no_store = no_store
         self.evaluate_in_thread = evaluate_in_thread
+        self.recheck_interval = check_interval(recheck_interval)
+        self.live_media_types = check_media_types(live_media_types)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -225,22 +248,46 @@ class SessionArmorMiddleware:
                 "before SessionMiddleware, because add_middleware wraps outwards."
             )
         connection = HTTPConnection(scope)
-        identity = self.identity_resolver(connection)
-        if isawaitable(identity):
-            identity = await identity
+        identity = await self._identity(connection)
         if identity is None:
             state["session_assurance"] = SessionAssurance.unverified("unauthenticated")
             await self.app(scope, receive, send)
             return
-        if not isinstance(identity, SessionIdentity):
+        if self.recheck_interval is None:
+            await self._serve_signed_in(connection, identity, receive, send, None)
+            return
+        require_asyncio()
+        # Before the session is verified, so that nothing which ends it later is missed.
+        opened = Opened(self.guard._rests_on(scope["session"], identity), self.recheck_interval)
+        try:
+            await self._serve_signed_in(connection, identity, receive, send, opened)
+        finally:
+            opened.close()
+
+    async def _identity(self, connection: HTTPConnection) -> SessionIdentity | None:
+        identity = self.identity_resolver(connection)
+        if isawaitable(identity):
+            identity = await identity
+        if identity is not None and not isinstance(identity, SessionIdentity):
             raise SessionConfigurationError(
                 "identity_resolver must return a SessionIdentity or None."
             )
+        return identity
 
+    async def _serve_signed_in(
+        self,
+        connection: HTTPConnection,
+        identity: SessionIdentity,
+        receive: Receive,
+        send: Send,
+        opened: Opened | None,
+    ) -> None:
+        scope = connection.scope
+        state = scope["state"]
         websocket = scope["type"] == "websocket"
         client = self.context(connection)
 
-        def evaluate() -> Any:
+        def evaluate() -> SessionVerdict:
             return self.guard.evaluate(
                 scope["session"],
                 identity,
@@ -265,10 +312,69 @@ class SessionArmorMiddleware:
                     await told
             except Exception:
                 logger.exception("SessionArmor binding-change hook failed")
+
+        async def application(receive: Receive, send: Send) -> None:
+            await self.app(scope, receive, self._with_headers(scope, send))
+
+        if opened is None:
+            await application(receive, send)
+        else:
+            live = self._live(connection, client, verdict.assurance, receive, send, opened)
+            await live.serve(application, _GONE)
+
+    def _live(
+        self,
+        connection: HTTPConnection,
+        client: ClientContext,
+        assurance: SessionAssurance,
+        receive: Receive,
+        send: Send,
+        opened: Opened,
+    ) -> LiveSocket | LiveStream:
+        """The connection, which is closed when the session it was opened with is over."""
+
+        scope = connection.scope
+        websocket = scope["type"] == "websocket"
+
+        async def look() -> Found:
+            identity = await self._identity(connection)
+            if identity is None:
+                return Found("unauthenticated")
+
+            def recheck() -> tuple[SessionVerdict, float | None]:
+                return self.guard._recheck(scope["session"], identity, client, time.time())
+
+            verdict, until = (
+                await run_in_threadpool(recheck) if self.evaluate_in_thread else recheck()
+            )
+            if verdict.ok:
+                scope["state"]["session_assurance"] = verdict.assurance
+            return Found(verdict.violation, until)
+
+        def closed(reason: str) -> None:
+            scope["state"]["session_assurance"] = SessionAssurance.unverified(reason)
+            self.guard._audit_closed(
+                assurance, client, reason, "websocket" if websocket else "stream"
+            )
+
+        plan = Plan(opened, look, closed, self.guard._times_out(assurance))
+        if websocket:
+            return LiveSocket(receive, send, plan)
+        scope["asgi"] = listening(scope.get("asgi") or {})
+        return LiveStream(receive, send, plan, endless=self._has_no_end)
+
+    def _has_no_end(self, message: Message) -> bool:
+        """Whether a response that starts like this goes on until somebody ends it."""
+
+        for name, value in message.get("headers") or ():
+            if name.lower() == b"content-type":
+                return media_type(value.decode("latin-1")) in self.live_media_types
+        return False
+
+    def _with_headers(self, scope: Scope, send: Send) -> Send:
         clear = self._clear_site_data
-        if websocket or not (self.no_store or clear):
-            await self.app(scope, receive, send)
-            return
+        if scope["type"] == "websocket" or not (self.no_store or clear):
+            return send
 
         async def send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
@@ -286,7 +392,7 @@ class SessionArmorMiddleware:
                 message = {**message, "headers": headers}
             await send(message)
 
-        await self.app(scope, receive, send_with_headers)
+        return send_with_headers
 
     def context(self, connection: HTTPConnection) -> ClientContext:
         return self._origin(

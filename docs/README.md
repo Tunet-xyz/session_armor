@@ -11,6 +11,7 @@ audit customization. These documents go further.
 | [Security model](security-model.md) | What SessionArmor mitigates, deployment assumptions, limitations, defaults, and the rollout checklist |
 | [FastAPI, Starlette, Flask and other frameworks](frameworks.md) | The framework-neutral `SessionGuard` engine, its options, the Starlette and Flask adapters, WebSockets, proxies, and cookie sessions |
 | [Session records, session limits and network binding](sessions.md) | Listing and ending a user's sessions, limiting concurrent sessions, the database registry, writing your own store, and binding to a network for IPv6 clients |
+| [Connections that stay open](connections.md) | Closing WebSockets and event streams when the session they were opened with is over: what each side sees, what counts as activity, several processes, and other frameworks |
 | [Session keys that the server does not store](session-keys.md) | Django session engines that store a hash of the key, so a leaked session table opens no session: how to change to them, code that has to change, and what to do when the alarm comes |
 | [Step-up authentication](step-up.md) | Recording which authentication methods a session has proven, requiring a method and its age for a sensitive action, and what the record does not establish |
 | [Sign-outs an identity provider orders](identity-provider.md) | Ending sessions when Keycloak, Okta, Auth0, Google or another provider says so: back-channel logout, security events (CAEP, RISC) and Global Token Revocation, with a recipe for checking their signatures |

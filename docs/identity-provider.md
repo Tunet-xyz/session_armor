@@ -266,7 +266,8 @@ one customer can sign out another's.
 ### `on_signal`
 
 Called with a `ProviderSignal` once the sessions have ended, for what else is
-yours to end: refresh tokens, API keys, open WebSockets. Keep it short, because
+yours to end, such as refresh tokens and API keys. (Open WebSockets and event
+streams can [end with their session](connections.md).) Keep it short, because
 the provider waits for the answer; hand longer work to a queue. If it raises,
 the provider is told that the signal failed and may send it again.
 

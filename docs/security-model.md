@@ -75,6 +75,7 @@ guide.
 | Session registry and limit | Off | Turn the registry on, with `SESSION_ARMOR_REQUIRE_ESTABLISH = True`, to list and end single sessions; it signs every user out once. Prefer `"evict_oldest"` to `"refuse"` for a limit. |
 | Session keys in the store | Stored by Django's own engine | Change `SESSION_ENGINE` to SessionArmor's engine of the same name, which stores a hash. Everybody signs in again once, unless you let the sessions go on; see [the guide](session-keys.md). |
 | Sign-outs an identity provider orders | Off | Where users sign in through a provider that sends them, record the sign-in and serve a receiver. Without one, the absolute timeout is how long a disabled account stays signed in. |
+| Open connections | Verified when they are opened | Where you use WebSockets or event streams, set `recheck_interval`, or they go on after their session has ended; see [the guide](connections.md). |
 | User-Agent binding | Enabled, exact header | Treat as a weak continuity signal, not identity proof. Set `SESSION_ARMOR_USER_AGENT_BINDING = "stable"` for browser users, or every browser update signs them out. |
 | Binding enforcement | Enforced | Use `"observe"` for a limited time to count changes by factor before enforcing on an existing population; `check --deploy` warns while it is on. |
 | Establishment required | Off | Turn `SESSION_ARMOR_REQUIRE_ESTABLISH` on once every login calls `establish()` (or the `establish_on_login` receiver is connected); until then the first request binds the session. |
@@ -91,7 +92,7 @@ guide.
 5. Confirm proxy depth using requests observed through the production ingress path.
 6. Exercise fingerprint changes, idle/absolute expiry, claim drift, exempt paths, and custom rejection responses.
 7. Verify that audit output contains no secrets or unnecessary personal data from custom hooks.
-8. Test gate invalidation and revocation behavior, including long-lived sessions. With an identity provider, end a session there and see it end here.
+8. Test gate invalidation and revocation behavior, including long-lived sessions and connections that are open when the session ends. With an identity provider, end a session there and see it end here.
 9. Roll out with observable rejection reasons (each `session.terminated` audit event names one) and a documented recovery path for false positives.
 
 For vulnerability reporting and supported versions, see [`SECURITY.md`](../SECURITY.md).

@@ -2515,7 +2515,7 @@ class SessionSecurityMiddleware:
             if record is None:
                 # Ended from another session, by an administrator, or by the limit.
                 return "session_ended"
-            if grant is not None and not book.linked(nonce, grant.actor, subject, now):
+            if grant is not None and not book.linked(nonce, grant.actor, subject):
                 # The user's sessions were ended, as after a changed password. The
                 # actor's record of this session is removed when it is terminated.
                 return "session_ended"
