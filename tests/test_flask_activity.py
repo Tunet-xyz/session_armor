@@ -6,13 +6,14 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 pytest.importorskip("flask")
 
-from flask import Flask, g, jsonify, make_response, session  # noqa: E402
+from flask import Flask, Response, g, jsonify, make_response, redirect, session  # noqa: E402
 from flask.testing import FlaskClient  # noqa: E402
 
 from session_armor import (  # noqa: E402
@@ -62,6 +63,8 @@ class Site:
         )
         #: The paths that reached the application.
         self.served: list[str] = []
+        #: What /given answers.
+        self.give: Callable[[], Any] = lambda: ""
         app = Flask(__name__)
         app.secret_key = "s" * 32
         self.armor.init_app(app)
@@ -71,6 +74,10 @@ class Site:
             session["user"] = "alice"
             self.armor.establish(SessionIdentity("alice"))
             return ""
+
+        @app.get("/given")
+        def given():
+            return self.give()
 
         @app.route("/<path:path>", methods=["GET", "POST"])
         def page(path: str):
@@ -122,6 +129,91 @@ def test_everything_else_is_activity(clock: Clock) -> None:
         clock.now += 60
         answer = browser.get(path, headers={**UA, "Accept": "text/event-stream"})
         assert answer.get_json()["active"] == clock.now == site.seen
+
+
+def streamed(media_type: str) -> Response:
+    return Response(iter(["data: 1\n\n"]), mimetype=media_type)
+
+
+@pytest.mark.parametrize("interval", [20, None])
+@pytest.mark.parametrize(
+    ("answer", "active"),
+    [
+        (lambda: streamed("text/event-stream"), False),
+        (lambda: ("", 204), False),
+        (lambda: redirect("/elsewhere"), False),
+        (lambda: ("Not yours.", 403), False),
+        (lambda: ("Later.", 503), False),
+        # Otherwise anybody could use a session without a trace, by saying that
+        # they want events.
+        (lambda: {"balance": 100}, True),
+        (lambda: ("", 201), True),
+        (lambda: streamed("text/csv"), True),
+        (lambda: streamed("multipart/x-mixed-replace"), True),
+    ],
+)
+def test_whoever_asks_for_events_and_is_given_something_else_is_active(
+    clock: Clock, interval: int | None, answer: Any, active: bool
+) -> None:
+    site = Site(recheck_interval=interval)
+    site.give = answer
+    browser = site.browser()
+    clock.now += 600
+
+    given = browser.get("/given", headers={**UA, "Accept": "text/event-stream"})
+
+    # Without the interval nothing changes for an application of before.
+    used = active or interval is None
+    assert site.seen == (clock.now if used else BEGAN)
+    # The browser is told as well: a session without a record rests on that.
+    assert ("Set-Cookie" in given.headers) is used
+    given.close()
+
+
+@pytest.mark.parametrize(
+    ("method", "accept"),
+    [
+        ("POST", "text/event-stream"),
+        ("GET", "text/event-stream, application/json"),
+        ("GET", "*/*"),
+    ],
+)
+def test_what_a_script_asks_for_the_user_is_activity(
+    clock: Clock, method: str, accept: str
+) -> None:
+    site = Site(recheck_interval=20)
+    browser = site.browser()
+    clock.now += 600
+
+    answer = browser.open("/ask", method=method, headers={**UA, "Accept": accept})
+
+    assert answer.get_json()["active"] == clock.now == site.seen
+
+
+def test_what_such_a_request_did_to_its_session_stands(
+    clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    def signs_out() -> str:
+        session.clear()
+        return "signed out"
+
+    def ends_it() -> str:
+        site.guard.end_all_sessions("alice")
+        return "ended"
+
+    for does in (signs_out, ends_it):
+        site = Site(recheck_interval=20)
+        site.give = does
+        browser = site.browser()
+        clock.now += 600
+
+        answer = browser.get("/given", headers={**UA, "Accept": "text/event-stream"})
+
+        assert answer.status_code == 200
+        assert not site.registry.records("alice")
+        status = browser.get("/inbox", headers=UA).status_code
+        assert status == (200 if does is signs_out else 401)
+    assert [record for record in caplog.records if record.name != "security.audit"] == []
 
 
 def test_a_page_is_told_how_long_its_session_lasts(clock: Clock) -> None:

@@ -23,6 +23,9 @@ app.add_middleware(
 )
 ```
 
+`FlaskSessionArmor` has the same option, for the event streams that your views return.
+[A WebSocket in Flask](#flask) is a loop of your own, and needs a line there instead.
+
 In Django it is a setting, for the event streams that your views return and for the
 WebSockets behind [the middleware for them](#websockets-in-django):
 
@@ -42,8 +45,9 @@ Your routes, views and consumers stay as they are. The connection is closed
 
 This needs a [session registry](sessions.md). Without one nobody can tell that a session
 which the browser holds was ended: only the timeouts, `sessions_valid_after`, the claims
-and the identity end a connection. Django's sessions are on the server, so there a
-sign-out is noticed without a registry too, unless they are in `signed_cookies`.
+and the identity end a connection. If sessions are on the server, a sign-out is noticed
+without a registry too. So it is in Django, unless they are in `signed_cookies`, and in
+Flask with an extension such as Flask-Session.
 
 ### FastAPI and Starlette
 
@@ -60,11 +64,91 @@ async def chat(websocket: WebSocket, _=Depends(require_trusted_session())):
     ...
 ```
 
+Before 0.41, Starlette does not send that answer. The route does not run there either, and
+the server answers with a 500 of its own.
+
 Your `identity_resolver` is called for each look, on the connection as it was when
 it was opened. If it reads the user from the session, it finds the same user each
 time. Have it ask the database when a disabled or deleted account must lose its
 connections too; `evaluate_in_thread=True` covers the engine's own check and not the
 resolver, so an `async` one is best for that.
+
+### Flask
+
+**An event stream** has a thread or a greenlet that waits for your generator, and nothing can
+interrupt it. The stream ends when the generator next has something to send, which is not
+sent. If it can be quiet for long, have it send a comment (`": \n\n"`) every few seconds.
+
+**A WebSocket** is verified when it is opened, like any other request, if it comes to a route
+of Flask's as with [Flask-Sock](https://flask-sock.readthedocs.io/). After that it is a loop
+of your own, and `armor.recheck()` looks at the session again:
+
+```python
+@sock.route("/ws/chat")
+def chat(ws):
+    message = None
+    while armor.recheck().ok:
+        if message is not None:
+            ws.send(answer(message))
+        message = ws.receive(timeout=20)
+    ws.close(3000, "Session ended.")
+```
+
+In this order each message is answered after a look, and none that came when the session was
+over. `receive()` returns after 20 seconds without a message, so the WebSocket is closed by
+then. A visitor's is closed at once: the first look is before the first message, and nobody is
+signed in. `recheck_interval` is not needed for it.
+
+**Flask-SocketIO** calls its handlers outside of Flask's requests. Nothing has verified the
+session there, so a handler has to ask, in `connect` and for each event. A client that only
+listens sends no events, so something has to look at it from time to time:
+
+```python
+connected = {}
+
+
+@socketio.on("connect")
+def connect():
+    if not armor.recheck().ok:
+        return False
+    connected[request.sid] = request.environ
+
+
+@socketio.on("disconnect")
+def gone(*_reason):
+    connected.pop(request.sid, None)
+
+
+@socketio.on("say")
+def say(message):
+    if not armor.recheck().ok:
+        disconnect()
+        return
+    ...
+
+
+def watch():
+    while True:
+        socketio.sleep(20)
+        for sid, environ in list(connected.items()):
+            with app.request_context(environ):
+                if not armor.recheck().ok:
+                    disconnect(sid, "/")
+
+
+socketio.start_background_task(watch)
+```
+
+`recheck()` finds the session as it is stored now and has your `identity_resolver` find the
+user again: `flask.g` is empty for it, so that Flask-Login asks the database. Functions for
+`before_request` are not called, those for `teardown_request` are. Afterwards
+`g.session_assurance` is the evidence of this moment. It writes nothing to the audit log, and a
+check that fails is no yes: it closes the connection, and the page
+[comes back](#in-the-page).
+
+**With sessions on the server**, a request has the session as it was when the request began,
+and an extension that stores it again at the end can undo a sign-out. For a request that is a
+WebSocket SessionArmor prevents that. For others, [use a registry](sessions.md#requests-that-outlast-their-session).
 
 ### Django
 
@@ -177,8 +261,9 @@ media types `text/event-stream` and `multipart/x-mixed-replace`; name others wit
 
 A browser opens an `EventSource` again when it ends, now without a session. SessionArmor
 lets an anonymous request through, so the route must refuse it: with
-`Depends(require_trusted_session())` as above, or in Django with the decorator
-`@require_trusted_session()`. The browser gives up when the answer is not an event stream.
+`Depends(require_trusted_session())` as above, in Flask with the decorator
+`@armor.require_trusted_session()`, and in Django with `@require_trusted_session()`. The
+browser gives up when the answer is not an event stream.
 
 ### In the page
 
@@ -231,24 +316,25 @@ A page that is left open keeps its connections open, and opens them again when t
 If that kept the session alive, no session would ever time out for want of activity. So
 nothing of it counts: neither that a WebSocket is opened, which is so without
 `recheck_interval` too, nor that an `EventSource` connects, nor an open connection, nor a
-message on it. [Timeouts and activity](timeouts.md) says what does.
+message on it, nor `armor.recheck()`. [Timeouts and activity](timeouts.md) says what does.
 
 If people work in your application over a WebSocket alone, the page has to say now and then
 that they are there. [The script that warns them](timeouts.md#warn-before-the-session-ends)
 before their session ends does that as well.
 
-The idle timeout of an open connection runs from the last activity of its session. In
-Django the stored session has that time. In FastAPI and Starlette the registry has it, up to
-`registry_touch_interval` late. Without a registry nobody knows there about the other
-requests, so it runs from what was known when the connection was opened.
+The idle timeout of an open connection runs from the last activity of its session. A session
+that is stored on the server has that time, as in Django. If the browser holds it, as in
+FastAPI, Starlette and Flask, the registry has the time, up to `registry_touch_interval` late.
+Without a registry nobody knows there about the other requests, so it runs from what was known
+when the connection was opened.
 
 ## Decide about each message
 
 Closing the connection answers whether the user is still signed in. Whether they may do
 what a message asks is a question for each message, as it is for each request.
 `websocket.state.session_assurance` (`self.scope["state"]["session_assurance"]` in a
-consumer) is the evidence of the last look, so it is never older than `recheck_interval`,
-and can be passed to the same policies.
+consumer, `g.session_assurance` in Flask) is the evidence of the last look, so it is never
+older than `recheck_interval`, and can be passed to the same policies.
 
 AccessGate's `SessionAssurancePolicy` refuses evidence that is more than 30 seconds old.
 Set `recheck_interval` to 20 or less, or its `max_verification_age` higher.
@@ -318,9 +404,10 @@ not as it was then, if it can change.
   and when the sessions of the user or of the actor are ended. Those that the actor had
   open before are closed too: in Django when the impersonation begins, otherwise at their
   next look.
-- It needs asyncio: under trio every connection of a signed-in user is refused with a
-  `SessionConfigurationError`. It has been tried with uvicorn and hypercorn, and in Django
-  with daphne, gunicorn and waitress as well.
+- In FastAPI and Starlette it needs asyncio: under trio every connection of a signed-in user
+  is refused with a `SessionConfigurationError`. It has been tried with uvicorn and
+  hypercorn, in Django with daphne, gunicorn and waitress as well, and in Flask with its own
+  server, gunicorn (threads and gevent) and waitress.
 
 ## What it does not do
 
@@ -328,7 +415,9 @@ not as it was then, if it can change.
   another site can open a WebSocket to yours, and a browser sends cookies along unless they
   are `SameSite`. Keep the session cookie at `SameSite=Lax` or `Strict`, and compare the
   `Origin` header of a handshake with the origins you expect. In Django the middleware
-  does that.
+  does that. In Flask your extension has to: Flask-SocketIO does, and Flask-Sock with
+  `simple-websocket` 1.2 or later. Flask sets no `SameSite` on its cookie unless you set
+  `SESSION_COOKIE_SAMESITE`.
 - It does not limit how many connections a user opens, or how large or frequent their
   messages are.
 - It looks after connections that were opened with a session. One that was opened with a

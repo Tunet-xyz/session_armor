@@ -55,11 +55,13 @@ class Watch:
     returns ``None`` where there is none to be found.
     """
 
-    __slots__ = ("_closed", "_outer", "mapping", "sessions")
+    __slots__ = ("_closed", "_outer", "ended", "mapping", "sessions")
 
     def __init__(self, mapping: Callable[[], Mapping[str, object] | None]) -> None:
         self.mapping = mapping
         self.sessions: dict[str, Served] = {}
+        #: The nonces of the sessions that ended in this request.
+        self.ended: set[str] = set()
         self._closed = False
         # A request can be answered inside another one: an application that is
         # mounted in another can have an adapter of its own, and a view can
@@ -119,8 +121,10 @@ def note(session: Mapping[str, object], served: Served) -> None:
 
 
 def accounted_for(nonce: object) -> None:
-    """The audit log says what became of this session: nothing is left to notice."""
+    """The audit log says what became of this session, which is over: nothing
+    is left to notice."""
 
     for watch in _watches():
         if isinstance(nonce, str):
             watch.sessions.pop(nonce, None)
+            watch.ended.add(nonce)

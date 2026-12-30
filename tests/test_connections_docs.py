@@ -14,6 +14,7 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("itsdangerous")
 
+import starlette  # noqa: E402
 from fastapi import Depends, FastAPI, Request, WebSocket  # noqa: E402
 from starlette.middleware.sessions import SessionMiddleware  # noqa: E402
 from starlette.responses import StreamingResponse  # noqa: E402
@@ -49,11 +50,12 @@ from .test_live_connections import (  # noqa: E402
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 GUIDE = (DOCS / "connections.md").read_text(encoding="utf-8")
-# Those of Django are run in tests/test_django_live.py and test_django_channels.py.
+# Those of Django are run in tests/test_django_live.py and test_django_channels.py,
+# those of Flask in tests/test_flask_live.py.
 STARLETTE, FOR_USERS, OTHER_PROCESSES, OTHER_FRAMEWORKS = (
     block
     for block in re.findall(r"```python\n(.*?)```", GUIDE, re.DOTALL)
-    if "SESSION_ARMOR_" not in block and "adapters.django" not in block
+    if not any(other in block for other in ("SESSION_ARMOR_", "adapters.django", "armor.recheck()"))
 )
 # The guide's lines are wrapped where they happen to be.
 TEXT = " ".join(GUIDE.split())
@@ -174,34 +176,74 @@ def test_an_event_source_that_comes_back_is_refused() -> None:
     assert "SessionArmor lets an anonymous request through, so the route must refuse it" in TEXT
 
 
+def for_users(source: str, **names: Any) -> FastAPI:
+    """An application with the guide's route that only users may use."""
+
+    app = FastAPI()
+    app.add_middleware(
+        SessionArmorMiddleware,
+        guard=engine(),
+        identity_resolver=lambda connection: (
+            SessionIdentity(connection.session["user"]) if "user" in connection.session else None
+        ),
+        recheck_interval=20,
+    )
+    app.add_middleware(SessionMiddleware, secret_key="c" * 32)
+
+    @app.post("/login")
+    async def login(request: Request) -> None:
+        request.session["user"] = "alice"
+        establish_session(request, ALICE)
+
+    execute(
+        source,
+        app=app,
+        WebSocket=WebSocket,
+        Depends=Depends,
+        require_trusted_session=require_trusted_session,
+        **names,
+    )
+    return app
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_the_route_does_not_run_for_a_visitor(answers: bool) -> None:
+    """Whether or not Starlette sends the refusal, and the server can."""
+
+    app = for_users(FOR_USERS.replace("    ...\n", ""))
+    sent: list[Any] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "websocket.connect"}
+
+    async def send(message: Any) -> None:
+        sent.append(message["type"])
+
+    scope = {
+        "type": "websocket",
+        "scheme": "wss",
+        "path": "/ws/chat/",
+        "raw_path": b"/ws/chat/",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"shop.example")],
+        "client": ("192.0.2.7", 50_000),
+        "server": ("shop.example", 443),
+        "subprotocols": [],
+        "extensions": {"websocket.http.response": {}} if answers else {},
+    }
+    asyncio.run(app(scope, receive, send))
+
+    assert "websocket.accept" not in sent
+
+
+@pytest.mark.skipif(
+    tuple(map(int, starlette.__version__.split(".")[:2])) < (0, 41),
+    reason="Starlette sends the answer of a WebSocket route since 0.41",
+)
 def test_a_websocket_route_refuses_visitors() -> None:
     def build(source: str) -> Any:
-        app = FastAPI()
-        app.add_middleware(
-            SessionArmorMiddleware,
-            guard=engine(),
-            identity_resolver=lambda connection: (
-                SessionIdentity(connection.session["user"])
-                if "user" in connection.session
-                else None
-            ),
-            recheck_interval=20,
-        )
-        app.add_middleware(SessionMiddleware, secret_key="c" * 32)
-
-        @app.post("/login")
-        async def login(request: Request) -> None:
-            request.session["user"] = "alice"
-            establish_session(request, ALICE)
-
-        execute(
-            source,
-            app=app,
-            WebSocket=WebSocket,
-            Depends=Depends,
-            require_trusted_session=require_trusted_session,
-        )
-        return connected(app, client=("192.0.2.7", 50_000))
+        return connected(for_users(source), client=("192.0.2.7", 50_000))
 
     client = build(FOR_USERS.replace("    ...\n", "    await websocket.close()\n"))
     with pytest.raises(WebSocketDenialResponse) as refused, client.websocket_connect("/ws/chat/"):

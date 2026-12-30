@@ -526,6 +526,16 @@ def test_the_extension_points_are_the_hooks_that_the_middleware_has() -> None:
                 assert name in named, f"{each.__name__}.{name} is not in extensionPoints"
 
 
+def test_the_readme_names_every_recipe() -> None:
+    readme = (Path(__file__).resolve().parents[1] / "mcp" / "README.md").read_text("utf-8")
+
+    table = readme.split("| Recipe | Shows |")[1].split("\n\n")[0]
+
+    assert sorted(re.findall(r"^\| `(\w+)` \|", table, re.MULTILINE)) == sorted(
+        REFERENCE["recipes"]
+    )
+
+
 def test_recipes_import_only_public_names() -> None:
     adapter = session_armor.adapters.django.__all__
     for name, recipe in REFERENCE["recipes"].items():

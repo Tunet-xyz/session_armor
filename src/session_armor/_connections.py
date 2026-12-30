@@ -100,7 +100,8 @@ def calls() -> int:
 class Opened:
     """An open connection, found by the subjects whose sessions it rests on.
 
-    They are the user, and for an impersonated session its actor as well.
+    They are the user, and for an impersonated session its actor as well. An
+    adapter can add the nonce of the session itself, to wake no other with it.
     """
 
     __slots__ = ("_alarm", "_subjects", "interval", "woken")

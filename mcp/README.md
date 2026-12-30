@@ -133,6 +133,10 @@ the package and passes the recipes' settings through `review_settings`.
 | `access_gate_step_up` | AccessGate authorization with recent, bound session evidence |
 | `fastapi_sessions` | Session verification in FastAPI or Starlette: bind at login, verify every request, sudo mode |
 | `flask_sessions` | The same in Flask |
+| `end_open_connections` | FastAPI and Starlette: WebSockets and event streams that are closed when their session is over |
+| `end_open_connections_in_django` | The same in Django, with the WebSockets of Channels verified like requests |
+| `end_open_connections_in_flask` | The same in Flask: event streams, and a WebSocket's loop that asks whether it goes on |
+| `warn_before_a_timeout` | An idle timeout that open pages do not keep off, and a script that warns users before it |
 | `test_with_real_evidence` | Tests that use real evidence from `session_armor.testing` |
 | `list_and_end_sessions` | A session registry in Django: an "active sessions" page, ending a session, and a session limit |
 | `session_records_any_framework` | The same with `SessionGuard`, for FastAPI, Flask or any other framework |

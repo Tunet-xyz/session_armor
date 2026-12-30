@@ -465,7 +465,7 @@ guard = SessionGuard(
 | `guard.sign_out(session, identity, client)` | At logout: remove the record and the state. `False` when the registry failed |
 | `guard.prune_sessions()` | In a scheduled job: delete the records of sessions that can no longer be used, from a registry that has a `prune` method |
 
-The adapters wrap the last one: `sign_out_session(request, identity)` in
+The adapters wrap `guard.sign_out()`: `sign_out_session(request, identity)` in
 `session_armor.adapters.starlette` and `FlaskSessionArmor.sign_out(identity)`.
 Call it before clearing the session. These frameworks keep the session in a
 signed cookie, so a `False` result means a copy of that cookie stays valid
@@ -487,6 +487,21 @@ async def end_one(identifier: str, evidence=Depends(require_trusted_session())):
 
 The engine and the Django middleware accept each other's records when they
 share a state key and a registry.
+
+### Requests that outlast their session
+
+A request has the session as it was when the request began, and what is stored at its end may
+be that. If the user signed out in the meantime, the session is back: a cookie is set in the
+browser again, or the store of an extension has the session again. Flask-Session, for example,
+stores the session at the end of every request, also when nothing was changed in it.
+
+With a registry this does no harm. The record is gone, and a session without one is refused,
+wherever it is stored. So **use a registry with sessions on the server too**: without one, the
+session that has come back can be used until it times out. In Flask,
+`SESSION_REFRESH_EACH_REQUEST = False` makes it rarer, because then only a session that was
+changed is stored.
+
+Django notices that a stored session was deleted during a request, and does not store it again.
 
 ## Clearing the browser when a session ends
 

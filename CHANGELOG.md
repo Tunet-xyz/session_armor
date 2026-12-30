@@ -100,7 +100,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has a new password loses the stream too. `sessions.recheck_connections(user)`
   has them looked at now, and the middleware's `reload_user(request)` can be
   overridden for users that something other than Django's `login()` signs in.
-  Off by default. See `docs/connections.md`.
+  `FlaskSessionArmor` has `recheck_interval` and `live_media_types` for event
+  streams. A WebSocket in Flask is a loop of the application's, which asks with
+  the new `armor.recheck()`, and so do the handlers of Flask-SocketIO, for which
+  nothing verified the session. When a WebSocket in Flask ends, an extension
+  that keeps sessions on the server stores the session as it was at the
+  handshake: SessionArmor sees to it that one which was signed out meanwhile
+  does not come back that way. Off by default. See `docs/connections.md`.
 - Requests that a page sends by itself do not keep its session alive. A page that
   asks for news every minute did, for as long as it was open, so its session
   never timed out for want of activity. `passive_paths=("/unread",)` on the

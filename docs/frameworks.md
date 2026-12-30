@@ -241,9 +241,12 @@ including ones registered earlier, so no hook or view sees a session that has
 not been verified. The evidence is `flask.g.session_assurance`. Violations,
 dropped sessions, `exempt_paths`, `on_violation(reason)`, `client_factors()`,
 `no_store`, `clear_site_data`, `passive_paths` and `status_path` work as in the
-Starlette adapter. Behind
-Werkzeug's `ProxyFix`, leave `trusted_proxy_depth=0`. With `client_ip_header`,
-do not use `ProxyFix` for the client address
+Starlette adapter. `recheck_interval` ends event streams with their session, and
+`armor.recheck()` tells the loop of a WebSocket or a handler of Flask-SocketIO
+whether it goes on: see [Connections that stay open](connections.md#flask).
+
+Behind Werkzeug's `ProxyFix`, leave `trusted_proxy_depth=0`. With
+`client_ip_header`, do not use `ProxyFix` for the client address
 ([behind a CDN](sessions.md#behind-a-cdn)).
 
 Flask runs `before_request` functions for static files too. If the application
@@ -255,7 +258,7 @@ cacheable and do not write the session.
 Starlette's `SessionMiddleware` and Flask's default session keep the session in
 a signed cookie in the browser. When SessionArmor terminates such a session it
 clears the cookie, which makes that browser forget it. It cannot reach a copy
-someone else holds. Three things limit what a copy is worth:
+someone else holds. Four things limit what a copy is worth:
 
 - The binding: a copy presented from another address or User-Agent is refused.
 - The timeouts: the copy's own timestamps are signed, so it expires on time.
@@ -267,7 +270,9 @@ someone else holds. Three things limit what a copy is worth:
   [session records](sessions.md).
 
 For sessions that can be deleted on the server, use a server-side session
-store. SessionArmor works with any store that gives it a mutable mapping.
+store. SessionArmor works with any store that gives it a mutable mapping. Keep
+the registry even then: a request that is still running when the user signs out
+[can bring the session back](sessions.md#requests-that-outlast-their-session).
 
 With a server-side store, also issue a new session identifier at login, as the
 store's documentation describes. The engine sees only the session's contents:

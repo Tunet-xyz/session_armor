@@ -209,7 +209,8 @@ document.addEventListener("visibilitychange", () => {
   session at each request that is activity, and with that Django renews the cookie.
   `check --deploy` reports it (`session_armor.W030`). With sessions in a cookie, Starlette's
   `SessionMiddleware` does it before Starlette 1.0, and Flask does it if the session is
-  permanent, unless `SESSION_REFRESH_EACH_REQUEST` is `False`.
+  permanent. Flask-Session does it for every session. For both of them,
+  `SESSION_REFRESH_EACH_REQUEST = False` turns it off.
 - Django's own `SESSION_COOKIE_AGE` runs from the last time the session was saved. If it is
   shorter than the idle timeout, the session ends before the page has warned. The default is
   two weeks.
