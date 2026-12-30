@@ -160,6 +160,9 @@ closed to an impersonator, with no change to it. For a view that is the user's
 alone and has no such requirement, say so:
 
 ```python
+from session_armor.adapters.django import require_trusted_session
+
+
 @require_trusted_session(allow_impersonation=False)
 def delete_account(request): ...
 ```

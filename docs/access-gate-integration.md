@@ -47,6 +47,13 @@ authorizer = DjangoAuthorizer(engine, subject_resolver=resolve_subject)
 ```
 
 ```python
+from access_gate import (
+    AuthorizationEngine,
+    RolePolicy,
+    SessionAssurancePolicy,
+    TenantBoundaryPolicy,
+)
+
 engine = AuthorizationEngine([
     SessionAssurancePolicy(actions={"case.read"}),
     TenantBoundaryPolicy(actions={"case.read"}),
@@ -146,14 +153,27 @@ For the first two the denial carries a challenge, which tells the application
 what to ask the user for:
 
 ```python
-decision = engine.authorize(subject, "payout.approve", context=context)
-if not decision.allowed:
-    challenge = session_challenge(decision)
-    if challenge is not None and challenge.action == "step_up":
-        return redirect(f"/verify/?next={quote(request.get_full_path())}")
-    if challenge is not None:  # "sign_in"
-        return redirect_to_login(request.get_full_path())
-    raise PermissionDenied
+from urllib.parse import quote
+
+from django.contrib.auth.views import redirect_to_login
+from django.core.exceptions import PermissionDenied
+from django.shortcuts import redirect
+
+from access_gate.adapters.django import DjangoAuthorizer
+
+authorizer = DjangoAuthorizer(engine)
+
+
+def approve_payout(request):
+    decision = authorizer.check(request, "payout.approve")
+    if not decision.allowed:
+        challenge = session_challenge(decision)
+        if challenge is not None and challenge.action == "step_up":
+            return redirect(f"/verify/?next={quote(request.get_full_path())}")
+        if challenge is not None:  # "sign_in"
+            return redirect_to_login(request.get_full_path())
+        raise PermissionDenied
+    ...
 ```
 
 `challenge.methods` names what to prove (here `("otp",)`) and

@@ -137,6 +137,11 @@ should not stay signed in. Call `credential_changed()` in the view that made
 the change, after it is saved:
 
 ```python
+from django.contrib.auth import update_session_auth_hash
+from django.contrib.auth.forms import PasswordChangeForm
+from django.views.decorators.http import require_POST
+
+
 @require_POST
 def change_password(request):
     form = PasswordChangeForm(request.user, request.POST)
@@ -446,6 +451,8 @@ providers. Store them like any other. No user may have such a subject.
 Pass the registry to the engine. The limit is part of the configuration:
 
 ```python
+from session_armor import SessionArmorConfig, SessionGuard
+
 guard = SessionGuard(
     SessionArmorConfig(state_key=KEY, max_sessions=3, require_establish=True),
     registry=RedisSessionRegistry(),
@@ -480,6 +487,11 @@ browser keeps its session.
 Take `subject` from the verified session, never from the request's data:
 
 ```python
+from fastapi import Depends
+
+from session_armor.adapters.starlette import require_trusted_session
+
+
 @app.post("/sessions/{identifier}/end")
 async def end_one(identifier: str, evidence=Depends(require_trusted_session())):
     return {"ended": guard.end_session(evidence.subject_identifier, identifier)}
@@ -768,6 +780,8 @@ your choosing to every request they send to the origin. Give that header a
 secret value and SessionArmor checks it:
 
 ```python
+import os
+
 SESSION_ARMOR_PROXY_SECRET_HEADER = "X-Origin-Secret"
 SESSION_ARMOR_PROXY_SECRETS = [os.environ["ORIGIN_SECRET"]]
 ```

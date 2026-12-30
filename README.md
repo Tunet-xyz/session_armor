@@ -237,7 +237,7 @@ SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS = False
 > address in one header of its own, name that header with
 > `SESSION_ARMOR_CLIENT_IP_HEADER` instead (new after 1.2): it is read only
 > from the CDN's networks and must hold exactly one address. See
-> [Behind a CDN](docs/sessions.md#behind-a-cdn) for what the origin must
+> [Behind a CDN](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md#behind-a-cdn) for what the origin must
 > guarantee first, and for the secret header
 > (`SESSION_ARMOR_PROXY_SECRET_HEADER`) that lets SessionArmor check that a
 > request came through your own configuration of the CDN.
@@ -490,8 +490,8 @@ SESSION_ARMOR_USER_AGENT_BINDING = "stable"
 SESSION_ARMOR_BINDING_ENFORCEMENT = "observe"
 ```
 
-See [User-Agent binding](docs/sessions.md#user-agent-binding) and
-[Observing before you enforce](docs/sessions.md#observing-before-you-enforce).
+See [User-Agent binding](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md#user-agent-binding) and
+[Observing before you enforce](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md#observing-before-you-enforce).
 
 ## Requiring a recent login for sensitive views
 
@@ -560,7 +560,7 @@ def approve_payout(request):
 The record of methods and times is bound to the session and the user with the
 state key, so it cannot be altered or moved to another session, and it reaches
 AccessGate in the session's evidence. Method names are yours (`pwd`, `otp`,
-`hwk`, ...). See [Step-up authentication](docs/step-up.md) for recording the
+`hwk`, ...). See [Step-up authentication](https://github.com/Tunet-xyz/session_armor/blob/main/docs/step-up.md) for recording the
 sign-in method, FastAPI and Flask, the state and audit event, and the limits.
 With django-allauth, `session_armor.adapters.django.allauth` (new after 1.2,
 `SessionArmor[allauth]`) records the steps allauth verified, at sign-in and at
@@ -706,6 +706,8 @@ Set a signing key and every audit line, about requests and sessions alike, is
 sealed:
 
 ```python
+import os
+
 SESSION_ARMOR_AUDIT_SIGNING_KEY = os.environ["AUDIT_SIGNING_KEY"]  # at least 32 bytes
 ```
 

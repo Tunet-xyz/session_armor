@@ -15,6 +15,8 @@ the connection when the session is over. That is off until you turn it on.
 In FastAPI and Starlette it is an option of the middleware:
 
 ```python
+from session_armor.adapters.starlette import SessionArmorMiddleware
+
 app.add_middleware(
     SessionArmorMiddleware,
     guard=guard,
@@ -58,6 +60,11 @@ all that it can require. The handshake is answered with a 401, or a 403 if the s
 meet a requirement:
 
 ```python
+from fastapi import Depends, WebSocket
+
+from session_armor.adapters.starlette import require_trusted_session
+
+
 @app.websocket("/ws/chat/")
 async def chat(websocket: WebSocket, _=Depends(require_trusted_session())):
     await websocket.accept()
@@ -369,6 +376,9 @@ Call `guard.recheck()` now and then while the connection is open, and close it w
 answer is no:
 
 ```python
+import asyncio
+
+
 async def watch(session, identity, client, close):
     failed = False
     while True:

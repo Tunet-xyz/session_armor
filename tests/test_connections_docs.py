@@ -80,7 +80,6 @@ def test_the_option_is_written_as_it_is_there() -> None:
         app=app,
         guard=guard,
         identity=lambda connection: None,
-        SessionArmorMiddleware=SessionArmorMiddleware,
     )
 
     [added] = app.user_middleware
@@ -136,8 +135,9 @@ def test_another_framework_closes_its_connection_like_this(
         async def close() -> None:
             done.append("closed")
 
-        watch = execute(OTHER_FRAMEWORKS, guard=world.guard, asyncio=Clock)["watch"]
-        await watch(world.session, ALICE, LAPTOP, close)
+        names = execute(OTHER_FRAMEWORKS, guard=world.guard)
+        names["asyncio"] = Clock  # In the place of the module that the example imports.
+        await names["watch"](world.session, ALICE, LAPTOP, close)
 
         assert done == ["closed"]
         assert set(pauses) == {20}

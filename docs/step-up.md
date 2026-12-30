@@ -159,15 +159,20 @@ and `session_armor.adapters.django.allauth` passes those steps on. Install
 ```python
 # settings.py: in place of SessionSecurityMiddleware
 MIDDLEWARE = [
-    ...
+    # ...
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "session_armor.adapters.django.allauth.AllauthSessionSecurityMiddleware",
-    ...
+    # ...
     "allauth.account.middleware.AccountMiddleware",
 ]
 
 # apps.py
+from django.apps import AppConfig
+
+
 class AccountsConfig(AppConfig):
+    name = "accounts"
+
     def ready(self):
         from session_armor.adapters.django import allauth as session_armor_allauth
 
@@ -250,6 +255,9 @@ The same three steps, with the engine's names:
 
 ```python
 # FastAPI / Starlette
+from fastapi import Depends, Request
+
+from session_armor import SessionAssurance
 from session_armor.adapters.starlette import (
     establish_session, record_authentication, require_trusted_session,
 )

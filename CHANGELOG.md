@@ -457,6 +457,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   catch-all already was: two halves of the address space are a catch-all in
   parts. List your proxies' real ranges.
 
+### Documentation
+
+- The tests run and type-check the examples of the README and the guides, and
+  follow their links. That corrected imports that were missing in many of them,
+  an `AppConfig` without a name, which Django refuses, and links of the README
+  that worked on GitHub and not on PyPI.
+
 ## [1.2.0] - 2026-12-26
 
 ### Added

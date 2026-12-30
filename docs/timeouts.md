@@ -38,6 +38,8 @@ when each of their sessions was used last, and in the evidence (`last_activity_a
 Name their paths. In FastAPI and Starlette:
 
 ```python
+from session_armor.adapters.starlette import SessionArmorMiddleware
+
 app.add_middleware(
     SessionArmorMiddleware,
     guard=guard,
@@ -65,6 +67,9 @@ If the path does not tell, because all queries of a site go to the same one, ove
 `is_passive()` in Django:
 
 ```python
+from session_armor.adapters.django import SessionSecurityMiddleware
+
+
 class SiteSessionSecurity(SessionSecurityMiddleware):
     def is_passive(self, request) -> bool:
         return super().is_passive(request) or request.GET.get("query") == "unread-count"

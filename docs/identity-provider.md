@@ -399,6 +399,11 @@ know, which is answered `404`:
 ```python
 from functools import lru_cache
 
+from django.urls import path
+
+from session_armor.adapters.django import sessions, signal_view
+from session_armor.identity_provider import BackChannelLogout
+
 
 @lru_cache(maxsize=500)
 def receiver_for(slug):
