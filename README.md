@@ -9,9 +9,9 @@
 Part of the [Tunet](https://www.tunet.xyz/engineering/) open-source libraries, alongside [AccessGate](https://github.com/Tunet-xyz/access_gate), [GeoCanon](https://github.com/Tunet-xyz/geo_canon), and [SwapLayer](https://github.com/Tunet-xyz/swap_layer). See the [SessionArmor product page](https://www.tunet.xyz/engineering/session-armor/) for the public capability overview.
 
 The dependency-free core provides immutable assurance evidence and typed gate
-decisions. The optional Django adapter provides two drop-in middleware classes
-and a gate base class that you subclass, which together harden an application's
-session layer.
+decisions. The optional Django adapter provides drop-in middleware classes and a
+gate base class that you subclass, which together harden an application's session
+layer.
 
 ## Features
 
@@ -20,8 +20,9 @@ session layer.
 | `SessionSecurityMiddleware` | Keyed continuity binding, validated absolute/idle timeouts, claim drift detection, typed assurance evidence, and audit events for the beginning and the end of each session |
 | `AuditMiddleware` | Structured, privacy-aware security audit events for authenticated request outcomes |
 | `GateMiddleware` | Typed, identity-bound workflow gates with bounded, revocation-aware caching |
+| `SessionSecurityWebSocketMiddleware` (*new after 1.2*) | The same verification for the WebSockets of a Django site with Channels, which no middleware in `MIDDLEWARE` sees, and an origin check for their handshakes |
 
-All three are **hookable** — override methods to customize behavior without touching internals.
+All of them are **hookable** — override methods to customize behavior without touching internals.
 
 The same session checks run outside Django. `SessionGuard` is the
 framework-neutral engine, with adapters for FastAPI, Starlette and Flask; see
@@ -60,6 +61,20 @@ backup or a query log has the cookie of everybody who is signed in.
 SessionArmor's session engines store a hash instead, need no migration, and raise
 an alarm when somebody tries such a hash as a cookie; see
 [Session keys that the server does not store](https://github.com/Tunet-xyz/session_armor/blob/main/docs/session-keys.md).
+
+A sign-out can reach what is already open. A WebSocket or an event stream is
+verified when it is opened and can then stay open for hours, whatever becomes of
+the session. With `recheck_interval`, SessionArmor closes it when its session is
+over: at once if that happens in the same process, and otherwise within the
+interval you choose. That works in FastAPI, Starlette and Django, and in Flask
+for event streams; there a WebSocket is a loop of yours, which asks with one line.
+See [Connections that stay open](https://github.com/Tunet-xyz/session_armor/blob/main/docs/connections.md).
+
+A page that asks for news every minute does not have to keep its session from
+the idle timeout. You name the requests that are no activity, a page can ask how
+long its session lasts, and a script from the guide warns users before they are
+signed out, as WCAG 2.2 requires; see
+[Timeouts and activity](https://github.com/Tunet-xyz/session_armor/blob/main/docs/timeouts.md).
 
 New here? The [notes example](https://github.com/Tunet-xyz/session_armor/tree/main/examples/notes)
 is a small Django project that uses SessionArmor and AccessGate together, with a
@@ -179,6 +194,17 @@ SESSION_ARMOR_MAX_SESSIONS = None     # sessions a user may have at once
 SESSION_ARMOR_SESSION_LIMIT_ACTION = "evict_oldest"  # or "refuse"
 SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL = 60
 
+# 1.3 or later. Close open WebSockets and event streams when their session is
+# over, looking every so many seconds, e.g. 20 (docs/connections.md).
+SESSION_ARMOR_RECHECK_INTERVAL = None  # None: a connection outlives its session
+# The responses that count as such streams.
+SESSION_ARMOR_LIVE_MEDIA_TYPES = ("text/event-stream", "multipart/x-mixed-replace")
+
+# 1.3 or later. Requests that a page sends by itself keep no session alive, and
+# a path at which it can ask how long its session lasts (docs/timeouts.md).
+SESSION_ARMOR_PASSIVE_PATHS = ()   # e.g. ("/api/news/",)
+SESSION_ARMOR_STATUS_PATH = None   # e.g. "/session/status/"
+
 # 1.3 or later (docs/session-keys.md). As Django's engine of the same name, with
 # a hash of the session key in the table; there are .cached_db and .cache too.
 SESSION_ENGINE = "session_armor.adapters.django.backends.db"  # not the default
@@ -270,7 +296,7 @@ arrives.
 | `session_armor.W030` | `SESSION_SAVE_EVERY_REQUEST` is `True` with `SESSION_ARMOR_PASSIVE_PATHS`: long polling undoes what the user did meanwhile ([Timeouts and activity](https://github.com/Tunet-xyz/session_armor/blob/main/docs/timeouts.md)) |
 | `session_armor.E006` | `SESSION_ARMOR_REGISTRY` is the database registry, but its app is not in `INSTALLED_APPS` |
 | `session_armor.E007` | `SESSION_ARMOR_NIST_AAL` is not `1`, `2`, `3` or `None` |
-| `session_armor.W021` to `W024` | Only with `SESSION_ARMOR_NIST_AAL` set: a timeout over the level's limit, a session cookie without the `__Host-` prefix, a cookie that outlives the session, session data held in the cookie ([NIST SP 800-63B-4](https://github.com/Tunet-xyz/session_armor/blob/main/docs/nist-800-63b.md)) |
+| `session_armor.W021`, `session_armor.W022`, `session_armor.W023`, `session_armor.W024` | Only with `SESSION_ARMOR_NIST_AAL` set: a timeout over the level's limit, a session cookie without the `__Host-` prefix, a cookie that outlives the session, session data held in the cookie ([NIST SP 800-63B-4](https://github.com/Tunet-xyz/session_armor/blob/main/docs/nist-800-63b.md)) |
 
 Silence one you have decided to accept with Django's `SILENCED_SYSTEM_CHECKS`.
 Order checks need the middleware to be importable and compare against Django's
@@ -613,10 +639,17 @@ order, how each session begins and ends:
 | `session.refused` (*new after 1.2*) | A sign-in got no session: the session limit, or the identity provider had ended it |
 | `session.ended` (*new after 1.2*) | A sign-out, or another way in which somebody ended the session |
 | `session.terminated` | SessionArmor refused the session and ended it |
+| `session.connection_closed` (*new after 1.2*) | A WebSocket or an event stream was closed because its session is over |
+| `session.connection_refused` (*new after 1.2*) | A WebSocket to a Django site was not opened, although a user was signed in |
 
 With one of the engines that store no session keys there is also
 `session.store_leaked` (*new after 1.2*), at `CRITICAL`: somebody has read the
-session store and tried to use what they found.
+session store and tried to use what they found. What happens in between has
+events of its own, all new after 1.2: `session.authentication_recorded` for a
+step-up, `session.binding_changed` when a change is only observed,
+`session.impersonation_started`, `session.impersonation_ended` and
+`session.impersonation_failed`, and `session.provider_signal` for a message of the
+identity provider.
 
 Each has the `uid` from `get_subject_identifier()`, the `sid`, and the keyed
 `ip_hash` that request events carry, never a path, User-Agent, or raw address.
@@ -795,10 +828,24 @@ repository provides. The controls map to these references:
 
 - [Documentation index](https://github.com/Tunet-xyz/session_armor/blob/main/docs/README.md): guides, security
   documents, and the release procedure.
-- Guides: [security model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/security-model.md), [FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/session_armor/blob/main/docs/frameworks.md), [session records, limits and network binding](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md), [sign-outs an identity provider orders](https://github.com/Tunet-xyz/session_armor/blob/main/docs/identity-provider.md), [testing](https://github.com/Tunet-xyz/session_armor/blob/main/docs/testing.md), [AccessGate integration](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md), [MCP server](https://github.com/Tunet-xyz/session_armor/blob/main/mcp/README.md).
+- Guides: [security model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/security-model.md),
+  [FastAPI, Starlette and Flask](https://github.com/Tunet-xyz/session_armor/blob/main/docs/frameworks.md),
+  [session records, limits and network binding](https://github.com/Tunet-xyz/session_armor/blob/main/docs/sessions.md),
+  [timeouts and activity](https://github.com/Tunet-xyz/session_armor/blob/main/docs/timeouts.md),
+  [connections that stay open](https://github.com/Tunet-xyz/session_armor/blob/main/docs/connections.md),
+  [session keys](https://github.com/Tunet-xyz/session_armor/blob/main/docs/session-keys.md),
+  [step-up authentication](https://github.com/Tunet-xyz/session_armor/blob/main/docs/step-up.md),
+  [sign-outs an identity provider orders](https://github.com/Tunet-xyz/session_armor/blob/main/docs/identity-provider.md),
+  [impersonation](https://github.com/Tunet-xyz/session_armor/blob/main/docs/impersonation.md),
+  [audit events for a SIEM](https://github.com/Tunet-xyz/session_armor/blob/main/docs/siem.md),
+  [testing](https://github.com/Tunet-xyz/session_armor/blob/main/docs/testing.md),
+  [AccessGate integration](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md), and the
+  [MCP server](https://github.com/Tunet-xyz/session_armor/blob/main/mcp/README.md).
 - Security: [security policy](https://github.com/Tunet-xyz/session_armor/blob/main/SECURITY.md),
   [threat model](https://github.com/Tunet-xyz/session_armor/blob/main/docs/THREAT_MODEL.md),
   [security assurance](https://github.com/Tunet-xyz/session_armor/blob/main/docs/SECURITY_ASSURANCE.md),
+  [OWASP ASVS 5.0](https://github.com/Tunet-xyz/session_armor/blob/main/docs/asvs-session-management.md) and
+  [NIST SP 800-63B-4](https://github.com/Tunet-xyz/session_armor/blob/main/docs/nist-800-63b.md) requirement by requirement,
   [audit scope](https://github.com/Tunet-xyz/session_armor/blob/main/docs/AUDIT_SCOPE.md), and
   [secure development](https://github.com/Tunet-xyz/session_armor/blob/main/docs/SECURE_DEVELOPMENT.md).
 - [Changelog](https://github.com/Tunet-xyz/session_armor/blob/main/CHANGELOG.md), including which versions reached PyPI.
