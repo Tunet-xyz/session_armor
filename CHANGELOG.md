@@ -452,6 +452,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An object is true to Python whatever it says, so
+  `if request.session_assurance:` let everybody in, a test with
+  `assert requirement.check(...)` passed for a refusal, and
+  `if verify_audit_log(...):` accepted an altered log. A `SessionAssurance`, a
+  `GateDecision` and an `AuditLogReport` that are used as a boolean now cause a
+  `FutureWarning` that names what to test: `.trusted`, `.passed` or `.ok`. They
+  are still true; SessionArmor 2.0 will raise `TypeError`. A `SessionVerdict`,
+  which is new in this release, raises it from the start.
 - `request.completed` and `request.failed` have a `sid`, which names the
   session the request was made in, when `SessionSecurityMiddleware` is
   installed. A `sid` of your own from `get_user_identity()` or

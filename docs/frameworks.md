@@ -129,7 +129,8 @@ async def create_api_key(
 What the middleware does on each HTTP request:
 
 1. Publishes `request.state.session_assurance`. It is `unverified` until the
-   session has been verified.
+   session has been verified, so test its `trusted`: the record is there either
+   way.
 2. Skips paths under `exempt_paths` and anonymous requests.
 3. Verifies the session. A violation clears the session, writes one audit
    event, and answers without calling the application: a `303` redirect to
@@ -306,7 +307,8 @@ request_evidence = verdict.assurance
 `session` is any mutable mapping your session store saves with the response.
 `evaluate()` fails closed: an error inside the check is the violation
 `session_evaluation_error`, not an accepted request. Only a
-`SessionConfigurationError` propagates.
+`SessionConfigurationError` propagates. `if verdict:`, without the `.ok`,
+raises `TypeError`.
 
 For a request that a page sends by itself pass `passive=True` to `evaluate()`:
 it is verified and [does not keep the session alive](timeouts.md). To tell a page

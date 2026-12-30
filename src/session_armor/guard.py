@@ -21,6 +21,7 @@ import secrets
 import time
 from collections.abc import Callable, Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field, replace
+from typing import NoReturn
 
 from . import _connections
 from . import authentication as _authentication
@@ -363,6 +364,9 @@ class SessionVerdict:
     binding_changed: bool = False
     #: The names of the factors that changed, when they could be told.
     changed_factors: tuple[str, ...] = ()
+
+    def __bool__(self) -> NoReturn:
+        raise TypeError("A SessionVerdict is no yes or no; test verdict.ok.")
 
     @property
     def ok(self) -> bool:

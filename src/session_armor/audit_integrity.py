@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import threading
+import warnings
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
@@ -328,6 +329,15 @@ class AuditLogReport:
     #: Lines with neither the marker of an audit event nor the seal fields of
     #: one. They were ignored.
     skipped: int
+
+    def __bool__(self) -> bool:
+        warnings.warn(
+            "An AuditLogReport used as a boolean is true even when events were altered or "
+            "are missing; test report.ok instead. SessionArmor 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return True
 
     @property
     def ok(self) -> bool:

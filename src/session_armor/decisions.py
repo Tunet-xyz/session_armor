@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -64,6 +65,15 @@ class GateDecision:
         ):
             raise ValueError("gate reason must be a bounded machine-readable identifier.")
         object.__setattr__(self, "context", _freeze_context(self.context))
+
+    def __bool__(self) -> bool:
+        warnings.warn(
+            "A GateDecision used as a boolean is true even when it rejects; test "
+            "decision.passed instead. SessionArmor 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return True
 
     @property
     def passed(self) -> bool:

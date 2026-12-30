@@ -195,6 +195,14 @@
           "warning": "recipe warn_before_a_timeout has the script for the pages. It keeps whoever works in a page signed in although that takes no request, asks whoever does nothing two minutes before the end, and goes to the login page when the session is over. WCAG 2.2 wants a warning with at least 20 seconds to go on (success criterion 2.2.1, level A)",
           "limits": "a stolen session that is used is active; the binding and the absolute timeout are for that. An application whose users act over an EventSource alone needs a POST for each action, or the script. With a session held in a cookie, a slow answer that sends the cookie again puts back an older time of the last activity",
           "guide": "docs/timeouts.md; recipe warn_before_a_timeout"
+        },
+        "yesOrNo": {
+          "what": "What can say no is an object, and an object is always true to Python. Test the property, never the object.",
+          "SessionAssurance": "request.session_assurance is there for every request the middleware saw, a visitor's too: test .trusted",
+          "GateDecision": "from StepUpRequirement.check() and the hooks of a gate: test .passed",
+          "SessionVerdict": "from SessionGuard.evaluate(), recheck() and evaluate_handshake(), and recheck() of the Flask adapter: test .ok",
+          "AuditLogReport": "from verify_audit_log(): test .ok, and that .verified is not 0",
+          "howItShows": "after 1.2: FutureWarning where one of them is used as a boolean, and TypeError for a SessionVerdict. Run the tests with -W error::FutureWarning."
         }
       }
     },

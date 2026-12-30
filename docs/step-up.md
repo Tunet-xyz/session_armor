@@ -296,7 +296,7 @@ next request; `record_authentication` raises `PermissionError` unless this
 request's session was verified for the same user. Without an adapter, call
 `SessionGuard.record_authentication(session, identity, client, methods)`, which
 verifies the session as `evaluate()` does before it records and raises
-`PermissionError` otherwise, and `StepUpRequirement(...).check(assurance)`.
+`PermissionError` otherwise, and `StepUpRequirement(...).check(assurance).passed`.
 
 With cookie-held sessions (Starlette's `SessionMiddleware`, Flask's default),
 recording a method writes a new cookie, but the browser's previous cookie, from

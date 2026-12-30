@@ -26,6 +26,12 @@ assert sudo.check(stale).reason == "recent_login_required"
 assert sudo.check(anonymous).reason == "trusted_session_required"
 ```
 
+Write `.passed`. `assert sudo.check(stale)` passes too, because any object is
+true to Python. A `GateDecision`, a `SessionAssurance` or an `AuditLogReport`
+that is used as a boolean causes a `FutureWarning` (*new after 1.2*). With
+`filterwarnings = ["error::FutureWarning"]` in the settings of pytest, a test
+fails for it.
+
 `trusted_assurance(subject, *, age=0, idle=0, binding_factors=("ip", "user_agent"), claims_bound=True, now=None)`
 returns the evidence the middleware would publish. `impersonator="staff-7"`
 makes it the evidence of an [impersonated session](impersonation.md), to test

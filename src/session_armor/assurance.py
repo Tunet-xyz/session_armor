@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -39,6 +40,9 @@ def _timestamp(value: float | None, *, field_name: str) -> float | None:
 @dataclass(frozen=True, slots=True)
 class SessionAssurance:
     """Immutable evidence produced after SessionArmor evaluates a request.
+
+    A request of nobody has evidence too, which says that nothing was
+    verified: test ``trusted``, not the object.
 
     The object contains signals, never raw fingerprint inputs, claim values,
     cookies, or tokens. :meth:`to_authorization_context` is the stable bridge
@@ -158,6 +162,16 @@ class SessionAssurance:
                     "trusted assurance requires established_at <= authentication time "
                     "<= verified_at."
                 )
+
+    def __bool__(self) -> bool:
+        warnings.warn(
+            "A SessionAssurance used as a boolean is true even when the session is not "
+            "trusted; test assurance.trusted, and `is None` where there may be none. "
+            "SessionArmor 2.0 will raise TypeError.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return True
 
     @property
     def trusted(self) -> bool:

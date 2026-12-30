@@ -588,10 +588,13 @@ engine = AuthorizationEngine([
 ```
 
 The assurance policy is deny-only: a trusted session never grants a permission
-by itself. When slow work sits between SessionArmor and the authorization
-decision, call `refresh_assurance(request)` just before deciding: it
-re-verifies the session and re-issues the evidence, and can withdraw trust but
-never grant it. See the [AccessGate integration guide](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md).
+by itself. In code of your own, test `request.session_assurance.trusted`: the
+record is there for every request the middleware saw, also for a visitor's, so
+`if request.session_assurance:` lets everybody in.
+
+When slow work sits between SessionArmor and the authorization decision, call
+`refresh_assurance(request)` just before deciding: it re-verifies the session
+and re-issues the evidence, and can withdraw trust but never grant it. See the [AccessGate integration guide](https://github.com/Tunet-xyz/session_armor/blob/main/docs/access-gate-integration.md).
 
 ## Customizing audit logging
 
