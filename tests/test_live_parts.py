@@ -289,6 +289,16 @@ def test_nothing_begins_before_the_first_part_is_asked_for() -> None:
     assert feed.asked == 0
 
 
+def test_the_application_is_closed_also_if_nobody_asked_for_a_part() -> None:
+    # The answer to a HEAD request, for one.
+    session, feed = Session(), Feed(b"1")
+
+    parts_until_over(feed, session.plan).close()  # type: ignore[attr-defined]
+
+    assert (feed.asked, feed.closed) == (0, 1)
+    assert session.looks == 0
+
+
 def test_parts_that_cannot_be_closed_are_fine() -> None:
     assert list(parts_until_over([b"1", b"2"], Session().plan)) == [b"1", b"2"]
 

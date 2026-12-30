@@ -219,10 +219,20 @@ def parts_until_over(parts: Iterable[Any], start: Callable[[], Plan[Found]]) -> 
     ``start`` is called when the first part is asked for.
 
     Nothing happens while nobody asks for one: a reader may go without a word.
+    ``parts`` are closed with what is returned, whether one was asked for or not.
     """
 
-    plan = start()
+    going = _until_over(parts, start)
+    # A generator that has not begun would be closed without a word.
+    next(going)
+    return going
+
+
+def _until_over(parts: Iterable[Any], start: Callable[[], Plan[Found]]) -> Iterator[Any]:
+    plan: Plan[Found] | None = None
     try:
+        yield None
+        plan = start()
         schedule = Schedule(plan)
         for part in parts:
             if not schedule.pause():
@@ -238,7 +248,8 @@ def parts_until_over(parts: Iterable[Any], start: Callable[[], Plan[Found]]) -> 
                     return
             yield part
     finally:
-        plan.opened.close()
+        if plan is not None:
+            plan.opened.close()
         close = getattr(parts, "close", None)
         if close is not None:
             close()

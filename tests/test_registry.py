@@ -1101,6 +1101,21 @@ def test_a_subject_never_keeps_more_records_than_the_ceiling(monkeypatch) -> Non
     ]
 
 
+def test_links_to_impersonated_sessions_keep_to_the_ceiling_too(monkeypatch) -> None:
+    # No limit counts them, whatever it is.
+    monkeypatch.setattr("session_armor.registry.MAX_SESSIONS_PER_SUBJECT", 3)
+    registry = InMemorySessionRegistry()
+    rules = ledger(registry, max_sessions=1)
+    for index in (0, 1, 2, 2, 3, 4):
+        rules.attach(record(f"s{index}", last_seen_at=NOW + index), NOW + index)
+
+    assert sorted(item.session_identifier for item in registry.records("alice")) == [
+        "s2",
+        "s3",
+        "s4",
+    ]
+
+
 def test_room_is_made_before_the_new_record_is_stored() -> None:
     registry = FailingRemoval()
     registry.add(record("s1"))

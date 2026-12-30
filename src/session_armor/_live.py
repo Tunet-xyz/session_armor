@@ -403,6 +403,8 @@ class _Live:
         #: Whether the session is over, and the connection with it.
         self.over = False
         self._closed = False
+        # Whether the application is done with it.
+        self._served = False
         self._watcher: _Watcher | None = None
         # A message that is on its way to an application that stopped waiting.
         self._arriving: list[asyncio.Future[Message]] = []
@@ -493,6 +495,9 @@ class _Live:
                 # The application waited for something else as well. The
                 # message is there when it asks again.
                 self._arriving.append(arriving)
+                if self._served:
+                    # It stopped waiting only when it had returned.
+                    arriving.cancel()
                 raise
             finally:
                 self._waiting.discard(waiter)
@@ -505,6 +510,7 @@ class _Live:
     async def _finish(self) -> None:
         """The application is done with the connection."""
 
+        self._served = True
         self._plan.opened.close()
         running: list[asyncio.Future[Any]] = list(self._arriving)
         for task in running:

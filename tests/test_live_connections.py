@@ -435,6 +435,28 @@ def test_what_arrives_with_the_end_is_not_delivered() -> None:
     run(scenario)
 
 
+def test_a_long_conversation_takes_no_more_room_than_a_short_one() -> None:
+    waiting: list[int] = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        websocket = WebSocket(scope, receive, send)
+        await websocket.accept()
+        for _ in range(3):
+            await websocket.send_text(await websocket.receive_text())
+            waiting.append(len(receive.__self__._waiting))
+        await websocket.close()
+
+    async def scenario() -> None:
+        connection = World(app).websocket()
+        for index in range(3):
+            await connection.until(index + 1)
+            connection.incoming.put_nowait({"type": "websocket.receive", "text": "hello"})
+        await connection.done()
+        assert waiting == [0, 0, 0]
+
+    run(scenario)
+
+
 @pytest.mark.parametrize("who", ["client", "application"])
 def test_a_connection_that_ends_by_itself_leaves_nothing(
     who: str, caplog: pytest.LogCaptureFixture
@@ -755,11 +777,67 @@ def test_a_check_that_takes_too_long_fails(
         # Two chances of 0.05 s each, for one and the same check.
         assert await connection.until(2) == OVER
         assert world.registry.asked == asked + 1
+        assert ["has waited" in each for each in errors(caplog)] == [True, True]
         answered.set()
         await connection.done()
         await asyncio.sleep(0.05)
         # What that check found in the end is no evidence any more.
         assert connection.evidence.reason == "session_evaluation_error"
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("kind", ["websocket", "http"])
+def test_a_check_that_still_runs_when_the_client_leaves_is_stopped(kind: str) -> None:
+    async def events() -> Any:
+        yield "data: 1\n\n"
+        await asyncio.sleep(LONG)
+
+    async def scenario() -> None:
+        looking, stopped = asyncio.Event(), []
+        opened = False
+
+        async def resolver(connection: Any) -> SessionIdentity:
+            if opened:
+                looking.set()
+                try:
+                    await asyncio.sleep(LONG)
+                finally:
+                    stopped.append(kind)
+            return ALICE
+
+        world = World(echo if kind == "websocket" else stream(events), identity_resolver=resolver)
+        connection = world.websocket() if kind == "websocket" else world.request()
+        await connection.until(1 if kind == "websocket" else 2)
+        opened = True
+        world.guard.recheck_connections("alice")
+        await looking.wait()
+
+        connection.incoming.put_nowait({"type": f"{kind}.disconnect", "code": 1001})
+        with contextlib.suppress(WebSocketDisconnect):
+            await connection.done()
+
+        assert stopped == [kind]
+
+    run(scenario)
+
+
+def test_a_fault_in_the_checking_itself_closes_the_connection(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(schedule: Any, found: Any) -> None:
+        raise LookupError("a fault")
+
+    async def scenario() -> None:
+        world = World(echo)
+        connection = world.websocket()
+        await connection.until(1)
+        monkeypatch.setattr(_connections.Schedule, "judge", broken)
+        world.guard.recheck_connections("alice")
+        assert await connection.until(2) == OVER
+        await connection.done()
+        assert [each["reason"] for each in closed(caplog)] == ["session_evaluation_error"]
+        assert errors(caplog) == ["SessionArmor could not go on checking an open connection"]
 
     run(scenario)
 
@@ -831,8 +909,15 @@ def test_checks_run_in_a_thread_when_asked_to() -> None:
 # -- event streams ------------------------------------------------------------
 
 
+START = {
+    "type": "http.response.start",
+    "status": 200,
+    "headers": [(b"content-type", b"text/event-stream")],
+}
+
+
 def stream(
-    parts: Any, media_type: str = "text/event-stream", **options: Any
+    parts: Any, media_type: str | None = "text/event-stream", **options: Any
 ) -> Callable[..., Awaitable[None]]:
     async def app(scope: Any, receive: Any, send: Any) -> None:
         response = StreamingResponse(parts(), media_type=media_type, **options)
@@ -980,6 +1065,37 @@ def test_a_part_that_is_being_sent_is_sent_before_the_end(
     run(scenario)
 
 
+def test_the_end_does_not_wait_until_the_application_is_done() -> None:
+    async def scenario() -> None:
+        slow, reached, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def app(scope: Any, receive: Any, send: Any) -> None:
+            await send({**START})
+            await send({"type": "http.response.body", "body": b"data: 1\n\n", "more_body": True})
+            await finish.wait()
+
+        async def sending(message: dict[str, Any]) -> None:
+            if message.get("body"):
+                reached.set()
+                await slow.wait()
+
+        world = World(app)
+        connection = world.request()
+        connection.on_send = sending
+        await reached.wait()
+        world.end()
+        while connection.evidence.trusted:
+            await asyncio.sleep(0.001)
+        slow.set()
+        assert await connection.until(3) == LAST
+        assert not connection.task.done()
+        finish.set()
+        await connection.done()
+        assert len(connection.sent) == 3
+
+    run(scenario)
+
+
 def test_the_end_is_told_also_when_the_part_was_given_up() -> None:
     async def events() -> Any:
         while True:
@@ -1012,12 +1128,16 @@ def test_the_end_is_told_also_when_the_part_was_given_up() -> None:
         ("application/x-ndjson", {"live_media_types": ("Application/X-NDJSON",)}, True),
         ("application/octet-stream", {}, False),
         ("text/html", {}, False),
+        (None, {}, False),
         ("text/event-stream", {"live_media_types": ()}, False),
         ("text/event-stream", {"recheck_interval": None}, False),
     ],
 )
 def test_other_responses_are_finished(
-    media_type: str, options: dict[str, Any], ends: bool, caplog: pytest.LogCaptureFixture
+    media_type: str | None,
+    options: dict[str, Any],
+    ends: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def scenario() -> None:
         go_on = asyncio.Event()
@@ -1083,6 +1203,75 @@ def test_a_request_is_read_whole_before_and_while_it_is_answered() -> None:
             assert bodies == (b"ab" if ended else b"abcend")
 
     run(scenario)
+
+
+def test_a_request_and_a_response_can_end_without_saying_so(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    go_on = asyncio.Event()
+
+    # ASGI: without "more_body" there is no more.
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        assert await receive() == {"type": "http.request"}
+        leaving = asyncio.ensure_future(receive())
+        await asyncio.sleep(0)
+        await send({**START})
+        if scope["path"] == "/brief":
+            await send({"type": "http.response.body", "body": b"data: 1\n\n"})
+            await go_on.wait()
+            leaving.cancel()
+        else:
+            assert await leaving == {"type": "http.disconnect"}
+
+    async def scenario() -> None:
+        world = World(app)
+        brief, endless = (world.request(path=path) for path in ("/brief", "/endless"))
+        for connection in (brief, endless):
+            connection.incoming.get_nowait()
+            connection.incoming.put_nowait({"type": "http.request"})
+        await brief.until(2)
+        await endless.until(1)
+
+        world.end()
+        await endless.done()
+        await asyncio.sleep(0.02)
+        go_on.set()
+        await brief.done()
+
+        assert endless.sent[1:] == [LAST]
+        assert [message.get("body") for message in brief.sent] == [None, b"data: 1\n\n"]
+        assert len(closed(caplog)) == 1
+
+    run(scenario)
+
+
+@pytest.mark.parametrize(
+    ("server", "application"),
+    [
+        ({"version": "3.0", "spec_version": "2.5"}, {"version": "3.0", "spec_version": "2.3"}),
+        ({"version": "3.0", "spec_version": "3.0"}, {"version": "3.0", "spec_version": "2.3"}),
+        ({"version": "3.0", "spec_version": "2.1"}, {"version": "3.0", "spec_version": "2.1"}),
+        ({"version": "3.0", "spec_version": "next"}, {"version": "3.0", "spec_version": "next"}),
+        ({"version": "3.0"}, {"version": "3.0"}),
+        (None, {}),
+    ],
+)
+def test_the_application_is_told_a_version_in_which_it_listens(
+    server: dict[str, str] | None, application: dict[str, str]
+) -> None:
+    told = []
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        told.append(scope["asgi"])
+        await send({**START})
+        await send({**LAST})
+
+    async def scenario() -> None:
+        connection = World(app).request(asgi=server)
+        await connection.done()
+
+    run(scenario)
+    assert told == [application]
 
 
 def test_a_response_that_ends_by_itself_is_not_looked_at_any_more(
@@ -1247,6 +1436,11 @@ def test_wrong_options_are_refused(options: dict[str, Any]) -> None:
     with pytest.raises(SessionConfigurationError) as refused:
         World(echo, **options)
     assert next(iter(options)) in str(refused.value)
+
+
+@pytest.mark.parametrize("interval", [1, 86_400])
+def test_any_interval_from_a_second_to_a_day_is_accepted(interval: int) -> None:
+    assert World(echo, recheck_interval=interval).app.recheck_interval == interval
 
 
 def test_it_needs_asyncio() -> None:
