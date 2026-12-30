@@ -340,6 +340,36 @@ def test_a_user_whose_session_has_timed_out_gets_none(audit, caplog, limits, rea
         assert (terminated["event"], terminated["reason"]) == ("session.terminated", reason)
 
 
+def test_an_old_copy_of_a_cookie_that_holds_the_session_opens_nothing(audit) -> None:
+    """The session goes on, but nobody could make a request with this copy."""
+
+    with (
+        recorded(),
+        override_settings(
+            SESSION_ENGINE=COOKIES,
+            SESSION_ARMOR_IDLE_TIMEOUT=2,
+            SESSION_ARMOR_REGISTRY_TOUCH_INTERVAL=1,
+        ),
+    ):
+        http = signed_in()
+        copy = browser()
+        copy.cookies["sessionid"] = http.cookies["sessionid"].value
+        for _ in range(3):
+            time.sleep(0.8)
+            assert http.get("/me/").json()["user"] == "alice"
+        audit()
+
+        assert opens(http)
+        assert audit() == []
+        assert not opens(copy)
+        (refused,) = audit()
+        assert (refused["event"], refused["reason"]) == (
+            "session.connection_refused",
+            "idle_timeout",
+        )
+        assert copy.get("/me/").url.startswith("/login")
+
+
 @pytest.mark.parametrize(
     ("client", "factors"),
     [

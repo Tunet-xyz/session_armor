@@ -186,6 +186,9 @@ class SessionSecurityWebSocketMiddleware:
             security._report_leak(request, request.session, leaked)
         request.user = AnonymousUser()
         asked = as_stored(request, just_loaded=given is None)
+        # If the browser holds the session, this is what it sent just now. An
+        # old copy opens nothing, as it gets no answer to a request.
+        asked.session.held_by_client = False
         if "user" in scope:
             asked.user = scope["user"]
         elif asked.session.keys():
