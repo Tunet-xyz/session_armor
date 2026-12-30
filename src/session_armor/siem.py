@@ -41,7 +41,7 @@ import math
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from . import __version__
 from .audit_integrity import SEAL_FIELDS, _is_sealed, _object_at
@@ -706,7 +706,7 @@ def _checked(event: object, service: object, time: object, level: object) -> flo
 
 def to_ocsf(
     event: Mapping[str, object], *, service: str, time: float, level: int = logging.INFO
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """One audit event as an OCSF event.
 
     For a pipeline that reads stored lines; an application uses
@@ -723,7 +723,7 @@ def to_ocsf(
 
 def to_ecs(
     event: Mapping[str, object], *, service: str, time: float, level: int = logging.INFO
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """One audit event as an ECS event. The arguments are those of :func:`to_ocsf`."""
 
     moment = _checked(event, service, time, level)

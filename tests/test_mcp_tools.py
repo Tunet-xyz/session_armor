@@ -21,6 +21,7 @@ import session_armor
 from session_armor.adapters.django import checks as armor_checks
 from session_armor.mcp import server as mcp_server
 from session_armor.mcp.server import call_tool, load_contract, read_resource
+from tests.test_docs_code import Example, misfits
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "".join(
@@ -475,6 +476,13 @@ def test_every_recipe_runs_against_this_package(name: str) -> None:
 
     # Definitions and settings only: running a recipe handles no request.
     exec(compile(recipe["code"], f"recipe:{name}", "exec"), {"__name__": "__main__"})  # noqa: S102
+
+
+def test_the_recipes_fit_the_types_of_the_package(tmp_path: Path) -> None:
+    pytest.importorskip("mypy")
+    recipes = [Example(name, 1, each["code"]) for name, each in REFERENCE["recipes"].items()]
+
+    assert misfits(recipes, tmp_path / "recipes", whole=True) == []
 
 
 def test_the_public_api_list_names_real_exports() -> None:

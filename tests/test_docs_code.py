@@ -113,8 +113,12 @@ def used(source: str) -> set[str]:
     return names - defined(source) - set(dir(builtins))
 
 
-def misfits(found: Iterable[Example], folder: Path) -> list[str]:
-    """What mypy has to say about the examples."""
+def misfits(found: Iterable[Example], folder: Path, *, whole: bool = False) -> list[str]:
+    """What mypy has to say about the examples.
+
+    About a name that is defined nowhere only when each is a whole file, and
+    not for a part of what the reader has.
+    """
 
     folder.mkdir()
     modules: dict[str, Example] = {}
@@ -129,7 +133,8 @@ def misfits(found: Iterable[Example], folder: Path) -> list[str]:
         (folder / f"{module}.py").write_text(text, encoding="utf-8")
         modules[module] = example
         earlier |= {(document, name): module for name in defined(example.source)}
-    (folder / "mypy.ini").write_text(MYPY, encoding="utf-8")
+    settings = MYPY.replace("name-defined, ", "") if whole else MYPY
+    (folder / "mypy.ini").write_text(settings, encoding="utf-8")
     command = [sys.executable, "-m", "mypy", "--config-file", "mypy.ini", "--no-error-summary"]
     done = subprocess.run(
         [*command, "--cache-dir", os.devnull, "--no-pretty", "."],
