@@ -242,6 +242,13 @@ and the evidence in `self.scope["state"]["session_assurance"]`. User and session
 they were at the handshake. Do not save that session: it would undo what requests have
 stored in it since.
 
+`manage.py check --deploy` names the consumers that get a session nobody has looked at
+(`session_armor.W031`). For that it imports your `ASGI_APPLICATION`, as the server does, and
+follows it to the consumers behind Channels' own session middleware. It names consumers of
+HTTP requests (`AsyncHttpConsumer`) too: `MIDDLEWARE` does not run for those either, and the
+middleware above is for WebSockets alone. Answer such requests with a view instead. The
+[event streams](#django) that views return end with their session.
+
 ## Whose pages may open a WebSocket
 
 A browser lets a page of any site open a WebSocket to yours. It sends the cookies along that

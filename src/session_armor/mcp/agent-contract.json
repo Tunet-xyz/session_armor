@@ -61,7 +61,7 @@
           "cannotUse": ["private source code", "production sessions", "raw personal data", "unapproved security policy changes"]
         },
         "djangoApp": "session_armor.adapters.django (optional; registers the system checks and has the command hash_session_keys)",
-        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.E007", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019", "session_armor.W020", "session_armor.W021", "session_armor.W022", "session_armor.W023", "session_armor.W024", "session_armor.W025", "session_armor.W026", "session_armor.W027", "session_armor.W028", "session_armor.W029", "session_armor.W030"],
+        "systemChecks": ["session_armor.E001", "session_armor.E002", "session_armor.E003", "session_armor.E004", "session_armor.E005", "session_armor.E006", "session_armor.E007", "session_armor.W001", "session_armor.W010", "session_armor.W011", "session_armor.W012", "session_armor.W013", "session_armor.W014", "session_armor.W015", "session_armor.W016", "session_armor.W017", "session_armor.W018", "session_armor.W019", "session_armor.W020", "session_armor.W021", "session_armor.W022", "session_armor.W023", "session_armor.W024", "session_armor.W025", "session_armor.W026", "session_armor.W027", "session_armor.W028", "session_armor.W029", "session_armor.W030", "session_armor.W031"],
         "terminationReasons": ["idle_timeout", "absolute_timeout", "fingerprint_mismatch", "impersonation_expired", "claim_drift", "state_integrity_failure", "session_evaluation_error", "session_not_established", "session_revoked", "session_ended", "partial_security_state", "unsupported_security_state", "invalid_security_state", "future_security_state", "subject_changed"],
         "functions": ["verify_audit_log", "verify_audit_entry", "parse_audit_line"],
         "viewDecorators": ["session_armor.adapters.django.require_trusted_session"],
@@ -962,6 +962,11 @@
             "meaning": "SESSION_SAVE_EVERY_REQUEST is True and SESSION_ARMOR_PASSIVE_PATHS (or an is_passive() of the project's own) names requests that are no activity: Django stores the session with every answer as its request found it, so the answer to a slow one, as with long polling, undoes the activity of the user meanwhile, who is then signed out while they work.",
             "fix": "Set SESSION_SAVE_EVERY_REQUEST = False. Users who are signed in do not need it: SessionArmor stores the session at each request that is activity, and Django renews the cookie with that. Tell the user that sessions of visitors then expire SESSION_COOKIE_AGE after they were last changed, not after the last request."
           },
+          "session_armor.W031": {
+            "level": "warning (deploy)",
+            "meaning": "The ASGI_APPLICATION of a Django site with Channels gives consumers a session that nobody has looked at (behind AuthMiddlewareStack or SessionMiddlewareStack, and not behind SessionSecurityWebSocketMiddleware). Nothing in MIDDLEWARE runs for a consumer, so a session that has timed out, was ended, or is used by another client than its own is good enough there. Found by following the application object: review_settings does not look at it, only manage.py check --deploy in the project does.",
+            "fix": "Put SessionSecurityWebSocketMiddleware around the router of the WebSockets in asgi.py, in place of AuthMiddlewareStack and AllowedHostsOriginValidator (recipe end_open_connections_in_django). There is no such middleware for consumers of HTTP requests (AsyncHttpConsumer): answer those with a view."
+          },
           "session_armor.W026": {
             "level": "warning (deploy)",
             "meaning": "The database registry's MySQL or MariaDB uses REPEATABLE READ (isolation_level \"repeatable read\", or None with the server's default): inside a transaction, ending all of a user's sessions can miss one that began or was replaced since the transaction started.",
@@ -1043,7 +1048,7 @@
     {
       "name": "review_settings",
       "title": "Review Session Settings",
-      "description": "Return each finding, with its ID and fix, of SessionArmor's own Django system checks (the deployment ones included) run over settings you pass. Accepts SESSION_ARMOR_* settings, MIDDLEWARE, SESSION_ENGINE, the SESSION_COOKIE_* settings, SESSION_EXPIRE_AT_BROWSER_CLOSE, SESSION_SAVE_EVERY_REQUEST, SECRET_KEY, SECRET_KEY_FALLBACKS, SECURE_PROXY_SSL_HEADER and USE_X_FORWARDED_HOST. Replace every key with a placeholder of the same length; keys are never returned. Needs Django installed.",
+      "description": "Return each finding, with its ID and fix, of SessionArmor's own Django system checks (the deployment ones included) run over settings you pass. Accepts SESSION_ARMOR_* settings, MIDDLEWARE, SESSION_ENGINE, the SESSION_COOKIE_* settings, SESSION_EXPIRE_AT_BROWSER_CLOSE, SESSION_SAVE_EVERY_REQUEST, SECRET_KEY, SECRET_KEY_FALLBACKS, SECURE_PROXY_SSL_HEADER and USE_X_FORWARDED_HOST. Replace every key with a placeholder of the same length; keys are never returned. Needs Django installed. It imports nothing of the project: only manage.py check --deploy there finds consumers of Channels without a verified session (session_armor.W031).",
       "executionMode": "local-read",
       "inputSchema": {
         "type": "object",

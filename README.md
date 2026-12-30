@@ -296,6 +296,7 @@ arrives.
 | `session_armor.W028` | `SESSION_ARMOR_ACCEPT_PLAIN_SESSION_KEYS` is `True`: the change to an engine that stores no keys is not finished |
 | `session_armor.W029` | The engine stores no keys, but `allauth.usersessions` does |
 | `session_armor.W030` | `SESSION_SAVE_EVERY_REQUEST` is `True` with `SESSION_ARMOR_PASSIVE_PATHS`: long polling undoes what the user did meanwhile ([Timeouts and activity](https://github.com/Tunet-xyz/session_armor/blob/main/docs/timeouts.md)) |
+| `session_armor.W031` | Channels gives consumers a session that nobody has looked at, because their router is not behind `SessionSecurityWebSocketMiddleware` ([WebSockets in Django](https://github.com/Tunet-xyz/session_armor/blob/main/docs/connections.md#websockets-in-django)) |
 | `session_armor.E006` | `SESSION_ARMOR_REGISTRY` is the database registry, but its app is not in `INSTALLED_APPS` |
 | `session_armor.E007` | `SESSION_ARMOR_NIST_AAL` is not `1`, `2`, `3` or `None` |
 | `session_armor.W021`, `session_armor.W022`, `session_armor.W023`, `session_armor.W024` | Only with `SESSION_ARMOR_NIST_AAL` set: a timeout over the level's limit, a session cookie without the `__Host-` prefix, a cookie that outlives the session, session data held in the cookie ([NIST SP 800-63B-4](https://github.com/Tunet-xyz/session_armor/blob/main/docs/nist-800-63b.md)) |

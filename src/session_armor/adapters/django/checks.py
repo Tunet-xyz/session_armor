@@ -12,9 +12,14 @@ Importing this module registers the checks. The optional app
 
 from __future__ import annotations
 
+import contextlib
+import logging
+import sys
 import weakref
 from collections.abc import Callable
 from importlib import import_module
+from importlib.util import find_spec
+from typing import Any
 
 from django.apps import apps
 from django.conf import settings
@@ -51,6 +56,8 @@ from .utils import (
     _proxy_networks,
     _proxy_secret,
 )
+
+logger = logging.getLogger("session_armor.session")
 
 _SESSION_MIDDLEWARE = "django.contrib.sessions.middleware.SessionMiddleware"
 _AUTH_MIDDLEWARE = "django.contrib.auth.middleware.AuthenticationMiddleware"
@@ -775,3 +782,86 @@ def check_deployment(app_configs: object = None, **kwargs: object) -> list[Check
     messages.extend(_session_key_warnings())
     messages.extend(nist)
     return messages
+
+
+def _inside(application: Any, routing: Any) -> list[object]:
+    """What an ASGI application may hand a connection to."""
+
+    if isinstance(application, routing.ProtocolTypeRouter):
+        return list(application.application_mapping.values())
+    if isinstance(application, routing.URLRouter):
+        return [route.callback for route in application.routes]
+    # What is around another one has it in an attribute, or in the closure of a function.
+    kept = list(getattr(application, "__dict__", {}).values())
+    for cell in getattr(application, "__closure__", None) or ():
+        with contextlib.suppress(ValueError):
+            kept.append(cell.cell_contents)
+    return kept
+
+
+def _unverified_consumers(application: object, routing: Any, sessions: Any) -> list[str]:
+    """The consumers that Channels gives a session which SessionArmor has not looked at.
+
+    A consumer behind something that cannot be followed is not among them, nor
+    is one that gets no session.
+    """
+
+    from .websockets import SessionSecurityWebSocketMiddleware
+
+    found: set[str] = set()
+    seen: set[tuple[int, bool]] = set()
+    waiting: list[tuple[object, bool]] = [(application, False)]
+    while waiting:
+        each, has_session = waiting.pop()
+        if (
+            not callable(each)
+            or isinstance(each, (type, SessionSecurityWebSocketMiddleware))
+            or (id(each), has_session) in seen
+        ):
+            continue
+        seen.add((id(each), has_session))
+        consumer = getattr(each, "consumer_class", None)
+        if consumer is None:
+            has_session = has_session or isinstance(each, sessions.SessionMiddleware)
+            waiting.extend((inner, has_session) for inner in _inside(each, routing))
+        elif has_session:
+            found.add(f"{consumer.__module__}.{consumer.__qualname__}")
+    return sorted(found)
+
+
+@register(Tags.security, deploy=True)
+def check_consumers(app_configs: object = None, **kwargs: object) -> list[CheckMessage]:
+    """Report the consumers of Channels that get a session nobody has looked at.
+
+    ``manage.py check --deploy`` imports ``ASGI_APPLICATION`` for it, as the
+    server does.
+    """
+
+    del app_configs, kwargs
+    path = getattr(settings, "ASGI_APPLICATION", None)
+    if not path or find_spec("channels") is None or _installed_middleware(_middleware()) is None:
+        return []
+    try:
+        application = import_string(path)
+        routing, sessions = (sys.modules.get(f"channels.{it}") for it in ("routing", "sessions"))
+        if routing is None or sessions is None:
+            return []
+        found = _unverified_consumers(application, routing, sessions)
+    except Exception:
+        logger.warning("SessionArmor could not look at ASGI_APPLICATION", exc_info=True)
+        return []
+    if not found:
+        return []
+    names = ", ".join(found[:3]) + (f" and {len(found) - 3} more" if len(found) > 3 else "")
+    return [
+        Warning(
+            f"Nobody has looked at the session that Channels gives to {names}. Nothing in "
+            "MIDDLEWARE runs for a consumer, so a session that has timed out, was ended, or is "
+            "used by another client than its own is good enough there.",
+            hint="In asgi.py, put "
+            "session_armor.adapters.django.websockets.SessionSecurityWebSocketMiddleware "
+            "around the router of the WebSockets, in place of AuthMiddlewareStack. There is no "
+            "such middleware for consumers of HTTP requests: answer those with a view.",
+            id="session_armor.W031",
+        )
+    ]

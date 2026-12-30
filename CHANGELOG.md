@@ -143,6 +143,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With `SESSION_ARMOR_RECHECK_INTERVAL` the WebSocket is closed when its session
   is over, and the consumer's `disconnect()` is called. A handshake that is
   refused to a user who is signed in is audited as `session.connection_refused`.
+  `manage.py check --deploy` names the consumers that Channels gives a session
+  without it (`session_armor.W031`), and imports `ASGI_APPLICATION` for that.
 - A page of another site gets no WebSocket. Browsers let it open one with the
   cookies of whoever looks at it, unless `SameSite` holds them back, and read
   what comes; CORS does not apply. `SessionArmorMiddleware` (FastAPI, Starlette)

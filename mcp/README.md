@@ -43,7 +43,7 @@ Two tools compute their results with the installed package:
 
 | Tool | Result |
 | --- | --- |
-| `review_settings` | Runs SessionArmor's Django system checks, the deployment ones included, over the settings you pass, and returns each finding with its ID, message, and hint. Needs Django installed. |
+| `review_settings` | Runs SessionArmor's Django system checks, the deployment ones included, over the settings you pass, and returns each finding with its ID, message, and hint. Needs Django installed. Only `manage.py check --deploy` in your project looks at your ASGI application (`session_armor.W031`). |
 | `get_reference` | Returns a reference topic or one entry: `recipes`, `settings`, `termination-reasons`, `system-checks`, `quantum-readiness`. |
 
 The other tools return the contract's guidance for their task, with the

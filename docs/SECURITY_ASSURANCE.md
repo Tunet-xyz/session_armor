@@ -12,6 +12,7 @@ certification, and it does not establish that every deployment is secure.
 | State is verified before its timestamps are acted on | `adapters/django/session.py` | `tests/test_session.py` (`TestIntegrityBeforeTimeouts`) |
 | With `SESSION_ARMOR_REQUIRE_ESTABLISH`, only `establish()` binds a session | `adapters/django/session.py` | `tests/test_session.py` (`TestRequireEstablish`, `TestEstablishOnLogin`) |
 | Invalid settings and middleware orders that bypass protection are reported before a request | `adapters/django/checks.py` | `tests/test_checks.py` |
+| Consumers of Channels that get a session nobody has verified are named by `check --deploy`, whatever is around them, unless it hides what it is around | `adapters/django/checks.py` | `tests/test_channels_check.py` |
 | A user's sessions can be revoked from the server on any backend | `adapters/django/session.py` | `tests/test_session.py` (`TestRevocation`) |
 | No authenticated request skips the middleware by its user type or a dot-segment path | `adapters/django/utils.py` | `tests/test_utils.py`, `tests/test_session.py`, `tests/test_audit.py` |
 | Malformed state and extension failures fail closed | session and gate middleware | `tests/test_fail_closed_paths.py` |
