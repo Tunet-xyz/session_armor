@@ -35,6 +35,7 @@ from .._activity import (
     TimeLeft,
     check_passive_paths,
     check_status_path,
+    got_events,
     is_passive,
     opens_events,
     page_status,
@@ -169,7 +170,9 @@ class SessionArmorMiddleware:
     is verified like any other, but is no activity of the user: the session
     times out although the page goes on asking. A WebSocket handshake is none
     either, nor, with ``recheck_interval``, the request of an ``EventSource``:
-    a page repeats both by itself whenever a connection is cut.
+    a page repeats both by itself whenever a connection is cut. Anybody can
+    send a request that looks like the latter, so one that gets a page or data
+    instead of an event stream does count.
 
     ``status_path`` is where a page can ask how long its session still lasts.
     The middleware answers there itself, in seconds: ``{"signed_in": true,
@@ -323,6 +326,7 @@ class SessionArmorMiddleware:
         websocket = scope["type"] == "websocket"
         # To ask at the status path is no activity, and to POST there is one.
         passive = scope["method"] != "POST" if asks else self._is_passive(connection)
+        events = not asks and not passive and self._opens_events(connection)
         client = self.context(connection)
 
         def evaluate() -> SessionVerdict:
@@ -332,7 +336,7 @@ class SessionArmorMiddleware:
                 client,
                 now=time.time(),
                 require_established=websocket,
-                passive=passive,
+                passive=passive or events,
             )
 
         verdict = await run_in_threadpool(evaluate) if self.evaluate_in_thread else evaluate()
@@ -357,6 +361,11 @@ class SessionArmorMiddleware:
             left = self.guard.time_left(verdict.assurance, now=verdict.assurance.verified_at)
             await _status(left)(scope, receive, send)
             return
+        if events:
+            send = self._unless_events(
+                send,
+                lambda: self.guard._was_used(scope["session"], identity, client, time.time()),
+            )
 
         async def application(receive: Receive, send: Send) -> None:
             await self.app(scope, receive, self._with_headers(scope, send))
@@ -371,12 +380,26 @@ class SessionArmorMiddleware:
         """Whether a page sends this by itself, so that it is no activity of its user."""
 
         scope = connection.scope
-        if scope["type"] == "websocket":
-            return True
-        return is_passive(scope.get("path", ""), self.passive_paths) or (
-            self.recheck_interval is not None
-            and opens_events(scope["method"], connection.headers.get("accept", ""))
+        return scope["type"] == "websocket" or is_passive(scope.get("path", ""), self.passive_paths)
+
+    def _opens_events(self, connection: HTTPConnection) -> bool:
+        """Whether an ``EventSource`` sends this, as far as the request says."""
+
+        return self.recheck_interval is not None and opens_events(
+            connection.scope["method"], connection.headers.get("accept", "")
         )
+
+    def _unless_events(self, send: Send, count: Callable[[], None]) -> Send:
+        """Have such a request count as activity if it is given something else."""
+
+        async def send_and_count(message: Message) -> None:
+            if message["type"] == "http.response.start" and not got_events(
+                message["status"], _content_type(message)
+            ):
+                await run_in_threadpool(count) if self.evaluate_in_thread else count()
+            await send(message)
+
+        return send_and_count
 
     def _live(
         self,
@@ -422,10 +445,7 @@ class SessionArmorMiddleware:
     def _has_no_end(self, message: Message) -> bool:
         """Whether a response that starts like this goes on until somebody ends it."""
 
-        for name, value in message.get("headers") or ():
-            if name.lower() == b"content-type":
-                return media_type(value.decode("latin-1")) in self.live_media_types
-        return False
+        return media_type(_content_type(message)) in self.live_media_types
 
     def _with_headers(self, scope: Scope, send: Send) -> Send:
         clear = self._clear_site_data
@@ -486,6 +506,15 @@ class SessionArmorMiddleware:
         if self._clear_site_data is not None:
             response.headers.setdefault("Clear-Site-Data", self._clear_site_data)
         return response
+
+
+def _content_type(start: Message) -> str:
+    """What the first message of a response says of its content."""
+
+    for name, value in start.get("headers") or ():
+        if name.lower() == b"content-type":
+            return str(value.decode("latin-1"))
+    return ""
 
 
 def _status(left: TimeLeft | None) -> JSONResponse:

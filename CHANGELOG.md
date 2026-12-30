@@ -110,7 +110,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Django `SessionSecurityMiddleware.is_passive(request)` can be overridden, and
   with the engine it is `SessionGuard.evaluate(..., passive=True)`. With
   `recheck_interval` the requests of an `EventSource` are no activity either: a
-  browser repeats them by itself. `check --deploy` warns
+  browser repeats them by itself. A request that only looks like one, and gets
+  something other than an event stream, is. `check --deploy` warns
   (`session_armor.W030`) when `SESSION_SAVE_EVERY_REQUEST` is `True` with them:
   the answer to a slow one then undoes what the user did meanwhile. See
   `docs/timeouts.md`.

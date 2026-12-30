@@ -70,9 +70,21 @@ def is_passive(path: str, paths: tuple[str, ...]) -> bool:
 
 def opens_events(method: str, accept: str) -> bool:
     """Whether a request is one that an ``EventSource`` makes, which connects
-    by itself whenever it is cut off."""
+    by itself whenever it is cut off. The answer has the last word on it: see
+    :func:`got_events`."""
 
     return method == "GET" and media_type(accept) == _EVENTS
+
+
+def got_events(status: int, content_type: str) -> bool:
+    """Whether the answer to such a request is one for an ``EventSource``:
+    events, or none.
+
+    Anybody can say that they want events. Whoever is given something else was
+    not a page that reconnects, and that they used the session has to show.
+    """
+
+    return not 200 <= status < 300 or status == 204 or media_type(content_type) == _EVENTS
 
 
 def deadlines(

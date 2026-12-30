@@ -23,6 +23,7 @@ from session_armor import (
 from session_armor._activity import (
     check_passive_paths,
     check_status_path,
+    got_events,
     is_passive,
     opens_events,
     page_status,
@@ -363,6 +364,33 @@ def test_what_a_page_is_told(left: TimeLeft | None, told: dict[str, object]) -> 
 )
 def test_the_requests_of_an_event_source(method: str, accept: str, expected: bool) -> None:
     assert opens_events(method, accept) is expected
+
+
+@pytest.mark.parametrize(
+    ("status", "content_type", "expected"),
+    [
+        (200, "text/event-stream", True),
+        (200, " Text/Event-Stream; charset=utf-8", True),
+        # There is nothing, and the browser does not ask again.
+        (204, "", True),
+        (204, "text/html", True),
+        # Not now, not here, or not for this user.
+        (199, "text/html", True),
+        (300, "text/html", True),
+        (303, "text/html", True),
+        (401, "application/json", True),
+        (503, "text/html", True),
+        # Whoever is given this was not a page that waits for events.
+        (200, "text/html; charset=utf-8", False),
+        (200, "application/json", False),
+        (200, "text/event-stream-of-another-kind", False),
+        (200, "", False),
+        (201, "text/html", False),
+        (299, "text/html", False),
+    ],
+)
+def test_what_an_event_source_is_given(status: int, content_type: str, expected: bool) -> None:
+    assert got_events(status, content_type) is expected
 
 
 def test_passive_paths_are_matched_like_exempt_ones() -> None:

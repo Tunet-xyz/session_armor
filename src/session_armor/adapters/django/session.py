@@ -33,6 +33,7 @@ from ..._activity import (
     check_passive_paths,
     check_status_path,
     deadlines,
+    got_events,
     is_passive,
     left_until,
     opens_events,
@@ -498,6 +499,12 @@ def _status_path() -> str | None:
     return check_status_path(getattr(settings, name, None), name)
 
 
+def _opens_events(request) -> bool:
+    """Whether an ``EventSource`` sends this, as far as the request says."""
+
+    return opens_events(request.method, request.META.get("HTTP_ACCEPT", ""))
+
+
 def _status(left: TimeLeft | None) -> HttpResponseBase:
     """What a page is told that asks how long its session still lasts."""
 
@@ -612,10 +619,8 @@ class SessionSecurityMiddleware:
                     passive=passive,
                 )
             if violation is None:
-                previous = float(request.session["_sa_seen_at"])
-                if not passive and now - previous >= resolution:
-                    request.session["_sa_seen_at"] = now
-                    request.session["_sa_state_mac"] = self._state_mac(request)
+                if not passive:
+                    self._mark_used(request, now, resolution)
                 evidence = self._assurance(request, now, notes)
                 request.session_assurance = evidence
                 enforce_no_store = _boolean("SESSION_ARMOR_NO_STORE", True)
@@ -668,13 +673,19 @@ class SessionSecurityMiddleware:
         if not is_authenticated(request):
             # The request arrived signed in and leaves signed out.
             self._clear_site_data(response)
-        elif (
-            interval is not None
-            and goes_on(response)
-            # Not the answer of a sign-in, which is no more verified than that
-            # of one that came without a session.
-            and request.session.get("_sa_nonce") == nonce
+            return response
+        if interval is None or request.session.get("_sa_nonce") != nonce:
+            # The answer of a sign-in is no more verified than that of one
+            # that came without a session.
+            return response
+        if (
+            passive
+            and _opens_events(request)
+            and not is_passive(request.path_info, _passive_paths())
+            and not got_events(response.status_code, response.get("Content-Type", ""))
         ):
+            self._was_used(request, limits, resolution)
+        if goes_on(response):
             end_with_session(
                 response,
                 LiveConnection(
@@ -689,6 +700,36 @@ class SessionSecurityMiddleware:
                 ),
             )
         return response
+
+    def _mark_used(self, request, now: float, resolution: int) -> None:
+        """Note the time of the last activity in a session that was just verified."""
+
+        if now - float(request.session["_sa_seen_at"]) >= resolution:
+            request.session["_sa_seen_at"] = now
+            request.session["_sa_state_mac"] = self._state_mac(request)
+
+    def _was_used(self, request, limits: _Limits, resolution: int) -> None:
+        """A request that said it came from an ``EventSource`` was given
+        something else: it counts as activity after all.
+
+        It has been served, so nothing else comes of it. If the session is
+        over by now, the next request is told.
+        """
+
+        now = time.time()
+        try:
+            violation = self._validate_state(
+                request,
+                now=now,
+                absolute_timeout=limits.absolute_timeout,
+                idle_timeout=limits.idle_timeout,
+                clock_skew=limits.clock_skew,
+                notes={},
+            )
+            if violation is None:
+                self._mark_used(request, now, resolution)
+        except Exception:
+            logger.warning("SessionArmor could not mark a session as used", exc_info=True)
 
     # -- the sessions of a request ------------------------------------------
 
@@ -1143,13 +1184,14 @@ class SessionSecurityMiddleware:
         not marked as used, so that it times out although the page goes on
         asking. These are the paths of ``SESSION_ARMOR_PASSIVE_PATHS`` and those
         below them, and with ``SESSION_ARMOR_RECHECK_INTERVAL`` the requests of
-        an ``EventSource``, which come again whenever a stream is cut. Override
-        it to tell others, and return a bool.
+        an ``EventSource``, which come again whenever a stream is cut. Anybody
+        can send one that looks like the latter, so if it gets a page or data
+        instead of an event stream, it counts after all. Override this to tell
+        others, and return a bool.
         """
 
         return is_passive(request.path_info, _passive_paths()) or (
-            recheck_interval() is not None
-            and opens_events(request.method, request.META.get("HTTP_ACCEPT", ""))
+            recheck_interval() is not None and _opens_events(request)
         )
 
     def get_login_url(self, request) -> str:

@@ -4,15 +4,17 @@ that its session has left."""
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
 from django.conf import settings
+from django.contrib.auth import logout
 from django.contrib.sessions.models import Session
 from django.db import connection
-from django.http import HttpResponse
+from django.http import HttpResponse, HttpResponseRedirect, JsonResponse, StreamingHttpResponse
 from django.test import Client, RequestFactory, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import path
@@ -198,9 +200,112 @@ def test_an_event_source_is_no_activity_with_an_interval(
 
     with override_settings(SESSION_ARMOR_RECHECK_INTERVAL=interval):
         headers = {} if accept is None else {"HTTP_ACCEPT": accept}
-        assert reason(http.generic(method, "/me/", **headers)) == "validated"
+        assert http.generic(method, "/whole/", **headers).status_code == 200
 
     assert left(http) == (IDLE if active else IDLE - 600)
+
+
+def streamed(content_type: str) -> StreamingHttpResponse:
+    return StreamingHttpResponse(iter([b"data: 1\n\n"]), content_type=content_type)
+
+
+@pytest.mark.parametrize("engine", [DATABASE, COOKIES])
+@pytest.mark.parametrize(
+    ("answer", "active"),
+    [
+        (lambda: streamed("text/event-stream"), False),
+        (lambda: HttpResponse(status=204), False),
+        (lambda: HttpResponseRedirect("/elsewhere/"), False),
+        (lambda: HttpResponse("Not yours.", status=403), False),
+        (lambda: HttpResponse("Later.", status=503), False),
+        # Otherwise anybody could use a session without a trace, by saying that
+        # they want events.
+        (lambda: JsonResponse({"balance": 100}), True),
+        (lambda: HttpResponse(status=201), True),
+        (lambda: streamed("text/csv"), True),
+        (lambda: streamed("multipart/x-mixed-replace; boundary=frame"), True),
+    ],
+)
+def test_whoever_asks_for_events_and_is_given_something_else_is_active(
+    clock: Clock, engine: str, answer: Any, active: bool
+) -> None:
+    registry = InMemorySessionRegistry()
+    given = path("given/", lambda request: answer())
+    with override_settings(
+        SESSION_ENGINE=engine,
+        SESSION_ARMOR_REGISTRY=registry,
+        SESSION_ARMOR_RECHECK_INTERVAL=20,
+    ):
+        http = signed_in()
+        clock.now += 600
+        with override_settings(ROOT_URLCONF=(given,)):
+            response = http.get("/given/", HTTP_ACCEPT="text/event-stream")
+            response.close()
+
+        assert left(http) == (IDLE if active else IDLE - 600)
+    [record] = registry.records(str(live_site.user().pk))
+    assert record.last_seen_at == (clock.now if active else BEGAN)
+
+
+@override_settings(SESSION_ARMOR_RECHECK_INTERVAL=20, SESSION_ARMOR_PASSIVE_PATHS=["/given/"])
+def test_a_passive_path_is_passive_whatever_it_answers(clock: Clock) -> None:
+    http = signed_in()
+    clock.now += 600
+
+    with override_settings(ROOT_URLCONF=(path("given/", lambda request: JsonResponse({})),)):
+        assert http.get("/given/", HTTP_ACCEPT="text/event-stream").status_code == 200
+
+    assert left(http) == IDLE - 600
+
+
+@pytest.mark.parametrize("does", ["signs out", "ends it", "is slow"])
+def test_what_such_a_request_did_to_its_session_stands(
+    clock: Clock, caplog: pytest.LogCaptureFixture, does: str
+) -> None:
+    def view(request) -> HttpResponse:
+        if does == "signs out":
+            logout(request)
+        elif does == "ends it":
+            sessions.end_all_sessions(request.user)
+        else:
+            # The session times out while the view is at work.
+            clock.now += IDLE
+        return HttpResponse("done")
+
+    registry = InMemorySessionRegistry()
+    with override_settings(SESSION_ARMOR_REGISTRY=registry, SESSION_ARMOR_RECHECK_INTERVAL=20):
+        http = signed_in()
+        clock.now += 600
+        with override_settings(ROOT_URLCONF=(path("given/", view),)):
+            assert http.get("/given/", HTTP_ACCEPT="text/event-stream").content == b"done"
+
+        records = registry.records(str(live_site.user().pk))
+        assert [record.last_seen_at for record in records] == ([BEGAN] if does == "is slow" else [])
+        with override_settings(**ASKING):
+            assert http.get("/session/").json() == {"signed_in": False}
+    assert [record for record in caplog.records if record.name != "security.audit"] == []
+
+
+def test_a_registry_that_fails_costs_nobody_the_answer(
+    clock: Clock, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: object) -> None:
+        raise ConnectionError("the registry is down")
+
+    def view(request) -> HttpResponse:
+        monkeypatch.setattr(registry, "touch", broken)
+        return HttpResponse("served")
+
+    registry = InMemorySessionRegistry()
+    with override_settings(SESSION_ARMOR_REGISTRY=registry, SESSION_ARMOR_RECHECK_INTERVAL=20):
+        http = signed_in()
+        clock.now += 600
+        with override_settings(ROOT_URLCONF=(path("given/", view),)):
+            assert http.get("/given/", HTTP_ACCEPT="text/event-stream").content == b"served"
+
+    [warning] = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert warning.getMessage() == "SessionArmor could not mark a session as used"
+    assert warning.exc_info is not None
 
 
 class ByHeader(SessionSecurityMiddleware):

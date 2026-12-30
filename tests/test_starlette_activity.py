@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -18,7 +19,12 @@ import starlette  # noqa: E402
 from starlette.applications import Starlette  # noqa: E402
 from starlette.middleware.sessions import SessionMiddleware  # noqa: E402
 from starlette.requests import Request  # noqa: E402
-from starlette.responses import JSONResponse, Response  # noqa: E402
+from starlette.responses import (  # noqa: E402
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from starlette.routing import Route, WebSocketRoute  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 from starlette.websockets import WebSocket, WebSocketDisconnect  # noqa: E402
@@ -71,8 +77,11 @@ class Site:
         )
         #: The paths that reached the application.
         self.served: list[str] = []
+        #: What /given answers.
+        self.give: Callable[[Request], Response] = self.page
         app = Starlette(
             routes=[
+                Route("/given", lambda request: self.give(request)),
                 Route("/login", self.login, methods=["POST"]),
                 Route("/login-as", self.login_as, methods=["POST"]),
                 WebSocketRoute("/ws", self.socket),
@@ -198,20 +207,117 @@ def test_a_websocket_handshake_is_no_activity(clock: Clock) -> None:
     assert refused.value.code == 1008
 
 
-@pytest.mark.parametrize("interval", [20, None])
-def test_an_event_source_is_no_activity_with_an_interval(
-    clock: Clock, interval: int | None
+def events() -> Response:
+    return StreamingResponse(iter(["data: 1\n\n"]), media_type="text/event-stream")
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_an_event_source_does_not_keep_a_session(
+    clock: Clock, registered: bool, threaded: bool
 ) -> None:
-    site = Site(recheck_interval=interval)
+    site = Site(registered=registered, recheck_interval=20, evaluate_in_thread=threaded)
+    site.give = lambda request: events()
+    browser = site.browser()
+
+    for _ in range(IDLE // 60):
+        clock.now += 60
+        assert browser.get("/given", headers=EVENTS).text == "data: 1\n\n"
+    clock.now += 1
+
+    assert browser.get("/given", headers=EVENTS).status_code == 401
+
+
+@pytest.mark.parametrize("interval", [20, None])
+@pytest.mark.parametrize(
+    ("answer", "active"),
+    [
+        (events, False),
+        (lambda: Response(status_code=204), False),
+        (lambda: RedirectResponse("/elsewhere", status_code=303), False),
+        (lambda: Response("Not yours.", status_code=403), False),
+        (lambda: Response("Later.", status_code=503), False),
+        # Otherwise anybody could use a session without a trace, by saying that
+        # they want events.
+        (lambda: JSONResponse({"balance": 100}), True),
+        (lambda: Response(b"a file"), True),
+        (lambda: Response(status_code=201), True),
+        (lambda: StreamingResponse(iter(["a", "b"]), media_type="text/csv"), True),
+        (
+            lambda: StreamingResponse(
+                iter(["a", "b"]), media_type="multipart/x-mixed-replace; boundary=frame"
+            ),
+            True,
+        ),
+    ],
+)
+def test_whoever_asks_for_events_and_is_given_something_else_is_active(
+    clock: Clock, threaded: bool, interval: int | None, answer: Any, active: bool
+) -> None:
+    site = Site(recheck_interval=interval, evaluate_in_thread=threaded)
+    site.give = lambda request: answer()
     browser = site.browser()
     started = clock.now
     clock.now += 600
 
-    # Without the interval nothing changes for an application of before.
-    active = browser.get("/events", headers=EVENTS).json()["active"]
+    given = browser.get("/given", headers=EVENTS, follow_redirects=False)
 
-    assert active == (started if interval else clock.now)
-    assert site.seen == active
+    # Without the interval nothing changes for an application of before.
+    used = active or interval is None
+    assert site.seen == (clock.now if used else started)
+    # The browser is told as well: a session without a record rests on that.
+    if int(starlette.__version__.partition(".")[0]) >= 1:
+        assert ("set-cookie" in given.headers) is used
+    clock.now = started + IDLE + 1
+    assert browser.get("/given", headers=EVENTS, follow_redirects=False).status_code == (
+        given.status_code if used else 401
+    )
+
+
+def test_what_such_a_request_did_to_its_session_stands(
+    clock: Clock, caplog: pytest.LogCaptureFixture
+) -> None:
+    def signs_out(request: Request) -> Response:
+        request.session.clear()
+        return JSONResponse("signed out")
+
+    def ends_it(request: Request) -> Response:
+        site.guard.end_all_sessions("alice")
+        return JSONResponse("ended")
+
+    for does in (signs_out, ends_it):
+        site = Site(recheck_interval=20)
+        site.give = does
+        browser = site.browser()
+        clock.now += 600
+
+        assert browser.get("/given", headers=EVENTS).status_code == 200
+
+        assert site.registry is not None and not site.registry.records("alice")
+        reason = browser.get("/inbox").json().get("reason", "refused")
+        assert reason == ("unauthenticated" if does is signs_out else "refused")
+    assert [record for record in caplog.records if record.name != "security.audit"] == []
+
+
+def test_a_registry_that_fails_costs_nobody_the_answer(
+    clock: Clock, threaded: bool, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: object) -> None:
+        raise ConnectionError("the registry is down")
+
+    def goes_down(request: Request) -> Response:
+        monkeypatch.setattr(site.registry, "touch", broken)
+        return JSONResponse("served")
+
+    site = Site(recheck_interval=20, evaluate_in_thread=threaded)
+    site.give = goes_down
+    browser = site.browser()
+    clock.now += 600
+
+    assert browser.get("/given", headers=EVENTS).json() == "served"
+
+    [warning] = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert warning.getMessage() == "SessionArmor could not mark a session as used"
+    assert warning.exc_info is not None
 
 
 @pytest.mark.parametrize(

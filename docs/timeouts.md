@@ -23,6 +23,7 @@ their session is about to end.
 | A request to one of the [`passive_paths`](#requests-that-a-page-sends-by-itself) | No |
 | A WebSocket is opened, stays open, or carries a message | No |
 | An `EventSource` connects, with a [`recheck_interval`](connections.md) | No: a browser does that again by itself, whenever the connection was cut |
+| A request that looks like it, and gets something other than an event stream | Yes |
 | `GET` of the [`status_path`](#ask-how-long-it-lasts) | No |
 | `POST` to the `status_path` | Yes, that is what it is for |
 | A request to an exempt path | No: nobody looks at its session |
@@ -56,7 +57,9 @@ Each covers the path and what is below it, as `exempt_paths` do: `/unread` cover
 
 The page has no say in it, and there is no header for it. Whoever has stolen a cookie could
 send it too, and use the session until the idle timeout while the list of the user's sessions
-shows it as not used.
+shows it as not used. An `EventSource` differs from other requests by its `Accept` header, and
+anybody can send that as well. So the answer decides: a request with that header is no activity
+if it gets an event stream, a 204, a redirect or an error, and it is if it gets a page or data.
 
 If the path does not tell, because all queries of a site go to the same one, override
 `is_passive()` in Django:

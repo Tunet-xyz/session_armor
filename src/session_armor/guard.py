@@ -1144,10 +1144,8 @@ class SessionGuard:
                     session, identity, client, current, notes, rebind=True, passive=passive
                 )
             if violation is None:
-                previous = float(session["_sa_seen_at"])  # type: ignore[arg-type]
-                if not passive and current - previous >= self.config.last_active_resolution:
-                    session["_sa_seen_at"] = current
-                    session["_sa_state_mac"] = self._state_mac(session, identity)
+                if not passive:
+                    self._mark_used(session, identity, current)
                 assurance = self._assurance(session, identity, client, current, notes)
                 if is_watched(session):
                     grant = _impersonation.stored(session)
@@ -1199,6 +1197,35 @@ class SessionGuard:
             identifier,
         )
         return SessionVerdict(SessionAssurance.unverified(reason), reason)
+
+    def _mark_used(
+        self, session: MutableMapping[str, object], identity: SessionIdentity, now: float
+    ) -> None:
+        """Note the time of the last activity in a session that was just verified."""
+
+        previous = float(session["_sa_seen_at"])  # type: ignore[arg-type]
+        if now - previous >= self.config.last_active_resolution:
+            session["_sa_seen_at"] = now
+            session["_sa_state_mac"] = self._state_mac(session, identity)
+
+    def _was_used(
+        self,
+        session: MutableMapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        now: float,
+    ) -> None:
+        """A request that :meth:`evaluate` took for a ``passive`` one was not.
+
+        It has been served, so nothing else comes of it. If the session is
+        over by now, the next request is told.
+        """
+
+        try:
+            if self._validate(session, identity, client, now, {}) is None:
+                self._mark_used(session, identity, now)
+        except Exception:
+            logger.warning("SessionArmor could not mark a session as used", exc_info=True)
 
     def recheck(
         self,
