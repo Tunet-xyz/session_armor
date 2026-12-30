@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 import time
@@ -29,6 +30,7 @@ from session_armor import (  # noqa: E402
     _connections,
     _live,
 )
+from session_armor._handshakes import WebSocketOrigins  # noqa: E402
 from session_armor.adapters.starlette import (  # noqa: E402
     SessionArmorMiddleware,
     establish_session,
@@ -52,7 +54,7 @@ DOCS = Path(__file__).resolve().parents[1] / "docs"
 GUIDE = (DOCS / "connections.md").read_text(encoding="utf-8")
 # Those of Django are run in tests/test_django_live.py and test_django_channels.py,
 # those of Flask in tests/test_flask_live.py.
-STARLETTE, FOR_USERS, OTHER_PROCESSES, OTHER_FRAMEWORKS = (
+STARLETTE, FOR_USERS, ORIGINS, OTHER_PROCESSES, HANDSHAKE, OTHER_FRAMEWORKS = (
     block
     for block in re.findall(r"```python\n(.*?)```", GUIDE, re.DOTALL)
     if not any(other in block for other in ("SESSION_ARMOR_", "adapters.django", "armor.recheck()"))
@@ -85,6 +87,69 @@ def test_the_option_is_written_as_it_is_there() -> None:
     [added] = app.user_middleware
     middleware = added.cls(app, **added.kwargs)
     assert (middleware.guard, middleware.recheck_interval) == (guard, 20)
+
+
+def test_the_sites_whose_pages_may_open_one_are_listed_like_this() -> None:
+    app = FastAPI()
+    world = World(echo)
+    execute(
+        ORIGINS,
+        SessionArmorMiddleware=SessionArmorMiddleware,
+        app=app,
+        guard=world.guard,
+        identity=lambda connection: ALICE,
+    )
+    [added] = app.user_middleware
+    world.app = added.cls(echo, **added.kwargs)
+
+    async def scenario() -> None:
+        for page, answer in {
+            "https://www.example.com": "websocket.accept",
+            "https://app.example.com": "websocket.accept",
+            "https://evil.example": "websocket.close",
+        }.items():
+            headers = [
+                (b"host", b"www.example.com"),
+                (b"user-agent", b"Agent/1.0"),
+                (b"origin", page.encode()),
+            ]
+            connection = world.websocket(headers=headers, scheme="wss")
+            assert (await connection.until(1))["type"] == answer
+            connection.incoming.put_nowait({"type": "websocket.disconnect", "code": 1001})
+            with contextlib.suppress(WebSocketDisconnect):
+                await connection.done()
+
+    run(scenario)
+
+
+def test_the_origins_are_written_as_the_guide_says() -> None:
+    [section] = re.findall(r"## Whose pages may open a WebSocket\n(.*?)\n## ", GUIDE, re.DOTALL)
+    listed = re.findall(r'^- `"([^"]+)"`', section, re.MULTILINE)
+    assert listed == ["https://*.example.com", "http://localhost:5173"]
+    listed += re.findall(r'`"([a-z]+://[^"]+)"` an app', section)
+    origins = WebSocketOrigins(listed)
+
+    def foreign(page: str) -> bool:
+        return origins.foreign((page,), "wss", ("shop.example",)) is not None
+
+    assert not foreign("https://a.example.com") and foreign("https://example.com")
+    assert not foreign("http://localhost:5173") and not foreign("capacitor://localhost")
+
+
+@pytest.mark.parametrize("origin", [None, "https://evil.example"])
+def test_another_framework_asks_before_it_accepts(origin: str | None) -> None:
+    world = World(echo)
+    before = dict(world.session)
+    names = execute(
+        HANDSHAKE,
+        guard=world.guard,
+        session=world.session,
+        identity=ALICE,
+        client=LAPTOP,
+        origin=origin,
+    )
+    assert names["verdict"].violation == (None if origin is None else "foreign_origin")
+    assert world.session == before
 
 
 def test_the_connections_of_a_user_are_looked_at_when_another_process_says_so() -> None:

@@ -49,6 +49,7 @@ from .._connections import (
     check_media_types,
     media_type,
 )
+from .._handshakes import WebSocketOrigins
 from .._live import LiveSocket, LiveStream, listening, require_asyncio
 from .._primitives import clear_site_data_value, path_is_exempt
 from .._served import Watch
@@ -153,8 +154,17 @@ class SessionArmorMiddleware:
 
     A WebSocket handshake cannot store session changes (there is no response
     to carry a cookie), so it is accepted only for a session that an HTTP
-    request or :func:`establish_session` already bound, and a refused
-    handshake is closed with code 1008.
+    request or :func:`establish_session` already bound. A refused one is
+    answered with a 403, and audited as ``session.connection_refused``. It ends
+    nothing: that is for the next request of the session.
+
+    A page of another site gets no WebSocket. A browser would let it have one,
+    with the session of whoever looks at that page, and ``CORSMiddleware`` has
+    no say in it. The page has to be of the scheme and host that the handshake
+    was sent to, or of one of the ``websocket_origins``, such as
+    ``["https://app.example.com"]``. A client that sends no ``Origin`` header
+    is no browser. On the ``exempt_paths`` nobody asks, and with ``None`` in
+    place of the list nowhere.
 
     ``recheck_interval`` ends connections with their session. Without it a
     WebSocket or an event stream is verified when it is opened, and goes on
@@ -199,6 +209,7 @@ class SessionArmorMiddleware:
         live_media_types: Iterable[str] = LIVE_MEDIA_TYPES,
         passive_paths: Iterable[str] = (),
         status_path: str | None = None,
+        websocket_origins: Iterable[str] | None = (),
     ) -> None:
         if not isinstance(guard, SessionGuard):
             raise SessionConfigurationError("guard must be a SessionGuard.")
@@ -238,6 +249,7 @@ class SessionArmorMiddleware:
         self.live_media_types = check_media_types(live_media_types)
         self.passive_paths = check_passive_paths(passive_paths)
         self.status_path = check_status_path(status_path)
+        self._origins = WebSocketOrigins(websocket_origins)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -287,6 +299,9 @@ class SessionArmorMiddleware:
         connection = HTTPConnection(scope)
         identity = await self._identity(connection)
         if identity is None:
+            if self._foreign_origin(connection) is not None:
+                await send(_refusal())
+                return
             state["session_assurance"] = SessionAssurance.unverified("unauthenticated")
             await (_status(None) if asks else self.app)(scope, receive, send)
             return
@@ -330,20 +345,21 @@ class SessionArmorMiddleware:
         client = self.context(connection)
 
         def evaluate() -> SessionVerdict:
+            session, now = scope["session"], time.time()
+            if websocket:
+                origin = self._foreign_origin(connection)
+                return self.guard.evaluate_handshake(
+                    session, identity, client, foreign_origin=origin, now=now
+                )
             return self.guard.evaluate(
-                scope["session"],
-                identity,
-                client,
-                now=time.time(),
-                require_established=websocket,
-                passive=passive or events,
+                session, identity, client, now=now, passive=passive or events
             )
 
         verdict = await run_in_threadpool(evaluate) if self.evaluate_in_thread else evaluate()
         state["session_assurance"] = verdict.assurance
         if verdict.violation is not None:
             if websocket:
-                await send({"type": "websocket.close", "code": _POLICY_VIOLATION})
+                await send(_refusal())
                 return
             response = await self._violation_response(connection, verdict.violation)
             if asks:
@@ -375,6 +391,16 @@ class SessionArmorMiddleware:
         else:
             live = self._live(connection, client, verdict.assurance, receive, send, opened)
             await live.serve(application, _GONE)
+
+    def _foreign_origin(self, connection: HTTPConnection) -> str | None:
+        """The origin of the page that asks for a WebSocket, if it is of another site."""
+
+        scope, headers = connection.scope, connection.headers
+        if scope["type"] != "websocket":
+            return None
+        return self._origins.foreign(
+            headers.getlist("origin"), scope.get("scheme", "ws"), headers.getlist("host")
+        )
 
     def _is_passive(self, connection: HTTPConnection) -> bool:
         """Whether a page sends this by itself, so that it is no activity of its user."""
@@ -506,6 +532,12 @@ class SessionArmorMiddleware:
         if self._clear_site_data is not None:
             response.headers.setdefault("Clear-Site-Data", self._clear_site_data)
         return response
+
+
+def _refusal() -> Message:
+    """Before a WebSocket is accepted, servers make a 403 of it."""
+
+    return {"type": "websocket.close", "code": _POLICY_VIOLATION}
 
 
 def _content_type(start: Message) -> str:

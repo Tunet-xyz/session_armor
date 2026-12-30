@@ -204,7 +204,7 @@ is about the WebSockets of an application:
 | Requirement | Level | SessionArmor |
 | --- | --- | --- |
 | 4.4.1 Every WebSocket uses TLS | 1 | Your server's: SessionArmor does not refuse `ws://` |
-| 4.4.2 The `Origin` of a handshake is compared with a list of allowed ones | 2 | Covered in Django with the [middleware for WebSockets](connections.md#websockets-in-django) (*1.3*): the list is the site itself and `CSRF_TRUSTED_ORIGINS`. In FastAPI and Starlette it is yours |
+| 4.4.2 The `Origin` of a handshake is compared with a list of allowed ones | 2 | [Covered](connections.md#whose-pages-may-open-a-websocket) (*1.3*): the list is the site itself and `websocket_origins`, or `CSRF_TRUSTED_ORIGINS` in Django with the [middleware for WebSockets](connections.md#websockets-in-django). Flask-SocketIO has a list of its own |
 | 4.4.3 Where the application's sessions cannot be used, dedicated tokens keep the rules for sessions | 2 | Not needed where it verifies the handshake: that is done with the session of the user's requests |
 | 4.4.4 Such a token is obtained or validated through the HTTPS session | 2 | The same |
 

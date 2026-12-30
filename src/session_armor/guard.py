@@ -27,6 +27,7 @@ from . import authentication as _authentication
 from . import binding as _binding
 from . import impersonation as _impersonation
 from ._activity import Deadlines, TimeLeft, deadlines, left_until
+from ._handshakes import FOREIGN_ORIGIN, Lately
 from ._primitives import (
     _frame,
     _ip,
@@ -36,6 +37,7 @@ from ._primitives import (
     _subkey,
     binding_address,
     closed_entry,
+    connection_refused_entry,
     credential_name,
     ended_entry,
     established_entry,
@@ -350,7 +352,8 @@ class SessionVerdict:
     ``assurance`` is the evidence to publish for the request. ``violation`` is
     ``None`` when the session is valid; otherwise it is the termination reason,
     and the request must not proceed as the signed-in user:
-    :meth:`SessionGuard.evaluate` has cleared the session mapping.
+    :meth:`SessionGuard.evaluate` has cleared the session mapping. The other
+    methods that return a verdict have not.
     """
 
     assurance: SessionAssurance
@@ -442,6 +445,8 @@ class SessionGuard:
             if self._ledger is None
             else SessionBook(self._ledger, self._mac, self._fallbacks)
         )
+        #: The handshakes that the audit log has an event about.
+        self._reported = Lately()
 
     # -- public API ---------------------------------------------------------
 
@@ -1104,7 +1109,6 @@ class SessionGuard:
         client: ClientContext,
         *,
         now: float | None = None,
-        require_established: bool | None = None,
         passive: bool = False,
     ) -> SessionVerdict:
         """Verify the session for one request of a signed-in user.
@@ -1114,15 +1118,13 @@ class SessionGuard:
         violation the session mapping is cleared and one audit event is
         written. Configuration errors propagate.
 
-        ``require_established=True`` refuses an unbound session for this
-        request whatever ``config.require_establish`` says. An adapter uses it
-        where it cannot store a new binding, such as a WebSocket handshake.
-        It can only tighten the configured behaviour: ``False`` is ignored.
-
         ``passive=True`` is for a request that a page sends by itself: it asks
         for news every minute, or reconnects. It is verified, and refused, like
         any other, but is no activity of the user: the session is not marked as
         used, so that it times out although the page goes on asking.
+
+        The handshake of a WebSocket has a method of its own,
+        :meth:`evaluate_handshake`.
         """
 
         self._check_identity(identity)
@@ -1134,7 +1136,7 @@ class SessionGuard:
             if "_sa_version" not in session:
                 if self.has_state(session):
                     violation = "partial_security_state"
-                elif self.config.require_establish or require_established is True:
+                elif self.config.require_establish:
                     # No trust on first use: only establish() binds a session.
                     violation = "session_not_established"
                 else:
@@ -1147,17 +1149,7 @@ class SessionGuard:
                 if not passive:
                     self._mark_used(session, identity, current)
                 assurance = self._assurance(session, identity, client, current, notes)
-                if is_watched(session):
-                    grant = _impersonation.stored(session)
-                    note(
-                        session,
-                        Served(
-                            identity.subject,
-                            str(session["_sa_nonce"]),
-                            assurance.session_identifier,
-                            grant if isinstance(grant, _impersonation.Grant) else None,
-                        ),
-                    )
+                self._note_served(session, identity, assurance)
         except SessionConfigurationError:
             raise
         except Exception:
@@ -1198,6 +1190,24 @@ class SessionGuard:
         )
         return SessionVerdict(SessionAssurance.unverified(reason), reason)
 
+    @staticmethod
+    def _note_served(
+        session: Mapping[str, object], identity: SessionIdentity, assurance: SessionAssurance
+    ) -> None:
+        """Have it noticed if the request drops this session, which was just verified."""
+
+        if is_watched(session):
+            grant = _impersonation.stored(session)
+            note(
+                session,
+                Served(
+                    identity.subject,
+                    str(session["_sa_nonce"]),
+                    assurance.session_identifier,
+                    grant if isinstance(grant, _impersonation.Grant) else None,
+                ),
+            )
+
     def _mark_used(
         self, session: MutableMapping[str, object], identity: SessionIdentity, now: float
     ) -> None:
@@ -1226,6 +1236,64 @@ class SessionGuard:
                 self._mark_used(session, identity, now)
         except Exception:
             logger.warning("SessionArmor could not mark a session as used", exc_info=True)
+
+    def evaluate_handshake(
+        self,
+        session: Mapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        *,
+        foreign_origin: str | None = None,
+        now: float | None = None,
+    ) -> SessionVerdict:
+        """Verify the session of a signed-in user who asks for a WebSocket.
+
+        Use this in place of :meth:`evaluate`, because the answer to a
+        handshake may store nothing in the browser. A session gets a WebSocket
+        if it would get an answer to a request. Do not accept the handshake
+        when ``verdict.ok`` is false. Nothing is changed:
+
+        * a session that no request has bound is refused, whatever
+          ``config.require_establish`` says;
+        * it is no activity of the user: pages open WebSockets by themselves,
+          again and again when they are cut;
+        * a session that cannot be used is refused and not ended. That is for
+          its next request. The event is ``session.connection_refused``, and
+          the same refusal is in the audit log once in ten minutes;
+        * with ``binding_enforcement="observe"`` the session is not bound to
+          its new client either. The change is reported as rarely, and
+          ``verdict.binding_changed`` is set when it is.
+
+        A browser lets a page of any site ask, sends the cookies along that
+        ``SameSite`` does not hold back, and lets the page read what comes. It
+        is up to the adapter to compare the ``Origin`` header with those that
+        belong to the application. ``foreign_origin`` is one that does not: the
+        handshake is refused, whatever the session is like.
+        """
+
+        self._check_identity(identity)
+        notes: dict[str, object] = {}
+        verdict = self._look(
+            session, identity, client, time.time() if now is None else now, notes, again=False
+        )
+        reason = verdict.violation if foreign_origin is None else FOREIGN_ORIGIN
+        # Of a session whose state did not verify this can be anything.
+        nonce = str(session.get("_sa_nonce"))
+        which = (identity.subject, nonce, self.client_ip(client))
+        if reason is not None:
+            if not self._reported.has(*which, reason, foreign_origin):
+                self._audit_connection_refused(
+                    identity, client, reason, session, notes, foreign_origin
+                )
+            return SessionVerdict(SessionAssurance.unverified(reason), reason)
+        self._note_served(session, identity, verdict.assurance)
+        changed = notes.get("changed")
+        if not isinstance(changed, tuple) or self._reported.has(*which, *changed):
+            return verdict
+        self._audit_binding_change(
+            identity, client, str(verdict.assurance.session_identifier), changed
+        )
+        return replace(verdict, binding_changed=True, changed_factors=changed)
 
     def recheck(
         self,
@@ -1301,6 +1369,24 @@ class SessionGuard:
 
         self._check_identity(identity)
         notes: dict[str, object] = {}
+        verdict = self._look(session, identity, client, now, notes, again=True)
+        until = notes.get("until")
+        return verdict, until if verdict.ok and isinstance(until, float) else None
+
+    def _look(
+        self,
+        session: Mapping[str, object],
+        identity: SessionIdentity,
+        client: ClientContext,
+        now: float,
+        notes: dict[str, object],
+        *,
+        again: bool,
+    ) -> SessionVerdict:
+        """Verify a session and change nothing. ``again`` says that it is one
+        of a connection which is open, and ``notes`` receives what
+        :meth:`_validate` puts in it."""
+
         assurance: SessionAssurance | None = None
         violation: str | None
         try:
@@ -1310,7 +1396,9 @@ class SessionGuard:
                 partial = self.has_state(state)
                 violation = "partial_security_state" if partial else "session_not_established"
             else:
-                violation = self._validate(state, identity, client, now, notes, again=True)
+                violation = self._validate(
+                    state, identity, client, now, notes, passive=True, again=again
+                )
             if violation is None:
                 assurance = self._assurance(state, identity, client, now, notes)
         except SessionConfigurationError:
@@ -1319,10 +1407,9 @@ class SessionGuard:
             logger.warning("SessionArmor session evaluation failed", exc_info=True)
             violation = "session_evaluation_error"
         if violation is None and assurance is not None:
-            until = notes.get("until")
-            return SessionVerdict(assurance), until if isinstance(until, float) else None
+            return SessionVerdict(assurance)
         reason = violation or "session_evaluation_error"
-        return SessionVerdict(SessionAssurance.unverified(reason), reason), None
+        return SessionVerdict(SessionAssurance.unverified(reason), reason)
 
     def _deadlines(self, assurance: SessionAssurance) -> Deadlines | None:
         return deadlines(
@@ -2256,6 +2343,33 @@ class SessionGuard:
             ),
             routine=reason != "session_evaluation_error",
             what="a closed connection",
+        )
+
+    def _audit_connection_refused(
+        self,
+        identity: SessionIdentity,
+        client: ClientContext,
+        reason: str,
+        session: Mapping[str, object],
+        notes: Mapping[str, object],
+        origin: str | None,
+    ) -> None:
+        """Record that a user who is signed in did not get the WebSocket that
+        was asked for with their session, which is as it was."""
+
+        self._audit(
+            lambda: connection_refused_entry(
+                identity.subject,
+                self._audited_name(session, notes),
+                reason,
+                "websocket",
+                self._address(client),
+                factors=notes.get("changed") if reason == "fingerprint_mismatch" else None,
+                origin=origin,
+                actor=notes.get("impersonator"),
+            ),
+            routine=reason in _TIMEOUT_REASONS,
+            what="a refused connection",
         )
 
     def _audit_authentication(

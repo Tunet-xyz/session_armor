@@ -9,6 +9,7 @@ it still goes to whoever opened it.
 
 SessionArmor can look at the session again while the connection is open, and close
 the connection when the session is over. That is off until you turn it on.
+[Whose pages may open a WebSocket](#whose-pages-may-open-a-websocket) is checked without that.
 
 ## Turn it on
 
@@ -73,6 +74,9 @@ async def chat(websocket: WebSocket, _=Depends(require_trusted_session())):
 
 Before 0.41, Starlette does not send that answer. The route does not run there either, and
 the server answers with a 500 of its own.
+
+A user whose session cannot be used, because it has timed out, was ended, or is used by
+another client than the one it was bound to, gets a 403 before any route hears of it.
 
 Your `identity_resolver` is called for each look, on the connection as it was when
 it was opened. If it reads the user from the session, it finds the same user each
@@ -223,29 +227,77 @@ without `SESSION_ARMOR_RECHECK_INTERVAL` too, once for each WebSocket. The brows
 - **nobody is signed in**, unless you pass `allow_anonymous=True`;
 - **the session cannot be used**: it has timed out, was ended, or is used by another client
   than the one it was bound to;
-- **a page of another site asks.** A browser lets any page open a WebSocket to your site,
-  sends the cookies along that `SameSite` does not hold back, and lets the page read what
-  comes. The `Origin` header says where the page is from, and the rule is that of Django's
-  CSRF protection: the scheme and the host of this site, or one of
+- **a [page of another site](#whose-pages-may-open-a-websocket) asks.** The rule is that of
+  Django's CSRF protection: the page is of the scheme and the host of this site, or of one of
   `CSRF_TRUSTED_ORIGINS`. Behind a proxy Django has to know which scheme and host the
   browser used (`SECURE_PROXY_SSL_HEADER`, `USE_X_FORWARDED_HOST`), as it does for your
-  forms. The log names both origins when it refuses a page. A client that sends no
-  `Origin` is no browser, and is asked for a session like everybody else.
+  forms.
 
-If the user was signed in, the refusal is audited as
-[`session.connection_refused`](sessions.md#audit-events). It ends nothing: the next request
-does that, because its answer can take the cookie away from the browser. On the
-[exempt paths](../README.md#customizing-session-security) of the middleware only the last of the three
-holds, and their WebSockets are not closed. What pages of any site may open belongs
-outside of this middleware.
+On the [exempt paths](../README.md#customizing-session-security) of the middleware only the
+last of the three holds, and their WebSockets are not closed. What pages of any site may open
+belongs outside of this middleware.
 
 A consumer finds the user in `self.scope["user"]`, the session in `self.scope["session"]`
 and the evidence in `self.scope["state"]["session_assurance"]`. User and session are as
 they were at the handshake. Do not save that session: it would undo what requests have
 stored in it since.
 
-A page cannot tell a refused handshake from a connection that was cut. Both close with code
-1006, so have it [ask](#in-the-page) before it tries again.
+## Whose pages may open a WebSocket
+
+A browser lets a page of any site open a WebSocket to yours. It sends the cookies along that
+`SameSite` does not hold back, and lets the page read what comes: CORS, which keeps a page
+from reading the answers to its requests, does not apply to WebSockets, and `CORSMiddleware`
+has no say in them. But the browser says in the `Origin` header of the handshake which site
+the page is of. In Django the middleware above compares it, and in FastAPI, Starlette and
+Flask SessionArmor does, for visitors too and without `recheck_interval`.
+
+The page has to be of the scheme and host that the handshake was sent to. If your pages are
+somewhere else, say where:
+
+```python
+app.add_middleware(
+    SessionArmorMiddleware,
+    guard=guard,
+    identity_resolver=identity,
+    websocket_origins=["https://app.example.com"],
+)
+```
+
+`FlaskSessionArmor` has the same option. Write an origin as the browser sends it, without a
+path:
+
+- `"https://*.example.com"` is every subdomain of `example.com`, and not `example.com`. Whoever
+  can put a page on one of them can open WebSockets as your users.
+- `"http://localhost:5173"` is a development server that does not pass WebSockets on to the
+  application itself, `"capacitor://localhost"` an app with a scheme of its own.
+- `None` in place of the list is for the pages of any site. For single paths, name them in
+  `exempt_paths`: nobody asks there, neither for an origin nor for a session.
+
+A client that sends no `Origin` is no browser, and is asked for a session like everybody else.
+
+**Behind a proxy** the application has to hear which host the browser asked for. nginx puts the
+address of your server into the `Host` header instead, unless it is told
+`proxy_set_header Host $http_host;`. With `$host`, which leaves the port out, it works for a
+site on the usual port. The log names both origins when a page is refused, so it says what to
+pass on or to list.
+
+**Flask-Sock** has a check of its own, with `simple-websocket` 1.2 or later. Where you list
+another site, that check needs the list as well, and there your own site has to be on it:
+`app.config["SOCK_SERVER_OPTIONS"] = {"cors_allowed_origins": ["https://www.example.com",
+"https://app.example.com"]}`. **Flask-SocketIO** answers handshakes before Flask hears of them,
+and checks where they come from with its own `cors_allowed_origins`.
+
+## When a handshake is refused
+
+The browser gets a 403 and no WebSocket; in Flask it is a 401 unless the page is of another
+site. A page cannot tell that from a connection that was cut. Both close with code 1006, so
+have it [ask](#in-the-page) before it tries again.
+
+If a user was signed in, the audit log has a
+[`session.connection_refused`](sessions.md#audit-events) with the reason, and with the site
+that asked when it was another one. Nothing else happens: a refused handshake ends no session
+and signs nobody out. If the session is over, its next request ends it, because the answer to
+that can take the cookie away from the browser.
 
 ## What each side sees
 
@@ -372,7 +424,18 @@ too many does no harm. Call it as well after you have stored a later time for
 
 ## In another framework
 
-Call `guard.recheck()` now and then while the connection is open, and close it when the
+Ask `guard.evaluate_handshake()` before a WebSocket is accepted. It takes what
+`guard.evaluate()` takes and changes nothing in the session, because the answer to a handshake
+can store nothing in the browser:
+
+```python
+verdict = guard.evaluate_handshake(session, identity, client, foreign_origin=origin)
+```
+
+`origin` is the site of the page when it is none of yours, and `None` otherwise: comparing the
+`Origin` header is up to you there. Such a handshake is refused whatever the session is like.
+
+Then call `guard.recheck()` now and then while the connection is open, and close it when the
 answer is no:
 
 ```python
@@ -421,12 +484,9 @@ not as it was then, if it can change.
 
 ## What it does not do
 
-- **In FastAPI and Starlette it does not check where a handshake comes from.** A page of
-  another site can open a WebSocket to yours, and a browser sends cookies along unless they
-  are `SameSite`. Keep the session cookie at `SameSite=Lax` or `Strict`, and compare the
-  `Origin` header of a handshake with the origins you expect. In Django the middleware
-  does that. In Flask your extension has to: Flask-SocketIO does, and Flask-Sock with
-  `simple-websocket` 1.2 or later. Flask sets no `SameSite` on its cookie unless you set
+- It asks where a page is from for WebSockets only. A page of another site can still send
+  requests to yours: keep the session cookie at `SameSite=Lax` or `Strict`, and protect forms
+  against forged requests as before. Flask sets no `SameSite` on its cookie unless you set
   `SESSION_COOKIE_SAMESITE`.
 - It does not limit how many connections a user opens, or how large or frequent their
   messages are.

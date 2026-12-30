@@ -149,9 +149,8 @@ logger keeps its text and its traceback.
 | `request.completed` | `HTTP Activity`, by its method | `web`, `access` |
 | `request.failed` | `HTTP Activity`, by its method | `web`, `error` |
 
-`request.*` events come from Django's `AuditMiddleware`, `session.store_leaked`
-from [its session engines](session-keys.md) and `session.connection_refused` from
-[its middleware for WebSockets](connections.md#websockets-in-django); every
+`request.*` events come from Django's `AuditMiddleware` and
+`session.store_leaked` from [its session engines](session-keys.md); every
 adapter writes the other `session.*` ones. A `session.established` with
 `first_use` is in the category `session` alone: a request bound the session, and
 nobody signed in with it.
@@ -233,8 +232,9 @@ as Kibana takes it.
 One `fingerprint_mismatch` is about one session. Many within minutes are more
 likely a browser update or a changed proxy: `factors` names what changed.
 
-A `foreign_origin` for every user is more likely another site of yours, or a proxy
-that Django does not know about. `origin` names the site.
+A `foreign_origin` for every user is more likely another site of yours that is
+[not listed](connections.md#whose-pages-may-open-a-websocket), or a proxy that does not
+pass on what the browser asked for. `origin` names the site.
 
 `session.store_leaked` comes only from [the engines that store session keys as
 hashes](session-keys.md#when-somebody-has-read-the-store), whose guide says what to

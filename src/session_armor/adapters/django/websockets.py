@@ -12,9 +12,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
-import threading
-import time
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from importlib import import_module
@@ -31,6 +28,7 @@ from django.utils.http import is_same_domain
 from django.utils.module_loading import import_string
 
 from ... import _connections
+from ..._handshakes import FOREIGN_ORIGIN, Lately
 from ..._live import CLOSE_CODE, LiveSocket, Receive, Send
 from ..._primitives import sanitize_for_log
 from ...assurance import SessionAssurance
@@ -45,9 +43,6 @@ logger = logging.getLogger("session_armor.session")
 
 Scope = MutableMapping[str, Any]
 ASGIApplication = Callable[[Scope, Receive, Send], Awaitable[None]]
-
-#: Why the handshake of a page of another site is refused.
-FOREIGN_ORIGIN = "foreign_origin"
 
 
 class SessionSecurityWebSocketMiddleware:
@@ -110,7 +105,7 @@ class SessionSecurityWebSocketMiddleware:
         self.allow_anonymous = allow_anonymous
         self.middleware = middleware
         self._security: SessionSecurityMiddleware | None = None
-        self._recorded = _Lately(seconds=600, most=10_000)
+        self._reported = Lately()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "websocket":
@@ -219,7 +214,28 @@ class SessionSecurityWebSocketMiddleware:
         if assurance is None:
             refused(str(found.violation), notes)
             return None
+        changed = notes.get("changed")
+        if isinstance(changed, tuple):
+            self._observed(security, asked, assurance, changed)
         return may_open(assurance, found.until or 0.0)
+
+    def _observed(
+        self,
+        security: SessionSecurityMiddleware,
+        asked: Any,
+        assurance: SessionAssurance,
+        factors: tuple[str, ...],
+    ) -> None:
+        """Report that this is not the client the session was bound to, which
+        is only observed. The next request binds it to this one."""
+
+        if self._reported.has(asked.session.session_key, get_client_ip(asked), *factors):
+            return
+        security._audit_binding_change(asked, assurance.session_identifier, factors)
+        try:
+            security.on_binding_change(asked, factors)
+        except Exception:
+            logger.exception("SessionArmor binding-change hook failed")
 
     def _refused(
         self,
@@ -230,21 +246,15 @@ class SessionSecurityWebSocketMiddleware:
         notes: dict[str, object],
         origin: str | None = None,
     ) -> None:
-        """Record why a WebSocket is not opened.
+        """Record why a WebSocket is not opened, unless that was so lately."""
 
-        A page asks again and again, for as long as it is open and as often as
-        its author liked. That is one event for a while.
-        """
-
-        # The hash, so that no key of a session is kept.
-        if self._recorded.has(
-            hash((asked.session.session_key, get_client_ip(asked), reason, origin))
-        ):
+        if self._reported.has(asked.session.session_key, get_client_ip(asked), reason, origin):
             return
         if origin is not None:
             logger.warning(
-                "SessionArmor refused a WebSocket to a page of %s. For Django this site is %s, "
-                "and CSRF_TRUSTED_ORIGINS does not have the other one",
+                "SessionArmor refused a WebSocket to a page of %s. For Django this site is %s. "
+                "If the page is yours, add its origin to CSRF_TRUSTED_ORIGINS, or have Django "
+                "know what the browser asked your proxy for",
                 origin,
                 _own_origin(asked) or "one that ALLOWED_HOSTS does not have",
             )
@@ -276,31 +286,6 @@ class _OpenSocket(LiveConnection):
 
     def publish(self, assurance: SessionAssurance) -> None:
         self.state["session_assurance"] = assurance
-
-
-class _Lately:
-    """Remembers for a while what happened, by its hash."""
-
-    def __init__(self, seconds: float, most: int) -> None:
-        self._seconds = seconds
-        self._most = most
-        self._lock = threading.Lock()
-        #: Until when each is remembered, the oldest first.
-        self._known: OrderedDict[int, float] = OrderedDict()
-
-    def has(self, what: int) -> bool:
-        """Whether it happened lately. From now on it has."""
-
-        now = time.monotonic()
-        with self._lock:
-            while self._known and next(iter(self._known.values())) <= now:
-                self._known.popitem(last=False)
-            if what in self._known:
-                return True
-            if len(self._known) >= self._most:
-                self._known.popitem(last=False)
-            self._known[what] = now + self._seconds
-            return False
 
 
 def _in_settings() -> type[SessionSecurityMiddleware]:

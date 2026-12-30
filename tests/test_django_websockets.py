@@ -22,7 +22,6 @@ from django.test.utils import CaptureQueriesContext
 
 from session_armor import SessionConfigurationError, _connections, _live
 from session_armor.adapters.django import SessionSecurityMiddleware, sessions
-from session_armor.adapters.django import websockets as adapter
 from session_armor.adapters.django.websockets import SessionSecurityWebSocketMiddleware
 from session_armor.registry import InMemorySessionRegistry
 from tests import live_site
@@ -395,16 +394,53 @@ def test_another_client_with_the_cookie_of_a_user_gets_none(audit, client, facto
         assert http.get("/me/").json()["user"] == "alice"
 
 
-def test_a_change_that_is_only_observed_is_left_for_the_next_request(audit) -> None:
+class Told(SessionSecurityMiddleware):
+    told: list[tuple[str, tuple[str, ...]]] = []
+    fails = False
+
+    def on_binding_change(self, request, factors) -> None:
+        self.told.append((request.path, tuple(factors)))
+        if self.fails:
+            raise ValueError("no")
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_change_that_is_only_observed_is_reported_and_left_for_the_next_request(
+    audit, caplog, monkeypatch, fails
+) -> None:
+    monkeypatch.setattr(Told, "told", [])
+    monkeypatch.setattr(Told, "fails", fails)
+
+    async def scenario() -> None:
+        app = Echo()
+        served = SessionSecurityWebSocketMiddleware(app, middleware=Told)
+        # A page that is cut off comes back.
+        for agent in ("Phone/2.0", "Phone/2.0", live_site.UA):
+            socket = await Socket(http, app=app, served=served, agent=agent).opened()
+            # The first time says it.
+            assert len(Told.told) == 1
+            assert socket.evidence.trusted and socket.evidence.binding_factors == ()
+            socket.leave()
+            await socket.done()
+
     with recorded(), override_settings(SESSION_ARMOR_BINDING_ENFORCEMENT="observe"):
         http = signed_in()
-        audit()
+        (began,) = audit()
+        before = dict(stored(http).items())
 
-        assert opens(http, agent="Phone/2.0")
-        assert audit() == []
+        run(scenario)
+        assert ("SessionArmor binding-change hook failed" in caplog.text) is fails
+        (changed,) = audit()
+        assert (changed["event"], changed["sid"]) == ("session.binding_changed", began["sid"])
+        assert changed["factors"] == ["user_agent"]
+        assert Told.told == [("/ws/", ("user_agent",))]
+        # It is still bound to the client that signed in.
+        assert dict(stored(http).items()) == before
 
         http.get("/me/", HTTP_USER_AGENT="Phone/2.0")
         assert [each["event"] for each in audit()] == ["session.binding_changed"]
+        assert opens(http, agent="Phone/2.0")
+        assert audit() == []
 
 
 class Unreachable(InMemorySessionRegistry):
@@ -479,8 +515,8 @@ def test_a_page_that_tries_again_and_again_is_one_event(audit) -> None:
         assert (first["factors"], second["factors"]) == (["user_agent"], ["ip", "user_agent"])
 
         # Time goes by.
-        for what in served._recorded._known:
-            served._recorded._known[what] -= 601
+        for what in served._reported._known:
+            served._reported._known[what] -= 601
         await attempt(agent="Phone/2.0")
         assert len(audit()) == 1
 
@@ -488,23 +524,6 @@ def test_a_page_that_tries_again_and_again_is_one_event(audit) -> None:
         http = signed_in()
         audit()
         run(scenario)
-
-
-def test_what_happened_lately_is_forgotten(monkeypatch) -> None:
-    now = [100.0]
-    monkeypatch.setattr(adapter.time, "monotonic", lambda: now[0])
-    lately = adapter._Lately(seconds=10, most=3)
-
-    assert [lately.has(each) for each in (1, 2, 1, 2, 3)] == [False, False, True, True, False]
-    # The oldest makes room.
-    assert not lately.has(4)
-    assert [lately.has(each) for each in (2, 3, 4)] == [True, True, True]
-    assert not lately.has(1)
-    now[0] += 9.9
-    assert lately.has(1)
-    now[0] += 0.2
-    assert not lately.has(1)
-    assert len(lately._known) == 1
 
 
 # --- where a handshake comes from -------------------------------------------------------------
@@ -623,10 +642,9 @@ def test_the_log_says_what_the_site_is_taken_for(caplog) -> None:
     said = [each.getMessage() for each in caplog.records if each.name == "session_armor.session"]
     assert said == [
         "SessionArmor refused a WebSocket to a page of https://example.org. For Django this "
-        "site is http://backend, and CSRF_TRUSTED_ORIGINS does not have the other one",
-        "SessionArmor refused a WebSocket to a page of https://example.org. For Django this "
-        "site is one that ALLOWED_HOSTS does not have, and CSRF_TRUSTED_ORIGINS does not have "
-        "the other one",
+        f"site is {taken_for}. If the page is yours, add its origin to CSRF_TRUSTED_ORIGINS, or "
+        "have Django know what the browser asked your proxy for"
+        for taken_for in ("http://backend", "one that ALLOWED_HOSTS does not have")
     ]
 
 

@@ -580,7 +580,7 @@ FastAPI and Starlette, with or without a registry:
 | `session.ended` | A session ended because somebody wanted it to: its user, another sign-in, an administrator, a changed credential, the limit, the identity provider |
 | `session.terminated` | SessionArmor refused a session and ended it: its reasons are in the [README](../README.md#customizing-audit-logging) |
 | `session.connection_closed` | A WebSocket or an event stream was closed because its session is over, if you [turned that on](connections.md) |
-| `session.connection_refused` | A WebSocket to a Django site was [not opened](connections.md#websockets-in-django) although a user was signed in: their session cannot be used, or a page of another site asked |
+| `session.connection_refused` | A WebSocket was not opened although a user was signed in: a [page of another site](connections.md#whose-pages-may-open-a-websocket) asked, or their session cannot be used |
 
 They are sealed when an audit signing key is set, and a session goes by the
 same `sid` in all of them, so the log answers when a stolen session began, what
@@ -947,10 +947,10 @@ While observing, a request from a client the session was not bound to:
 - re-binds the session to the new client, so that one change is normally one
   event, and a session that alternates between two clients (a sign of a shared
   cookie) shows as a run of events with the same `sid`. The event repeats
-  where the re-binding is not stored: on each WebSocket handshake (a handshake
-  cannot store session changes), for requests that arrive in parallel with the
-  old state, and in Django for a response the session middleware does not save
-  (a 500). Count sessions (`sid`), not events;
+  where the re-binding is not stored: for requests that arrive in parallel with
+  the old state, and in Django for a response the session middleware does not
+  save (a 500). A WebSocket handshake cannot store it, and says so once in ten
+  minutes. Count sessions (`sid`), not events;
 - calls a hook: `on_binding_change(request, factors)` on the Django
   middleware, `on_binding_change=` on the Starlette middleware
   (`(connection, factors)`, may be `async`) and on `FlaskSessionArmor`

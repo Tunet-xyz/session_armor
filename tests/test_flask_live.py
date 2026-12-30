@@ -914,7 +914,7 @@ def test_a_wrong_resolver_is_reported_and_not_an_end() -> None:
 # -- the handshake of a WebSocket ---------------------------------------------
 
 
-def test_a_handshake_is_verified_and_no_activity(clock: Clock) -> None:
+def test_a_handshake_is_verified_and_no_activity(clock: Clock, audit) -> None:
     site = Site()
 
     @site.app.route("/ws", websocket=True)
@@ -929,10 +929,22 @@ def test_a_handshake_is_verified_and_no_activity(clock: Clock) -> None:
         assert (answer.status_code, answer.get_data()) == (200, b"validated")
         assert "Set-Cookie" not in answer.headers
     assert site.registry is not None
-    assert [record.last_seen_at for record in site.registry.records("alice")] == [began]
+    [record] = site.registry.records("alice")
+    assert record.last_seen_at == began
     clock.now += 1
+    audit()
 
-    assert elsewhere(browser.get, "/ws", headers=HANDSHAKE).status_code == 401
+    for _ in range(2):
+        refused = elsewhere(browser.get, "/ws", headers=HANDSHAKE)
+        assert (refused.status_code, refused.get_data()) == (401, b"")
+        assert "Set-Cookie" not in refused.headers
+    assert [(each["event"], each["reason"]) for each in audit()] == [
+        ("session.connection_refused", "idle_timeout")
+    ]
+    # Ending it is for a request.
+    assert site.registry.records("alice") == (record,)
+    assert elsewhere(browser.get, "/page", headers=UA).status_code == 401
+    assert [each["event"] for each in audit()] == ["session.terminated"]
     assert elsewhere(browser.get, "/page", headers=UA).get_json() == "unauthenticated"
 
 
@@ -956,8 +968,13 @@ def test_a_handshake_does_not_bind_a_session(audit) -> None:
 
     refused = elsewhere(browser.get, "/ws", headers=HANDSHAKE)
     assert (refused.status_code, refused.get_data()) == (401, b"")
+    [event] = audit()
+    assert (event["event"], event["reason"]) == (
+        "session.connection_refused",
+        "session_not_established",
+    )
     # That is no reason to sign the user out.
-    assert audit() == [] and "Set-Cookie" not in refused.headers
+    assert "Set-Cookie" not in refused.headers
 
     assert elsewhere(browser.get, "/page", headers=UA).get_json() == "validated"
     assert elsewhere(browser.get, "/ws", headers=HANDSHAKE).status_code == 200
@@ -1034,7 +1051,7 @@ def test_a_websocket_undoes_nothing_when_it_ends(clock: Clock) -> None:
 
 
 def test_a_websocket_undoes_nothing_after_a_change_of_keys(clock: Clock) -> None:
-    """The handshake signs the session anew. That is nothing the application did."""
+    """Another request signs the session anew while the WebSocket is open."""
 
     site = Site(stored=True, registered=False)
     browser = site.app.test_client()
@@ -1110,6 +1127,31 @@ def test_a_sign_in_or_out_over_a_websocket_is_what_is_stored(
     talk.open()
 
     assert [each["user"] for each in site.store.sessions.values()] == ([name] if name else [])
+
+
+@pytest.mark.parametrize("name", ["alice", None])
+def test_a_session_that_is_dropped_over_a_websocket_has_ended(name: str | None, audit) -> None:
+    site = Site(stored=True)
+    browser = site.app.test_client()
+    talk = Talk(site, browser, lambda: None)
+
+    def says() -> None:
+        session.clear()
+        if name is not None:
+            session["user"] = name
+            site.armor.establish(SessionIdentity(name))
+
+    talk.says = says
+    elsewhere(browser.post, "/login/bob", headers=UA)
+    [began] = audit()
+
+    talk.open()
+
+    assert site.registry is not None and site.registry.records("bob") == ()
+    ended = [each for each in audit() if each["event"] == "session.ended"]
+    assert [(each["sid"], each["reason"]) for each in ended] == [
+        (began["sid"], "signed_out" if name is None else "replaced")
+    ]
 
 
 def test_a_store_that_fails_when_a_websocket_ends_is_reported(

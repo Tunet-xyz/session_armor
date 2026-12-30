@@ -63,6 +63,7 @@ from .._connections import (
     parts_until_over,
     recheck,
 )
+from .._handshakes import FOREIGN_ORIGIN, WebSocketOrigins
 from .._primitives import (
     _stored_timestamp,
     clear_site_data_value,
@@ -252,6 +253,18 @@ class FlaskSessionArmor:
     something, which is not sent. That applies to the responses that have no
     end of their own, those of ``live_media_types``. For a WebSocket, call
     :meth:`recheck` in its loop, with or without this option.
+
+    The handshake of a WebSocket is accepted only for a session that a request
+    or :meth:`establish` already bound. A refused one is answered with a 401,
+    and audited as ``session.connection_refused``. It ends nothing: that is for
+    the next request of the session.
+
+    A page of another site gets a 403 and no WebSocket. A browser would let it
+    have one, with the session of whoever looks at that page. The page has to
+    be of the scheme and host that the handshake was sent to, or of one of the
+    ``websocket_origins``, such as ``["https://app.example.com"]``. A client
+    that sends no ``Origin`` header is no browser. On the ``exempt_paths``
+    nobody asks, and with ``None`` in place of the list nowhere.
     """
 
     def __init__(
@@ -270,6 +283,7 @@ class FlaskSessionArmor:
         status_path: str | None = None,
         recheck_interval: int | None = None,
         live_media_types: Iterable[str] = LIVE_MEDIA_TYPES,
+        websocket_origins: Iterable[str] | None = (),
     ) -> None:
         if not isinstance(guard, SessionGuard):
             raise SessionConfigurationError("guard must be a SessionGuard.")
@@ -308,6 +322,7 @@ class FlaskSessionArmor:
         self.status_path = check_status_path(status_path)
         self.recheck_interval = check_interval(recheck_interval)
         self.live_media_types = check_media_types(live_media_types)
+        self._origins = WebSocketOrigins(websocket_origins)
 
     def init_app(self, app: Flask) -> None:
         """Install the check on ``app``, ahead of every other ``before_request`` function."""
@@ -540,6 +555,14 @@ class FlaskSessionArmor:
 
         return _is_websocket() or is_passive(request.path, self.passive_paths)
 
+    def _foreign_origin(self) -> str | None:
+        """The origin of the page that asks for a WebSocket, if it is of another site."""
+
+        headers = request.headers
+        return self._origins.foreign(
+            headers.getlist("Origin"), request.scheme, headers.getlist("Host")
+        )
+
     def _opens_events(self) -> bool:
         """Whether an ``EventSource`` sends this, as far as the request says."""
 
@@ -562,7 +585,8 @@ class FlaskSessionArmor:
         setattr(request, _KEPT, kept)
         setattr(g, _VERIFIED_FLAG, False)
         g.session_assurance = SessionAssurance.unverified("not_evaluated")
-        asks = self.status_path is not None and request.path == self.status_path
+        handshake = kept.handshake is not None
+        asks = not handshake and self.status_path is not None and request.path == self.status_path
         if asks and request.method not in STATUS_METHODS:
             return current_app.response_class(
                 status=405, headers={"Allow": ", ".join(STATUS_METHODS)}
@@ -573,29 +597,31 @@ class FlaskSessionArmor:
         # Before the session is verified, so that nothing which ends it later is missed.
         since = calls()
         identity = self._identity()
+        origin = self._foreign_origin() if handshake else None
         if identity is None:
+            if origin is not None:
+                g.session_assurance = SessionAssurance.unverified(FOREIGN_ORIGIN)
+                return current_app.response_class(status=403)
             g.session_assurance = SessionAssurance.unverified("unauthenticated")
             return self._status(None) if asks else None
         first_use = not self.guard.has_state(session)
-        handshake = kept.handshake is not None
-        if first_use and handshake and not self.guard.config.require_establish:
-            # The answer of a handshake stores nothing. A session that is bound
-            # to this client now would be bound to the next one just as well.
-            g.session_assurance = SessionAssurance.unverified("session_not_established")
-            return current_app.response_class(status=401)
         client = self.context()
         # To ask at the status path is no activity, and to POST there is one.
         passive = request.method != "POST" if asks else self._is_passive()
         events = not asks and not passive and self._opens_events()
-        verdict = self.guard.evaluate(
-            session, identity, client, now=time.time(), passive=passive or events
-        )
+        now = time.time()
+        if handshake:
+            # Its answer is that of the WebSocket, which stores no cookie.
+            verdict = self.guard.evaluate_handshake(
+                session, identity, client, foreign_origin=origin, now=now
+            )
+        else:
+            verdict = self.guard.evaluate(
+                session, identity, client, now=now, passive=passive or events
+            )
         g.session_assurance = verdict.assurance
         if verdict.violation is None:
             setattr(g, _VERIFIED_FLAG, True)
-            if handshake:
-                # It may have been signed anew, with the current key.
-                kept.handshake = _state(session)
             kept.served = _Served(
                 identity,
                 client,
@@ -615,6 +641,8 @@ class FlaskSessionArmor:
             return self._status(
                 self.guard.time_left(verdict.assurance, now=verdict.assurance.verified_at)
             )
+        if handshake:
+            return current_app.response_class(status=401 if origin is None else 403)
         answer = self._violation_response(verdict.violation)
         return self._cleared(self._status(None)) if asks else answer
 

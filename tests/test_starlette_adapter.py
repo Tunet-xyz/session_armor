@@ -253,10 +253,14 @@ def test_a_websocket_is_accepted_only_for_an_established_session() -> None:
     with http.websocket_connect("/ws") as socket:
         assert socket.receive_text() == "trusted"
 
-    with pytest.raises(WebSocketDisconnect) as stolen:
-        with http.websocket_connect("/ws", headers={"user-agent": "Thief/1.0"}):
-            pass
-    assert stolen.value.code == 1008
+    with http.websocket_connect("/ws", headers={"origin": "http://testserver"}) as socket:
+        assert socket.receive_text() == "trusted"
+
+    for headers in ({"user-agent": "Thief/1.0"}, {"origin": "http://evil.example"}):
+        with pytest.raises(WebSocketDisconnect) as refused:
+            with http.websocket_connect("/ws", headers=headers):
+                pass
+        assert refused.value.code == 1008
 
     unbound = client(build(establish=False))
     unbound.post("/login/alice")
@@ -593,10 +597,11 @@ def test_a_stable_user_agent_binding_keeps_the_session_across_a_browser_update()
     assert other.status_code == 401
 
 
-def test_an_observed_websocket_handshake_is_reported_each_time_and_changes_nothing(
+def test_an_observed_websocket_handshake_is_reported_once_and_changes_nothing(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # A handshake cannot store the re-binding, so the change is seen again.
+    # A handshake cannot store the re-binding, so the change is seen again. A
+    # page that is cut off every few seconds must not fill the log with it.
     seen: list[tuple[str, ...]] = []
     observing = SessionArmorConfig(state_key=KEY, binding_enforcement="observe")
     http = client(
@@ -612,8 +617,8 @@ def test_an_observed_websocket_handshake_is_reported_each_time_and_changes_nothi
             with http.websocket_connect("/ws", headers={"user-agent": "Other/2.0"}) as socket:
                 assert socket.receive_text() == "trusted"
 
-    assert seen == [("user_agent",), ("user_agent",)]
-    assert caplog.text.count("session.binding_changed") == 2
+    assert seen == [("user_agent",)]
+    assert caplog.text.count("session.binding_changed") == 1
     # The session is still bound to the browser that signed in.
     enforcing = client(build())
     enforcing.cookies = http.cookies

@@ -68,6 +68,8 @@ the session. With `recheck_interval`, SessionArmor closes it when its session is
 over: at once if that happens in the same process, and otherwise within the
 interval you choose. That works in FastAPI, Starlette and Django, and in Flask
 for event streams; there a WebSocket is a loop of yours, which asks with one line.
+And a page of another site cannot open one with the cookies of your users, which
+browsers let it try.
 See [Connections that stay open](https://github.com/Tunet-xyz/session_armor/blob/main/docs/connections.md).
 
 A page that asks for news every minute does not have to keep its session from
@@ -640,7 +642,7 @@ order, how each session begins and ends:
 | `session.ended` (*new after 1.2*) | A sign-out, or another way in which somebody ended the session |
 | `session.terminated` | SessionArmor refused the session and ended it |
 | `session.connection_closed` (*new after 1.2*) | A WebSocket or an event stream was closed because its session is over |
-| `session.connection_refused` (*new after 1.2*) | A WebSocket to a Django site was not opened, although a user was signed in |
+| `session.connection_refused` (*new after 1.2*) | A WebSocket was not opened, although a user was signed in: their session cannot be used, or a page of another site asked |
 
 With one of the engines that store no session keys there is also
 `session.store_leaked` (*new after 1.2*), at `CRITICAL`: somebody has read the
