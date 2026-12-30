@@ -239,8 +239,9 @@ def test_whoever_asks_for_events_and_is_given_something_else_is_active(
         http = signed_in()
         clock.now += 600
         with override_settings(ROOT_URLCONF=(given,)):
+            # The test client closes a stream that was read to its end.
             response = http.get("/given/", HTTP_ACCEPT="text/event-stream")
-            response.close()
+            assert response.getvalue() is not None
 
         assert left(http) == (IDLE if active else IDLE - 600)
     [record] = registry.records(str(live_site.user().pk))
